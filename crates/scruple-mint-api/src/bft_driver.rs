@@ -35,7 +35,8 @@ use scruple_mint_fed::{
     FastConfReorgObservation, FedError, FedResult, FederationEngine, GovernanceActionKind,
     GovernanceCert, GuardianQuorum, MeltBatchState, MeltPartialSig, PreCommitQc, PreCommitRequest,
     PreCommitVote, PrepareQc, PrepareVote, ScrupleL1Rpc, StarkVerifier, StoredMeltBatch,
-    Transaction, TxConfirmObservation, VerifiedHighQc, ViewChangeMsg, MAX_VIEW_JUMP,
+    Transaction, TxConfirmObservation, VerifiedHighQc, ViewChangeMsg,
+    DEFAULT_MAX_DEPOSIT_OBS_PER_POLL, MAX_VIEW_JUMP,
 };
 
 use crate::error::{codes, ErrorBody};
@@ -70,9 +71,13 @@ pub const DEFAULT_PEER_TIMEOUT: Duration = Duration::from_secs(10);
 /// from short sub-RPC timeouts so a single tarpit peer cannot stall client writes).
 pub const DEFAULT_FORWARD_TIMEOUT: Duration = Duration::from_secs(15);
 
-/// Default short timeout for peer fan-out sub-RPCs (`sync`, `deposit-obs`, `clock-sample`,
-/// `tx-obs`, `prepare`, `pre-commit`, `commit`, `view-change`, H5).
+/// Default short timeout for peer fan-out sub-RPCs (`sync`, `clock-sample`, `tx-obs`, `prepare`,
+/// `pre-commit`, `commit`, `view-change`, H5).
 pub const DEFAULT_SUB_RPC_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Default timeout for peer `GET /internal/v1/bft/deposit-obs` fan-out (allows L1 RPC scan +
+/// bounded ML-DSA-65 observation signing without starving deposit consensus, #3).
+pub const DEFAULT_DEPOSIT_OBS_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Default inactivity threshold after which followers initiate a watchdog view-change if no BFT
 /// epoch progress is observed from the current leader (H5).
@@ -2301,7 +2306,7 @@ where
         let threshold = self.engine.quorum().threshold as usize;
         let std_confs = self.engine.config().l1_policy.standard_confirmations;
         let fast_mint_max_grains = self.engine.config().l1_policy.fast_mint_max_grains;
-        let sub_timeout = self.sub_rpc_timeout;
+        let obs_timeout = self.sub_rpc_timeout.max(DEFAULT_DEPOSIT_OBS_TIMEOUT);
         let max_obs_per_peer = self
             .engine
             .config()
@@ -2314,7 +2319,10 @@ where
         let ((cold_bal, hot_bal), local_obs, now_ts, fast_confs_paused) =
             tokio::task::spawn_blocking(move || {
                 let bals = eng.sync_vault_utxos_from_l1()?;
-                let obs = eng.collect_local_deposit_observations()?;
+                let obs = eng.collect_local_deposit_observations_bounded(
+                    DEFAULT_MAX_DEPOSIT_OBS_PER_POLL,
+                    true,
+                )?;
                 let now_ts = eng.info()?.epoch_timestamp;
                 let fast_paused = eng.is_fast_confirmations_paused()?;
                 Ok::<_, FedError>((bals, obs, now_ts, fast_paused))
@@ -2333,21 +2341,47 @@ where
             let endpoint = format!("{url}{path_and_query}");
             let expected_gid = *peer_gid;
             set.spawn(async move {
-                let resp = client
-                    .get(endpoint)
-                    .timeout(sub_timeout)
+                let resp = match client
+                    .get(&endpoint)
+                    .timeout(obs_timeout)
                     .headers(headers)
                     .send()
                     .await
-                    .ok()?;
+                {
+                    Ok(r) => r,
+                    Err(e) => {
+                        eprintln!(
+                            "[scruple-mint] deposit-obs peer g{expected_gid} ({endpoint}) request failed: {e}"
+                        );
+                        return None;
+                    }
+                };
                 if !resp.status().is_success() {
+                    eprintln!(
+                        "[scruple-mint] deposit-obs peer g{expected_gid} returned HTTP {}",
+                        resp.status()
+                    );
                     return None;
                 }
-                let obs_list =
-                    read_bounded_json::<Vec<DepositObservation>>(resp, DEFAULT_PEER_MAX_BODY_BYTES)
-                        .await
-                        .ok()?;
+                let obs_list = match read_bounded_json::<Vec<DepositObservation>>(
+                    resp,
+                    DEFAULT_PEER_MAX_BODY_BYTES,
+                )
+                .await
+                {
+                    Ok(v) => v,
+                    Err(e) => {
+                        eprintln!(
+                            "[scruple-mint] deposit-obs peer g{expected_gid} decode error: {e}"
+                        );
+                        return None;
+                    }
+                };
                 if obs_list.len() > max_obs_per_peer {
+                    eprintln!(
+                        "[scruple-mint] deposit-obs peer g{expected_gid} returned {} observations > cap {max_obs_per_peer}",
+                        obs_list.len()
+                    );
                     return None;
                 }
                 Some((expected_gid, obs_list))
@@ -2366,9 +2400,11 @@ where
                 raw_obs.push(obs);
             }
         }
-        let _ = tokio::time::timeout(sub_timeout, async {
+        let mut responded_peers = 0usize;
+        if tokio::time::timeout(obs_timeout, async {
             while let Some(res) = set.join_next().await {
                 if let Ok(Some((expected_gid, obs_list))) = res {
+                    responded_peers += 1;
                     for obs in obs_list {
                         if obs.guardian_id == expected_gid
                             && seen_obs_keys.insert((
@@ -2383,33 +2419,33 @@ where
                 }
             }
         })
-        .await;
+        .await
+        .is_err()
+        {
+            eprintln!(
+                "[scruple-mint] deposit-obs peer fan-out timed out after {:?} ({responded_peers}/{} peers responded)",
+                obs_timeout,
+                peers.len()
+            );
+        }
         set.abort_all();
 
-        // H3 + M1: Filter by quote's required confirmations (enforcing std_confs whenever expired,
-        // `now_ts > expiry_unix`, fast confs paused, or `confirmed_grains > fast_mint_max_grains`)
-        // & verify ML-DSA-65 sigs off-runtime.
+        // H3 + M1 + #4: Filter by quote's required confirmations (enforcing std_confs whenever
+        // expired, `now_ts > expiry_unix`, Paid/Issued additional deposit, fast confs paused, or
+        // `confirmed_grains > fast_mint_max_grains`) & verify ML-DSA-65 sigs off-runtime.
+        type DepositGroupKey = (String, Hash32, u64, Vec<(Hash32, u32)>);
         let eng_flt = Arc::clone(&self.engine);
         let grouped = tokio::task::spawn_blocking(move || {
             let mut quote_cache: BTreeMap<String, Option<MintQuote>> = BTreeMap::new();
-            let mut grouped: BTreeMap<(String, Hash32, u64), BTreeMap<u8, DepositObservation>> =
+            let mut grouped: BTreeMap<DepositGroupKey, BTreeMap<u8, DepositObservation>> =
                 BTreeMap::new();
             for obs in raw_obs {
-                if obs.federation_id != fed_id {
+                if obs.federation_id != fed_id || obs.credited_outpoints.is_empty() {
                     continue;
                 }
                 let quote_opt = quote_cache.entry(obs.quote_id.clone()).or_insert_with(|| {
                     match eng_flt.get_mint_quote(&obs.quote_id) {
-                        Ok(q)
-                            if matches!(
-                                q.state,
-                                MintQuoteState::Unpaid
-                                    | MintQuoteState::SeenMempool
-                                    | MintQuoteState::Expired
-                            ) =>
-                        {
-                            Some(q)
-                        }
+                        Ok(q) if q.state != MintQuoteState::DoubleSpendDetected => Some(q),
                         _ => None,
                     }
                 });
@@ -2417,9 +2453,12 @@ where
                     continue;
                 };
                 // H3: Enforce standard_confirmations when quote is expired (or past expiry_unix),
-                // fast confirmations are paused, OR actual observed deposit exceeds fast_mint_max_grains!
-                let needed = if q.state == MintQuoteState::Expired
-                    || now_ts > q.expiry_unix
+                // already Paid/Issued (additional deposit), fast confirmations are paused, OR
+                // actual observed deposit exceeds fast_mint_max_grains!
+                let needed = if matches!(
+                    q.state,
+                    MintQuoteState::Expired | MintQuoteState::Paid | MintQuoteState::Issued
+                ) || now_ts > q.expiry_unix
                     || fast_confs_paused
                     || obs.confirmed_grains > fast_mint_max_grains
                 {
@@ -2431,7 +2470,12 @@ where
                 if obs.confirmations < needed {
                     continue;
                 }
-                let key = (obs.quote_id.clone(), obs.l1_txid, obs.confirmed_grains);
+                let key = (
+                    obs.quote_id.clone(),
+                    obs.l1_txid,
+                    obs.confirmed_grains,
+                    obs.credited_outpoints.clone(),
+                );
                 let bucket = grouped.entry(key).or_default();
                 if !bucket.contains_key(&obs.guardian_id) && obs.verify(eng_flt.quorum()).is_ok() {
                     bucket.insert(obs.guardian_id, obs);
@@ -2443,7 +2487,7 @@ where
         .map_err(|e| FedError::Storage(format!("join error: {e}")))?;
 
         let mut confirmed_count = 0usize;
-        for ((quote_id, l1_txid, confirmed_grains), by_guardian) in grouped {
+        for ((quote_id, l1_txid, confirmed_grains, credited_outpoints), by_guardian) in grouped {
             if !self.is_current_leader().await {
                 break;
             }
@@ -2461,6 +2505,7 @@ where
                 l1_txid,
                 confirmed_grains,
                 confirmations,
+                credited_outpoints,
                 observations,
             };
             match self.execute_leader_only_action(action).await {
@@ -2990,7 +3035,9 @@ where
                     // Re-check `get_tx` right before `submit_tx` to handle concurrent submission.
                     if eng_asm.rpc().get_tx(&txid)?.is_none() {
                         let signed_tx = Transaction::from_bytes(&raw_tx)?;
-                        let _ = eng_asm.rpc().submit_tx(&signed_tx, false)?;
+                        let fast_fluff =
+                            eng_asm.batch_has_immediate_melt(&bid_asm).unwrap_or(false);
+                        let _ = eng_asm.rpc().submit_tx(&signed_tx, fast_fluff)?;
                     }
                     Ok::<_, FedError>(txid)
                 })

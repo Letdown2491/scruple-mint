@@ -107,12 +107,24 @@ impl FederationClient {
         body: &Req,
         preferred_guardian: Option<usize>,
     ) -> WalletResult<Resp> {
+        let (val, _) = self
+            .post_json_with_guardian(path, body, preferred_guardian)
+            .await?;
+        Ok(val)
+    }
+
+    async fn post_json_with_guardian<Req: Serialize, Resp: DeserializeOwned>(
+        &self,
+        path: &str,
+        body: &Req,
+        preferred_guardian: Option<usize>,
+    ) -> WalletResult<(Resp, usize)> {
         let mut last_err = None;
         for idx in self.ordered_indices(preferred_guardian) {
             let url = format!("{}{path}", self.urls[idx]);
             match self.http.post(&url).json(body).send().await {
                 Ok(resp) => match decode_response(resp).await {
-                    Ok(val) => return Ok(val),
+                    Ok(val) => return Ok((val, idx)),
                     Err(err) if is_failover_error(&err) => {
                         last_err = Some(format!("{url}: {err}"));
                     }
@@ -175,7 +187,15 @@ impl FederationClient {
     }
 
     pub async fn merkle_root(&self, tree_id: u32) -> WalletResult<MerkleRootResponse> {
-        self.get_json(&format!("/v1/merkle/root/{tree_id}"), None)
+        self.merkle_root_preferring(tree_id, None).await
+    }
+
+    pub async fn merkle_root_preferring(
+        &self,
+        tree_id: u32,
+        preferred_guardian: Option<usize>,
+    ) -> WalletResult<MerkleRootResponse> {
+        self.get_json(&format!("/v1/merkle/root/{tree_id}"), preferred_guardian)
             .await
     }
 
@@ -193,9 +213,19 @@ impl FederationClient {
         tree_id: u32,
         bucket_index: u32,
     ) -> WalletResult<MerkleSubtreeResponse> {
+        self.merkle_subtree_preferring(tree_id, bucket_index, None)
+            .await
+    }
+
+    pub async fn merkle_subtree_preferring(
+        &self,
+        tree_id: u32,
+        bucket_index: u32,
+        preferred_guardian: Option<usize>,
+    ) -> WalletResult<MerkleSubtreeResponse> {
         self.get_json(
             &format!("/v1/merkle/subtree/{tree_id}/{bucket_index}"),
-            None,
+            preferred_guardian,
         )
         .await
     }
@@ -237,6 +267,13 @@ impl FederationClient {
 
     pub async fn swap(&self, req: &SwapRequest) -> WalletResult<SwapResponse> {
         self.post_json("/v1/swap", req, None).await
+    }
+
+    pub async fn swap_with_guardian(
+        &self,
+        req: &SwapRequest,
+    ) -> WalletResult<(SwapResponse, usize)> {
+        self.post_json_with_guardian("/v1/swap", req, None).await
     }
 
     pub async fn create_melt_quote(&self, req: &MeltQuoteRequest) -> WalletResult<MeltQuote> {

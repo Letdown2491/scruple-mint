@@ -188,7 +188,7 @@ For a quick single-host Testnet sandbox (`3-of-4` tiered Hot/Cold `txsl1z...`, c
   --rpc-url http://127.0.0.1:28332 \
   --rpc-cookie ~/.scruple/testnet/.cookie \
   --bind 127.0.0.1:3338 \
-  serve --trust-forwarded-for
+  serve --trust-forwarded-for --client-ip-header cf-connecting-ip
 
 # Export an air-gapped Cold Reserve -> Hot Payout Pool refill transaction (JSON + xslms1:p: QR)
 ./target/release/scruple-mint \

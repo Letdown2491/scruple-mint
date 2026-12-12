@@ -73,6 +73,10 @@ pub struct FederationFileConfig {
     pub max_tree_age_epochs: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_clock_step_secs: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_active_unpaid_mint_quotes: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_active_unpaid_melt_quotes: Option<usize>,
     /// Pre-derived air-gapped Cold Reserve SQIsign pubkey batches (`index -> hex(pk83)[]`).
     pub cold_pubkey_batches: BTreeMap<u32, Vec<String>>,
     /// When `true`, this server runs in v0.2 distributed single-key BFT mode using
@@ -354,6 +358,8 @@ pub fn init_federation_dir(
         tree_sunset_secs: Some(fed_cfg.tree_sunset_secs),
         max_tree_age_epochs: fed_cfg.max_tree_age_epochs,
         max_clock_step_secs: Some(fed_cfg.max_clock_step_secs),
+        max_active_unpaid_mint_quotes: Some(fed_cfg.max_active_unpaid_mint_quotes),
+        max_active_unpaid_melt_quotes: Some(fed_cfg.max_active_unpaid_melt_quotes),
         cold_pubkey_batches,
         distributed: false,
         peer_urls: BTreeMap::new(),
@@ -596,6 +602,8 @@ pub fn assemble_federation_dir(
         tree_sunset_secs: Some(fed_cfg.tree_sunset_secs),
         max_tree_age_epochs: fed_cfg.max_tree_age_epochs,
         max_clock_step_secs: Some(fed_cfg.max_clock_step_secs),
+        max_active_unpaid_mint_quotes: Some(fed_cfg.max_active_unpaid_mint_quotes),
+        max_active_unpaid_melt_quotes: Some(fed_cfg.max_active_unpaid_melt_quotes),
         cold_pubkey_batches,
         distributed: true,
         peer_urls: peer_urls.clone(),
@@ -783,6 +791,12 @@ pub fn load_federation_auto<R: ScrupleL1Rpc>(
     }
     if let Some(v) = file_cfg.max_clock_step_secs {
         fed_cfg.max_clock_step_secs = v;
+    }
+    if let Some(v) = file_cfg.max_active_unpaid_mint_quotes {
+        fed_cfg.max_active_unpaid_mint_quotes = v;
+    }
+    if let Some(v) = file_cfg.max_active_unpaid_melt_quotes {
+        fed_cfg.max_active_unpaid_melt_quotes = v;
     }
 
     if let Some(ov) = policy_overrides {

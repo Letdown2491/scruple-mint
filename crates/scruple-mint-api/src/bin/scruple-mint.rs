@@ -19,7 +19,7 @@ use scruple_mint_api::{
     init_federation_dir, init_guardian_dir, load_federation_auto, load_federation_engine,
     serve_listener, spawn_background_tasks, spawn_distributed_background_tasks, ApiConfig,
     ApiState, AssembleFederationParams, BackgroundTaskConfig, DistributedBftDriver,
-    InitFederationParams, InitGuardianParams, PolicyOverrides, DEFAULT_EXPLORER_BASE_URL,
+    InitFederationParams, InitGuardianParams, IpCidr, PolicyOverrides, DEFAULT_EXPLORER_BASE_URL,
     FEDERATION_CONFIG_FILE,
 };
 use scruple_mint_fed::{
@@ -190,12 +190,21 @@ enum Commands {
         /// Interval in seconds between background batched L1 melt payout ticks.
         #[arg(long, default_value_t = 120)]
         melt_batch_interval_secs: u64,
-        /// Trust X-Forwarded-For headers for per-IP rate limiting (enable only behind a trusted proxy).
+        /// Trust proxy-injected client IP headers for per-IP rate limiting (honored ONLY when
+        /// the direct TCP peer matches `--trusted-proxy-ips`).
         #[arg(long, default_value_t = false)]
         trust_forwarded_for: bool,
         /// Number of trusted reverse-proxy hops appending to X-Forwarded-For (default 1: rightmost IP).
         #[arg(long, default_value_t = 1)]
         trusted_proxy_hops: usize,
+        /// Comma-separated IP/CIDR allowlist of trusted reverse proxies allowed to supply forwarded
+        /// client IP headers when `--trust-forwarded-for` is enabled (defaults to loopback).
+        #[arg(long, value_delimiter = ',', default_values_t = vec!["127.0.0.0/8".to_string(), "::1/128".to_string()])]
+        trusted_proxy_ips: Vec<String>,
+        /// Optional single-value proxy-overwritten header for real client IP (e.g.
+        /// `cf-connecting-ip` behind Cloudflare Tunnel or `x-real-ip` behind Nginx/Caddy).
+        #[arg(long)]
+        client_ip_header: Option<String>,
         /// Automatically initialize a fresh data-dir if federation.json does not yet exist.
         #[arg(long, default_value_t = false)]
         auto_init: bool,
@@ -577,6 +586,8 @@ async fn run(cli: Cli) -> Result<(), String> {
             melt_batch_interval_secs,
             trust_forwarded_for,
             trusted_proxy_hops,
+            trusted_proxy_ips,
+            client_ip_header,
             auto_init,
             explorer_url,
             peer_bind,
@@ -631,9 +642,18 @@ async fn run(cli: Cli) -> Result<(), String> {
             }
             let engine = Arc::new(loaded.engine);
 
+            let trusted_proxy_cidrs: Vec<IpCidr> = trusted_proxy_ips
+                .iter()
+                .map(|s| IpCidr::parse(s))
+                .collect::<Result<Vec<_>, _>>()?;
             let api_cfg = ApiConfig {
                 trust_forwarded_for: *trust_forwarded_for,
                 trusted_proxy_hops: (*trusted_proxy_hops).max(1),
+                trusted_proxy_cidrs,
+                client_ip_header: client_ip_header
+                    .as_ref()
+                    .map(|h| h.trim().to_ascii_lowercase())
+                    .filter(|h| !h.is_empty()),
                 explorer_base_url: explorer_url.clone(),
                 ..ApiConfig::default()
             };

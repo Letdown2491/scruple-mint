@@ -20,6 +20,7 @@ use scruple_mint_fed::{
     BftActionOutcome, BftLogEntry, BftProposal, CommitVote, DepositObservation,
     FastConfReorgObservation, FedError, MeltPartialSig, PreCommitRequest, PreCommitVote,
     PrepareVote, ScrupleL1Rpc, StarkVerifier, TxConfirmObservation, ViewChangeMsg,
+    DEFAULT_MAX_DEPOSIT_OBS_PER_POLL,
 };
 
 use crate::bft_driver::{
@@ -346,8 +347,7 @@ where
 
     let engine = Arc::clone(driver.engine());
     let obs = tokio::task::spawn_blocking(move || {
-        let _ = engine.sync_vault_utxos_from_l1()?;
-        engine.collect_local_deposit_observations()
+        engine.collect_local_deposit_observations_bounded(DEFAULT_MAX_DEPOSIT_OBS_PER_POLL, false)
     })
     .await
     .map_err(|e| ApiError::internal(format!("worker join error: {e}")))??;

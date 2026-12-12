@@ -69,6 +69,18 @@ pub const DEFAULT_LATE_DEPOSIT_MONITOR_SECS: u64 = 30 * 86_400;
 /// Default maximum number of concurrent active unpaid mint quotes (H1 HD-pool exhaustion cap).
 pub const DEFAULT_MAX_ACTIVE_UNPAID_MINT_QUOTES: usize = 128;
 
+/// Default maximum number of concurrent active unpaid melt quotes (anti-DoS table/epoch cap).
+pub const DEFAULT_MAX_ACTIVE_UNPAID_MELT_QUOTES: usize = 256;
+
+/// Default maximum number of signed `DepositObservation`s returned per poll (bounds CPU + payload).
+pub const DEFAULT_MAX_DEPOSIT_OBS_PER_POLL: usize = 32;
+
+/// Number of address hashes batched per `address_history` L1 JSON-RPC call.
+const ADDRESS_HISTORY_BATCH_CHUNK: usize = 32;
+
+/// Page size per batched `address_history` L1 JSON-RPC call.
+const ADDRESS_HISTORY_PAGE_LIMIT: usize = 256;
+
 /// Configuration for initializing a `FederationEngine`.
 #[derive(Debug, Clone)]
 pub struct FederationConfig {
@@ -90,6 +102,7 @@ pub struct FederationConfig {
     pub max_clock_step_secs: u64,
     pub initial_epoch_timestamp: u64,
     pub max_active_unpaid_mint_quotes: usize,
+    pub max_active_unpaid_melt_quotes: usize,
 }
 
 impl FederationConfig {
@@ -137,7 +150,7 @@ impl FederationConfig {
                 late_deposit_monitor_secs: DEFAULT_LATE_DEPOSIT_MONITOR_SECS,
             },
             hot_signer_policy: HotSignerPolicy::default(),
-            mint_quote_ttl_secs: 3_600,
+            mint_quote_ttl_secs: 900,
             melt_quote_ttl_secs: 3_600,
             rbf_retry_interval_secs: 600,
             rbf_fee_step_grains: 2_000,
@@ -146,6 +159,7 @@ impl FederationConfig {
             max_clock_step_secs: DEFAULT_MAX_CLOCK_STEP_SECS,
             initial_epoch_timestamp,
             max_active_unpaid_mint_quotes: DEFAULT_MAX_ACTIVE_UNPAID_MINT_QUOTES,
+            max_active_unpaid_melt_quotes: DEFAULT_MAX_ACTIVE_UNPAID_MELT_QUOTES,
         }
     }
 
@@ -998,6 +1012,7 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
             issued_response: None,
             guardian_sigs,
             credited_l1_txids: Vec::new(),
+            additional_quote_ids: Vec::new(),
         };
 
         let wtx = self.storage.begin_write()?;
@@ -1547,6 +1562,17 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
 
         let _guard = self.inner.lock().unwrap();
         let mut state = self.load_state()?;
+        if self.config.max_active_unpaid_melt_quotes > 0 {
+            let active_unpaid = self
+                .storage
+                .count_active_unpaid_melts(state.epoch_timestamp)?;
+            if active_unpaid >= self.config.max_active_unpaid_melt_quotes {
+                return Err(FedError::PolicyViolation(format!(
+                    "active unpaid melt quote cap reached ({active_unpaid}/{})",
+                    self.config.max_active_unpaid_melt_quotes
+                )));
+            }
+        }
         let seq = state.next_quote_seq;
         state.next_quote_seq += 1;
         let quote_id = format!("mlq_{seq:016x}");
@@ -1987,8 +2013,10 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
             wtx.commit().map_err(|e| FedError::Storage(e.to_string()))?;
         }
 
-        // 2. Sync deposit quotes (including 30-day late-deposit re-opening & fast-conf reorg check).
-        let deposits = self.storage.list_all_deposits()?;
+        // 2. Sync deposit quotes (including 30-day late-deposit re-opening, additional-deposit
+        //    crediting on Paid/Issued quotes, & fast-conf reorg check).
+        let mut deposits = self.storage.list_all_deposits()?;
+        deposits.sort_by(|a, b| a.quote_id.cmp(&b.quote_id));
         let fed_txids = self.federation_originated_txids(true)?;
         let now = state.epoch_timestamp;
         let std_confs = self.config.l1_policy.standard_confirmations;
@@ -1997,6 +2025,42 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
         let mut newly_claimed_outpoints: BTreeSet<(Hash32, u32)> = BTreeSet::new();
         let mut state_dirty = false;
         let mut signer_dirty = false;
+
+        // Track addresses that have at least one uncredited live UTXO so expired / Paid / Issued
+        // quotes with no new on-chain UTXOs don't incur unnecessary `address_history` RPCs.
+        let mut addrs_with_uncredited_utxo: BTreeSet<Hash32> = BTreeSet::new();
+        for rec in &synced_utxos {
+            if self
+                .storage
+                .is_deposit_outpoint_credited(&rec.utxo.txid, rec.outpoint.out_index)?
+                .is_none()
+            {
+                addrs_with_uncredited_utxo.insert(rec.utxo.output.addr_hash);
+            }
+        }
+
+        // Batch `address_history` across all quotes that either are unexpired Unpaid/SeenMempool
+        // (for 0-conf mempool / double-spend visibility) OR have an uncredited live UTXO.
+        let mut addrs_to_scan: Vec<Hash32> = Vec::new();
+        let mut seen_scan_addrs: BTreeSet<Hash32> = BTreeSet::new();
+        for q in &deposits {
+            if is_supplemental_quote_id(&q.quote_id) || now > q.monitor_until_unix {
+                continue;
+            }
+            let needs_scan = match q.state {
+                MintQuoteState::Unpaid | MintQuoteState::SeenMempool => {
+                    now <= q.expiry_unix || addrs_with_uncredited_utxo.contains(&q.addr_hash)
+                }
+                MintQuoteState::Expired | MintQuoteState::Paid | MintQuoteState::Issued => {
+                    addrs_with_uncredited_utxo.contains(&q.addr_hash)
+                }
+                MintQuoteState::DoubleSpendDetected => false,
+            };
+            if needs_scan && seen_scan_addrs.insert(q.addr_hash) {
+                addrs_to_scan.push(q.addr_hash);
+            }
+        }
+        let history_by_addr = self.fetch_batched_address_history(&addrs_to_scan, true)?;
 
         for mut q in deposits {
             // Fast-conf reorg safety check on already-ISSUED fast-confirmed quotes (§8.6, H3).
@@ -2037,25 +2101,27 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
                         ));
                         signer_dirty = true;
                     }
+                    continue;
                 }
-                continue;
             }
 
-            if !matches!(
-                q.state,
-                MintQuoteState::Unpaid | MintQuoteState::SeenMempool | MintQuoteState::Expired
-            ) {
+            if is_supplemental_quote_id(&q.quote_id)
+                || q.state == MintQuoteState::DoubleSpendDetected
+                || now > q.monitor_until_unix
+            {
                 continue;
             }
-            if now > q.monitor_until_unix {
-                continue;
-            }
-
-            let history = self.rpc.address_history(&[q.addr_hash], true, 64, 0)?;
             let addr_hex = hex::encode(q.addr_hash);
-            // Late deposits arriving after expiry require standard_confirmations (H3).
-            let base_needed = if q.state == MintQuoteState::Expired
-                || now > q.expiry_unix
+            let history = history_by_addr
+                .get(&addr_hex)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            // Late deposits arriving after expiry and additional deposits on Paid/Issued quotes
+            // require standard_confirmations (H3).
+            let base_needed = if matches!(
+                q.state,
+                MintQuoteState::Expired | MintQuoteState::Paid | MintQuoteState::Issued
+            ) || now > q.expiry_unix
                 || state.fast_confirmations_paused
             {
                 std_confs
@@ -2066,7 +2132,7 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
             // Collect candidate non-federation, uncredited outputs paying `q.addr_hash` (C2).
             let mut candidate_entries: Vec<(Hash32, u64, u64, bool, Vec<u32>)> = Vec::new();
             let mut fast_candidate_sum: u64 = 0;
-            for entry in &history {
+            for entry in history {
                 let Ok(raw_txid) = hex::decode(&entry.txid) else {
                     continue;
                 };
@@ -2126,7 +2192,9 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
                 if confs >= needed {
                     ready_amount = ready_amount.saturating_add(received);
                     ready_min_confs = Some(ready_min_confs.map(|c| c.min(confs)).unwrap_or(confs));
-                    let replace = ready_primary_txid.map(|(_, c)| confs > c).unwrap_or(true);
+                    let replace = ready_primary_txid
+                        .map(|(cur_txid, c)| confs > c || (confs == c && txid < cur_txid))
+                        .unwrap_or(true);
                     if replace {
                         ready_primary_txid = Some((txid, confs));
                     }
@@ -2138,7 +2206,7 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
                     }
                 } else if confs > 0 {
                     let replace = best_pending_confirmed
-                        .map(|(_, _, c)| confs > c)
+                        .map(|(cur_txid, _, c)| confs > c || (confs == c && txid < cur_txid))
                         .unwrap_or(true);
                     if replace {
                         best_pending_confirmed = Some((txid, received, confs));
@@ -2146,6 +2214,90 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
                 } else {
                     best_mempool = Some((txid, received, has_ds));
                 }
+            }
+            ready_outpoints.sort();
+            ready_outpoints.dedup();
+
+            // Handle additional confirmed deposits on already-Paid or already-Issued quotes (#4).
+            if matches!(q.state, MintQuoteState::Paid | MintQuoteState::Issued) {
+                if ready_amount >= self.config.limits.min_mint_grains
+                    && ready_amount <= self.config.limits.max_mint_grains
+                    && !ready_outpoints.is_empty()
+                {
+                    let confs = ready_min_confs.unwrap_or(std_confs);
+                    let primary_txid = ready_primary_txid
+                        .map(|(t, _)| t)
+                        .unwrap_or(ready_outpoints[0].0);
+                    let can_top_up_in_place = q.state == MintQuoteState::Paid
+                        && q.credited_grains
+                            .checked_add(ready_amount)
+                            .map(|tot| tot <= self.config.limits.max_mint_grains)
+                            .unwrap_or(false);
+                    if can_top_up_in_place {
+                        q.credited_grains = q.credited_grains.saturating_add(ready_amount);
+                        for txid in ready_txids {
+                            if !q.credited_l1_txids.contains(&txid) {
+                                q.credited_l1_txids.push(txid);
+                            }
+                        }
+                        for &op in &ready_outpoints {
+                            newly_claimed_outpoints.insert(op);
+                        }
+                        credited_outpoints_to_mark.push((q.quote_id.clone(), ready_outpoints));
+                        report.deposits_paid += 1;
+                        deposit_updates.push(q);
+                    } else {
+                        let sup_id = derive_supplemental_quote_id(&q.quote_id, &ready_outpoints);
+                        if self.storage.load_deposit(&sup_id)?.is_none() {
+                            let mq_digest = compute_mint_quote_attestation_digest(
+                                &self.federation_id,
+                                &sup_id,
+                                &q.address,
+                                ready_amount,
+                                q.expiry_unix,
+                            );
+                            let guardian_sigs = if self.quorum.is_distributed_single_key() {
+                                vec![self.quorum.sign_local_digest(&mq_digest)?]
+                            } else {
+                                self.quorum.sign_quorum_digest(&mq_digest)?
+                            };
+                            let sup = StoredDepositQuote {
+                                quote_id: sup_id.clone(),
+                                tier: q.tier,
+                                derivation_index: q.derivation_index,
+                                address: q.address.clone(),
+                                addr_hash: q.addr_hash,
+                                requested_amount_grains: ready_amount,
+                                credited_grains: ready_amount,
+                                confirmations: confs,
+                                required_confirmations: std_confs,
+                                state: MintQuoteState::Paid,
+                                created_unix: now,
+                                expiry_unix: q.expiry_unix,
+                                monitor_until_unix: q.monitor_until_unix,
+                                l1_txid: Some(primary_txid),
+                                used_fast_confirmations: false,
+                                fast_reorg_absorbed: false,
+                                issued_request_hash: None,
+                                issued_response: None,
+                                guardian_sigs,
+                                credited_l1_txids: ready_txids,
+                                additional_quote_ids: Vec::new(),
+                            };
+                            if !q.additional_quote_ids.contains(&sup_id) {
+                                q.additional_quote_ids.push(sup_id.clone());
+                            }
+                            for &op in &ready_outpoints {
+                                newly_claimed_outpoints.insert(op);
+                            }
+                            credited_outpoints_to_mark.push((sup_id, ready_outpoints));
+                            report.deposits_paid += 1;
+                            deposit_updates.push(q);
+                            deposit_updates.push(sup);
+                        }
+                    }
+                }
+                continue;
             }
 
             let prev_confs = q.confirmations;
@@ -2591,16 +2743,17 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
             .filter(|u| u.tier == VaultTier::HotPayoutPool)
             .map(|u| u.utxo.output.amount)
             .sum();
-        let mut avail_hot_utxos: Vec<VaultUtxoRecord> = all_utxos
-            .iter()
-            .filter(|u| {
-                u.tier == VaultTier::HotPayoutPool
-                    && u.mature
-                    && u.reserved_by_batch.is_none()
-                    && !active_res.contains_key(&u.outpoint)
-            })
-            .cloned()
-            .collect();
+        let mut avail_hot_utxos: Vec<VaultUtxoRecord> = Vec::new();
+        for u in &all_utxos {
+            if u.tier == VaultTier::HotPayoutPool
+                && u.mature
+                && u.reserved_by_batch.is_none()
+                && !active_res.contains_key(&u.outpoint)
+                && !self.is_uncredited_deposit_utxo(u)?
+            {
+                avail_hot_utxos.push(u.clone());
+            }
+        }
         avail_hot_utxos.sort_by_key(|u| u.outpoint);
 
         // Gather queued melts sorted deterministically by quote_id.
@@ -3476,6 +3629,17 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
         }
         let _guard = self.inner.lock().unwrap();
         let state = self.load_state()?;
+        if self.config.max_active_unpaid_melt_quotes > 0 {
+            let active_unpaid = self
+                .storage
+                .count_active_unpaid_melts(state.epoch_timestamp)?;
+            if active_unpaid >= self.config.max_active_unpaid_melt_quotes {
+                return Err(FedError::PolicyViolation(format!(
+                    "active unpaid melt quote cap reached ({active_unpaid}/{})",
+                    self.config.max_active_unpaid_melt_quotes
+                )));
+            }
+        }
         let quote_id = format!("mlq_{:016x}", state.next_quote_seq);
         let fee_reserve_grains = match req.speed {
             MeltSpeed::Batched => self.config.fees.min_melt_fee_reserve_grains,
@@ -3505,16 +3669,17 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
 
         let all_utxos = self.storage.list_vault_utxos()?;
         let active_res = self.active_utxo_reservations()?;
-        let mut avail_hot_utxos: Vec<VaultUtxoRecord> = all_utxos
-            .iter()
-            .filter(|u| {
-                u.tier == VaultTier::HotPayoutPool
-                    && u.mature
-                    && u.reserved_by_batch.is_none()
-                    && !active_res.contains_key(&u.outpoint)
-            })
-            .cloned()
-            .collect();
+        let mut avail_hot_utxos: Vec<VaultUtxoRecord> = Vec::new();
+        for u in &all_utxos {
+            if u.tier == VaultTier::HotPayoutPool
+                && u.mature
+                && u.reserved_by_batch.is_none()
+                && !active_res.contains_key(&u.outpoint)
+                && !self.is_uncredited_deposit_utxo(u)?
+            {
+                avail_hot_utxos.push(u.clone());
+            }
+        }
         avail_hot_utxos.sort_by_key(|u| u.outpoint);
 
         let mut queued: Vec<StoredMeltRecord> = self
@@ -4174,6 +4339,25 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
                     );
                     Some(self.quorum.sign_local_digest(&mq_digest)?.signature)
                 }
+                BftAction::ConfirmDeposit {
+                    quote_id,
+                    credited_outpoints,
+                    ..
+                } => {
+                    let sup_id = derive_supplemental_quote_id(quote_id, credited_outpoints);
+                    if let Some(sup) = self.storage.load_deposit(&sup_id)? {
+                        let mq_digest = compute_mint_quote_attestation_digest(
+                            &self.federation_id,
+                            &sup.quote_id,
+                            &sup.address,
+                            sup.requested_amount_grains,
+                            sup.expiry_unix,
+                        );
+                        Some(self.quorum.sign_local_digest(&mq_digest)?.signature)
+                    } else {
+                        None
+                    }
+                }
                 _ => None,
             };
             let mut cv = CommitVote {
@@ -4257,14 +4441,18 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
             anchor_root: res_anchor_root,
         };
         let att_sig = self.quorum.sign_local_digest(&att.digest())?;
-        let mq_sig = match &proposal.action {
-            BftAction::CreateMintQuote {
-                quote_id,
-                address,
-                amount_grains,
-                expiry_unix,
-                ..
-            } => {
+        let mq_sig_target: Option<(String, GuardianSignature)> = match (&proposal.action, &outcome)
+        {
+            (
+                BftAction::CreateMintQuote {
+                    quote_id,
+                    address,
+                    amount_grains,
+                    expiry_unix,
+                    ..
+                },
+                _,
+            ) => {
                 let mq_digest = compute_mint_quote_attestation_digest(
                     &self.federation_id,
                     quote_id,
@@ -4272,10 +4460,26 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
                     *amount_grains,
                     *expiry_unix,
                 );
-                Some(self.quorum.sign_local_digest(&mq_digest)?)
+                Some((quote_id.clone(), self.quorum.sign_local_digest(&mq_digest)?))
+            }
+            (BftAction::ConfirmDeposit { quote_id, .. }, BftActionOutcome::MintQuote(pub_q))
+                if pub_q.quote_id != *quote_id =>
+            {
+                let mq_digest = compute_mint_quote_attestation_digest(
+                    &self.federation_id,
+                    &pub_q.quote_id,
+                    &pub_q.address,
+                    pub_q.amount_grains,
+                    pub_q.expiry_unix,
+                );
+                Some((
+                    pub_q.quote_id.clone(),
+                    self.quorum.sign_local_digest(&mq_digest)?,
+                ))
             }
             _ => None,
         };
+        let mq_sig = mq_sig_target.as_ref().map(|(_, s)| s.clone());
         let mut cv = CommitVote {
             federation_id: self.federation_id,
             epoch_seq: proposal.epoch_seq,
@@ -4297,16 +4501,17 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
             .signature;
 
         let initial_sigs = vec![att_sig];
-        // Attach local MintQuote attestation signature on CreateMintQuote commit (full M-of-N
-        // quorum sigs are persisted on `handle_finalize_commit_qc` / `replay_committed_entry`, C7).
-        if let (Some(ms), BftAction::CreateMintQuote { quote_id, .. }) = (&mq_sig, &proposal.action)
-        {
-            if let Some(mut q) = FedStorage::load_deposit_in_wtx(&wtx, quote_id)? {
+        // Attach local MintQuote attestation signature on CreateMintQuote or supplemental
+        // ConfirmDeposit commit (full M-of-N quorum sigs persisted on finalize/replay, C7).
+        if let Some((ref target_qid, ref ms)) = mq_sig_target {
+            if let Some(mut q) = FedStorage::load_deposit_in_wtx(&wtx, target_qid)? {
                 q.guardian_sigs = vec![ms.clone()];
                 FedStorage::write_deposit_in_wtx(&wtx, &q)?;
             }
             if let BftActionOutcome::MintQuote(ref mut pub_q) = outcome {
-                pub_q.guardian_sigs = vec![ms.clone()];
+                if pub_q.quote_id == *target_qid {
+                    pub_q.guardian_sigs = vec![ms.clone()];
+                }
             }
         }
         // H4: NEVER overwrite sigs on an already-issued cached response from an older epoch!
@@ -4432,6 +4637,27 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
                     *expiry_unix,
                 )?,
             )),
+            BftAction::ConfirmDeposit {
+                quote_id,
+                confirmed_grains,
+                credited_outpoints,
+                ..
+            } if commit_qc.votes.iter().any(|v| v.mint_quote_sig.is_some()) => {
+                let sup_id = derive_supplemental_quote_id(quote_id, credited_outpoints);
+                let parent = self
+                    .storage
+                    .load_deposit(quote_id)?
+                    .ok_or_else(|| FedError::NotFound(format!("mint quote {quote_id}")))?;
+                let sigs = commit_qc.verify_and_extract_mint_quote_sigs(
+                    &self.quorum,
+                    &self.federation_id,
+                    &sup_id,
+                    &parent.address,
+                    *confirmed_grains,
+                    parent.expiry_unix,
+                )?;
+                Some((sup_id, sigs))
+            }
             _ => None,
         };
 
@@ -4546,6 +4772,32 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
                     *expiry_unix,
                 )?,
             )),
+            BftAction::ConfirmDeposit {
+                quote_id,
+                confirmed_grains,
+                credited_outpoints,
+                ..
+            } if entry
+                .commit_qc
+                .votes
+                .iter()
+                .any(|v| v.mint_quote_sig.is_some()) =>
+            {
+                let sup_id = derive_supplemental_quote_id(quote_id, credited_outpoints);
+                let parent = self
+                    .storage
+                    .load_deposit(quote_id)?
+                    .ok_or_else(|| FedError::NotFound(format!("mint quote {quote_id}")))?;
+                let sigs = entry.commit_qc.verify_and_extract_mint_quote_sigs(
+                    &self.quorum,
+                    &self.federation_id,
+                    &sup_id,
+                    &parent.address,
+                    *confirmed_grains,
+                    parent.expiry_unix,
+                )?;
+                Some((sup_id, sigs))
+            }
             _ => None,
         };
 
@@ -4704,8 +4956,20 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
         action: &BftAction,
     ) -> FedResult<BftActionOutcome> {
         match action {
-            BftAction::CreateMintQuote { quote_id, .. }
-            | BftAction::ConfirmDeposit { quote_id, .. } => {
+            BftAction::CreateMintQuote { quote_id, .. } => {
+                if let Some(q) = self.storage.load_deposit(quote_id)? {
+                    return Ok(BftActionOutcome::MintQuote(q.to_public()));
+                }
+            }
+            BftAction::ConfirmDeposit {
+                quote_id,
+                credited_outpoints,
+                ..
+            } => {
+                let sup_id = derive_supplemental_quote_id(quote_id, credited_outpoints);
+                if let Some(sup) = self.storage.load_deposit(&sup_id)? {
+                    return Ok(BftActionOutcome::MintQuote(sup.to_public()));
+                }
                 if let Some(q) = self.storage.load_deposit(quote_id)? {
                     return Ok(BftActionOutcome::MintQuote(q.to_public()));
                 }
@@ -4769,13 +5033,115 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
         Ok(BftActionOutcome::Applied)
     }
 
+    /// Returns `true` when `u` is a Hot/Cold vault UTXO at a deposit derivation index (`>= 1`)
+    /// whose address belongs to a deposit quote and whose outpoint has NOT yet been credited.
+    /// Prevents spending uncredited user deposit UTXOs in melt batches before `ConfirmDeposit`.
+    fn is_uncredited_deposit_utxo(&self, u: &VaultUtxoRecord) -> FedResult<bool> {
+        if u.derivation_index == 0 {
+            return Ok(false);
+        }
+        if !self
+            .storage
+            .has_deposit_with_addr_hash(&u.utxo.output.addr_hash)?
+        {
+            return Ok(false);
+        }
+        Ok(self
+            .storage
+            .is_deposit_outpoint_credited(&u.utxo.txid, u.outpoint.out_index)?
+            .is_none())
+    }
+
+    /// Returns `true` when at least one `Pending` melt with `MeltSpeed::Immediate` is queued
+    /// without an assigned batch (so distributed background sync can dispatch it immediately).
+    pub fn has_pending_immediate_melt(&self) -> FedResult<bool> {
+        Ok(self.storage.list_all_melts()?.into_iter().any(|m| {
+            m.state == MeltState::Pending && m.batch_id.is_none() && m.speed == MeltSpeed::Immediate
+        }))
+    }
+
+    /// Returns `true` if any melt included in `batch_id` requested `MeltSpeed::Immediate`.
+    pub fn batch_has_immediate_melt(&self, batch_id: &str) -> FedResult<bool> {
+        let Some(batch) = self.storage.load_melt_batch(batch_id)? else {
+            return Ok(false);
+        };
+        for qid in &batch.quote_ids {
+            if let Some(m) = self.storage.load_melt(qid)? {
+                if m.speed == MeltSpeed::Immediate {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
+
+    /// Fetch `address_history` in chunked batches (avoiding N+1 sequential L1 RPCs) and index
+    /// returned transactions by lowercase hex `addr_hash`.
+    fn fetch_batched_address_history(
+        &self,
+        addr_hashes: &[Hash32],
+        include_mempool: bool,
+    ) -> FedResult<BTreeMap<String, Vec<crate::rpc_client::AddressHistoryEntry>>> {
+        let mut by_addr: BTreeMap<String, Vec<crate::rpc_client::AddressHistoryEntry>> =
+            BTreeMap::new();
+        if addr_hashes.is_empty() {
+            return Ok(by_addr);
+        }
+        for chunk in addr_hashes.chunks(ADDRESS_HISTORY_BATCH_CHUNK) {
+            let chunk_hex: BTreeSet<String> = chunk.iter().map(hex::encode).collect();
+            let mut offset = 0usize;
+            loop {
+                let page = self.rpc.address_history(
+                    chunk,
+                    include_mempool,
+                    ADDRESS_HISTORY_PAGE_LIMIT,
+                    offset,
+                )?;
+                let count = page.len();
+                for entry in page {
+                    let mut target_addrs: BTreeSet<&str> = BTreeSet::new();
+                    for o in &entry.wallet_outputs {
+                        if chunk_hex.contains(o.addr_hash.as_str()) {
+                            target_addrs.insert(o.addr_hash.as_str());
+                        }
+                    }
+                    for addr in target_addrs {
+                        by_addr
+                            .entry(addr.to_string())
+                            .or_default()
+                            .push(entry.clone());
+                    }
+                }
+                if count < ADDRESS_HISTORY_PAGE_LIMIT {
+                    break;
+                }
+                offset = offset.saturating_add(count);
+            }
+        }
+        Ok(by_addr)
+    }
+
     /// Independently poll THIS guardian's local Scruple L1 full node for all confirmed deposits
-    /// matching pending or 30-day monitored mint quotes, returning ML-DSA-65 signed
-    /// [`DepositObservation`]s (`>= M` distinct guardians' observations are required to commit
-    /// `BftAction::ConfirmDeposit`) AND updating non-authoritative local confirmation progress
-    /// (`SeenMempool`, `confirmations`, `l1_txid`) for 0-conf mempool and `1..(needed-1)` block
-    /// deposits so `GET /v1/mint/quote/xsl/{quote_id}` reflects real-time progress.
+    /// matching pending, 30-day monitored, or already-`Paid`/`Issued` (overpayment/top-up) mint
+    /// quotes, returning ML-DSA-65 signed [`DepositObservation`]s (`>= M` distinct guardians'
+    /// observations are required to commit `BftAction::ConfirmDeposit`) AND updating
+    /// non-authoritative local confirmation progress (`SeenMempool`, `confirmations`, `l1_txid`).
     pub fn collect_local_deposit_observations(&self) -> FedResult<Vec<DepositObservation>> {
+        self.collect_local_deposit_observations_bounded(usize::MAX, true)
+    }
+
+    /// Bounded variant of [`Self::collect_local_deposit_observations`] used by peer BFT handlers:
+    /// - Uses a single `rpc.utxos()` pre-filter + chunked batched `address_history()` RPCs so
+    ///   hundreds of expired or stuck quotes never cause N+1 RPC stalls;
+    /// - Caps returned signed observations at `max_obs` (in deterministic `quote_id` order) to
+    ///   bound ML-DSA-65 CPU time and HTTP response body size;
+    /// - Skips `redb` write-commits when `update_progress == false` so peer GET RPCs never block
+    ///   on disk fsync.
+    pub fn collect_local_deposit_observations_bounded(
+        &self,
+        max_obs: usize,
+        update_progress: bool,
+    ) -> FedResult<Vec<DepositObservation>> {
         let local_id = self
             .quorum
             .local_guardian_id()
@@ -4783,144 +5149,234 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
         let state = self.load_state()?;
         let now = state.epoch_timestamp;
         let std_confs = self.config.l1_policy.standard_confirmations;
+
+        let mut deposits = self.storage.list_all_deposits()?;
+        deposits.sort_by(|a, b| a.quote_id.cmp(&b.quote_id));
+
+        // Collect all primary quotes still within their monitoring window.
+        let monitored: Vec<StoredDepositQuote> = deposits
+            .into_iter()
+            .filter(|q| {
+                !is_supplemental_quote_id(&q.quote_id)
+                    && q.state != MintQuoteState::DoubleSpendDetected
+                    && now <= q.monitor_until_unix
+            })
+            .collect();
+        if monitored.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        // Single batched `utxos` call across all monitored deposit addresses so expired / Paid /
+        // Issued quotes with zero uncredited live UTXOs are skipped in O(1) RPCs.
+        let all_monitored_addrs: Vec<Hash32> = monitored.iter().map(|q| q.addr_hash).collect();
+        let live_utxos = self.rpc.utxos(&all_monitored_addrs)?;
+        let mut addrs_with_uncredited_utxo: BTreeSet<Hash32> = BTreeSet::new();
+        for su in &live_utxos {
+            if self
+                .storage
+                .is_deposit_outpoint_credited(&su.utxo.txid, su.outpoint.out_index)?
+                .is_none()
+            {
+                addrs_with_uncredited_utxo.insert(su.utxo.output.addr_hash);
+            }
+        }
+
+        let candidates: Vec<StoredDepositQuote> = monitored
+            .into_iter()
+            .filter(|q| match q.state {
+                MintQuoteState::Unpaid | MintQuoteState::SeenMempool => {
+                    (update_progress && now <= q.expiry_unix)
+                        || addrs_with_uncredited_utxo.contains(&q.addr_hash)
+                }
+                MintQuoteState::Expired | MintQuoteState::Paid | MintQuoteState::Issued => {
+                    addrs_with_uncredited_utxo.contains(&q.addr_hash)
+                }
+                MintQuoteState::DoubleSpendDetected => false,
+            })
+            .collect();
+        if candidates.is_empty() {
+            return Ok(Vec::new());
+        }
+
         let dsproofs = self.rpc.dsproofs()?;
         let ds_txids: BTreeSet<String> = dsproofs.iter().map(|d| d.original_txid.clone()).collect();
-
-        let deposits = self.storage.list_all_deposits()?;
         let fed_txids = self.federation_originated_txids(true)?;
+
         let mut out = Vec::new();
-        // `(quote_id, l1_txid, confirmations)` local preview updates applied safely under lock.
         let mut progress_updates: Vec<(String, Hash32, u64)> = Vec::new();
-        for q in deposits {
-            if !matches!(
-                q.state,
-                MintQuoteState::Unpaid | MintQuoteState::SeenMempool | MintQuoteState::Expired
-            ) || now > q.monitor_until_unix
-            {
-                continue;
+
+        // Process candidate quotes in deterministic chunks of `ADDRESS_HISTORY_BATCH_CHUNK` so if
+        // `max_obs` is reached early (e.g. 32 observations during a large backlog), we don't even
+        // query L1 `address_history` for later chunks!
+        let max_obs_effective = max_obs.max(1);
+        for chunk in candidates.chunks(ADDRESS_HISTORY_BATCH_CHUNK) {
+            if !update_progress && out.len() >= max_obs_effective {
+                break;
             }
-            let history = self.rpc.address_history(&[q.addr_hash], true, 64, 0)?;
-            let addr_hex = hex::encode(q.addr_hash);
-            // H3: Enforce standard_confirmations for expired quotes (even in distributed mode
-            // where quotes don't transition to Expired locally) or when fast confs are paused.
-            let base_needed = if q.state == MintQuoteState::Expired
-                || now > q.expiry_unix
-                || state.fast_confirmations_paused
-            {
-                std_confs
-            } else {
-                q.required_confirmations
-            };
+            let chunk_addrs: Vec<Hash32> = chunk.iter().map(|q| q.addr_hash).collect();
+            let history_by_addr = self.fetch_batched_address_history(&chunk_addrs, true)?;
 
-            let mut candidate_entries: Vec<(Hash32, u64, u64)> = Vec::new();
-            let mut fast_candidate_sum: u64 = 0;
-
-            for entry in &history {
-                if ds_txids.contains(&entry.txid) {
-                    continue;
-                }
-                let Ok(raw_txid) = hex::decode(&entry.txid) else {
-                    continue;
-                };
-                let Ok(txid) = Hash32::try_from(raw_txid) else {
-                    continue;
-                };
-                // C2: Never credit federation-originated melt/sweep/transfer txs as user deposits.
-                if fed_txids.contains(&txid) {
-                    continue;
-                }
-                let mut received: u64 = 0;
-                for o in &entry.wallet_outputs {
-                    if o.addr_hash != addr_hex {
-                        continue;
-                    }
-                    if self
-                        .storage
-                        .is_deposit_outpoint_credited(&txid, o.out_index)?
-                        .is_some()
-                    {
-                        continue;
-                    }
-                    received = received.saturating_add(o.amount);
-                }
-                if received == 0 {
-                    continue;
-                }
-                if entry.confirmations >= base_needed {
-                    fast_candidate_sum = fast_candidate_sum.saturating_add(received);
-                }
-                candidate_entries.push((txid, received, entry.confirmations));
-            }
-
-            // H3: Enforce standard_confirmations if deposited amount exceeds fast_mint_max_grains.
-            let needed = if fast_candidate_sum > self.config.l1_policy.fast_mint_max_grains {
-                std_confs
-            } else {
-                base_needed
-            };
-
-            let mut ready_amount = 0u64;
-            let mut ready_min_confs: Option<u64> = None;
-            let mut ready_primary_txid: Option<(Hash32, u64)> = None;
-            let mut best_pending_confirmed: Option<(Hash32, u64)> = None;
-            let mut best_mempool: Option<Hash32> = None;
-
-            for (txid, received, confs) in candidate_entries {
-                if confs >= needed {
-                    ready_amount = ready_amount.saturating_add(received);
-                    ready_min_confs = Some(ready_min_confs.map(|c| c.min(confs)).unwrap_or(confs));
-                    let replace = ready_primary_txid.map(|(_, c)| confs > c).unwrap_or(true);
-                    if replace {
-                        ready_primary_txid = Some((txid, confs));
-                    }
-                } else if confs > 0 {
-                    let replace = best_pending_confirmed
-                        .map(|(_, c)| confs > c)
-                        .unwrap_or(true);
-                    if replace {
-                        best_pending_confirmed = Some((txid, confs));
-                    }
+            for q in chunk {
+                let addr_hex = hex::encode(q.addr_hash);
+                let history = history_by_addr
+                    .get(&addr_hex)
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[]);
+                // H3: Enforce standard_confirmations for expired quotes, Paid/Issued top-ups, or
+                // when fast confs are paused.
+                let base_needed = if matches!(
+                    q.state,
+                    MintQuoteState::Expired | MintQuoteState::Paid | MintQuoteState::Issued
+                ) || now > q.expiry_unix
+                    || state.fast_confirmations_paused
+                {
+                    std_confs
                 } else {
-                    best_mempool = Some(txid);
-                }
-            }
+                    q.required_confirmations
+                };
 
-            if let Some((l1_txid, _)) = ready_primary_txid {
-                let confs = ready_min_confs.unwrap_or(needed);
-                if q.state == MintQuoteState::Unpaid
-                    || q.confirmations != confs
-                    || q.l1_txid != Some(l1_txid)
-                {
-                    progress_updates.push((q.quote_id.clone(), l1_txid, confs));
-                }
-                if ready_amount >= self.config.limits.min_mint_grains
-                    && ready_amount <= self.config.limits.max_mint_grains
-                {
-                    let mut obs = DepositObservation {
-                        federation_id: self.federation_id,
-                        quote_id: q.quote_id,
-                        l1_txid,
-                        confirmed_grains: ready_amount,
-                        confirmations: confs,
-                        guardian_id: local_id,
-                        sig: Vec::new(),
+                let mut candidate_entries: Vec<(Hash32, u64, u64, Vec<u32>)> = Vec::new();
+                let mut fast_candidate_sum: u64 = 0;
+
+                for entry in history {
+                    if ds_txids.contains(&entry.txid) {
+                        continue;
+                    }
+                    let Ok(raw_txid) = hex::decode(&entry.txid) else {
+                        continue;
                     };
-                    obs.sig = self.quorum.sign_local_digest(&obs.digest())?.signature;
-                    out.push(obs);
+                    let Ok(txid) = Hash32::try_from(raw_txid) else {
+                        continue;
+                    };
+                    // C2: Never credit federation-originated melt/sweep/transfer txs as user deposits.
+                    if fed_txids.contains(&txid) {
+                        continue;
+                    }
+                    let mut received: u64 = 0;
+                    let mut out_indices: Vec<u32> = Vec::new();
+                    for o in &entry.wallet_outputs {
+                        if o.addr_hash != addr_hex {
+                            continue;
+                        }
+                        if self
+                            .storage
+                            .is_deposit_outpoint_credited(&txid, o.out_index)?
+                            .is_some()
+                        {
+                            continue;
+                        }
+                        received = received.saturating_add(o.amount);
+                        out_indices.push(o.out_index);
+                    }
+                    if received == 0 {
+                        continue;
+                    }
+                    if entry.confirmations >= base_needed {
+                        fast_candidate_sum = fast_candidate_sum.saturating_add(received);
+                    }
+                    candidate_entries.push((txid, received, entry.confirmations, out_indices));
                 }
-            } else if let Some((l1_txid, confs)) = best_pending_confirmed {
-                if q.state == MintQuoteState::Unpaid
-                    || q.confirmations != confs
-                    || q.l1_txid != Some(l1_txid)
-                {
-                    progress_updates.push((q.quote_id, l1_txid, confs));
+
+                // H3: Enforce standard_confirmations if deposited amount exceeds fast_mint_max_grains.
+                let needed = if fast_candidate_sum > self.config.l1_policy.fast_mint_max_grains {
+                    std_confs
+                } else {
+                    base_needed
+                };
+
+                let mut ready_amount = 0u64;
+                let mut ready_min_confs: Option<u64> = None;
+                let mut ready_primary_txid: Option<(Hash32, u64)> = None;
+                let mut ready_outpoints: Vec<(Hash32, u32)> = Vec::new();
+                let mut best_pending_confirmed: Option<(Hash32, u64)> = None;
+                let mut best_mempool: Option<Hash32> = None;
+
+                for (txid, received, confs, out_indices) in candidate_entries {
+                    if confs >= needed {
+                        ready_amount = ready_amount.saturating_add(received);
+                        ready_min_confs =
+                            Some(ready_min_confs.map(|c| c.min(confs)).unwrap_or(confs));
+                        // Deterministic tie-breaker (confs desc, txid asc) so all guardians agree
+                        // even when multiple deposits confirm in the same L1 block.
+                        let replace = ready_primary_txid
+                            .map(|(cur_txid, c)| confs > c || (confs == c && txid < cur_txid))
+                            .unwrap_or(true);
+                        if replace {
+                            ready_primary_txid = Some((txid, confs));
+                        }
+                        for oi in out_indices {
+                            ready_outpoints.push((txid, oi));
+                        }
+                    } else if confs > 0 {
+                        let replace = best_pending_confirmed
+                            .map(|(cur_txid, c)| confs > c || (confs == c && txid < cur_txid))
+                            .unwrap_or(true);
+                        if replace {
+                            best_pending_confirmed = Some((txid, confs));
+                        }
+                    } else {
+                        best_mempool = Some(txid);
+                    }
                 }
-            } else if let Some(l1_txid) = best_mempool {
-                if q.state == MintQuoteState::Unpaid
-                    || q.confirmations != 0
-                    || q.l1_txid != Some(l1_txid)
+                ready_outpoints.sort();
+                ready_outpoints.dedup();
+
+                if let Some((l1_txid, _)) = ready_primary_txid {
+                    let confs = ready_min_confs.unwrap_or(needed);
+                    if update_progress
+                        && matches!(
+                            q.state,
+                            MintQuoteState::Unpaid
+                                | MintQuoteState::SeenMempool
+                                | MintQuoteState::Expired
+                        )
+                        && (q.state == MintQuoteState::Unpaid
+                            || q.confirmations != confs
+                            || q.l1_txid != Some(l1_txid))
+                    {
+                        progress_updates.push((q.quote_id.clone(), l1_txid, confs));
+                    }
+                    if out.len() < max_obs_effective
+                        && ready_amount >= self.config.limits.min_mint_grains
+                        && ready_amount <= self.config.limits.max_mint_grains
+                        && !ready_outpoints.is_empty()
+                    {
+                        let mut obs = DepositObservation {
+                            federation_id: self.federation_id,
+                            quote_id: q.quote_id.clone(),
+                            l1_txid,
+                            confirmed_grains: ready_amount,
+                            confirmations: confs,
+                            credited_outpoints: ready_outpoints,
+                            guardian_id: local_id,
+                            sig: Vec::new(),
+                        };
+                        obs.sig = self.quorum.sign_local_digest(&obs.digest())?.signature;
+                        out.push(obs);
+                    }
+                } else if update_progress
+                    && matches!(
+                        q.state,
+                        MintQuoteState::Unpaid
+                            | MintQuoteState::SeenMempool
+                            | MintQuoteState::Expired
+                    )
                 {
-                    progress_updates.push((q.quote_id, l1_txid, 0));
+                    if let Some((l1_txid, confs)) = best_pending_confirmed {
+                        if q.state == MintQuoteState::Unpaid
+                            || q.confirmations != confs
+                            || q.l1_txid != Some(l1_txid)
+                        {
+                            progress_updates.push((q.quote_id.clone(), l1_txid, confs));
+                        }
+                    } else if let Some(l1_txid) = best_mempool {
+                        if q.state == MintQuoteState::Unpaid
+                            || q.confirmations != 0
+                            || q.l1_txid != Some(l1_txid)
+                        {
+                            progress_updates.push((q.quote_id.clone(), l1_txid, 0));
+                        }
+                    }
                 }
             }
         }
@@ -4928,7 +5384,7 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
         // Persist non-authoritative local progress under `self.inner` lock, re-checking current
         // quote state inside `wtx` so a concurrent BFT `ConfirmDeposit` (`Paid`) or `Mint`
         // (`Issued`) is NEVER overwritten!
-        if !progress_updates.is_empty() {
+        if update_progress && !progress_updates.is_empty() {
             let _guard = self.inner.lock().unwrap();
             let wtx = self.storage.begin_write()?;
             for (quote_id, l1_txid, confs) in progress_updates {
@@ -6186,18 +6642,21 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
                 l1_txid,
                 confirmed_grains,
                 confirmations,
+                credited_outpoints,
                 observations,
             } => {
+                if is_supplemental_quote_id(quote_id) {
+                    return Err(FedError::InvalidRequest(format!(
+                        "ConfirmDeposit target {quote_id} must be a primary mint quote"
+                    )));
+                }
                 let q = self
                     .storage
                     .load_deposit(quote_id)?
                     .ok_or_else(|| FedError::NotFound(format!("mint quote {quote_id}")))?;
-                if !matches!(
-                    q.state,
-                    MintQuoteState::Unpaid | MintQuoteState::SeenMempool | MintQuoteState::Expired
-                ) {
+                if q.state == MintQuoteState::DoubleSpendDetected {
                     return Err(FedError::Conflict(format!(
-                        "mint quote {quote_id} already in state {:?}",
+                        "mint quote {quote_id} is in state {:?}",
                         q.state
                     )));
                 }
@@ -6208,18 +6667,49 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
                         "confirmed deposit amount out of bounds".into(),
                     ));
                 }
+                if credited_outpoints.is_empty() {
+                    return Err(FedError::InvalidRequest(
+                        "ConfirmDeposit requires at least one credited outpoint".into(),
+                    ));
+                }
+                if !credited_outpoints.windows(2).all(|w| w[0] < w[1]) {
+                    return Err(FedError::InvalidRequest(
+                        "ConfirmDeposit credited_outpoints must be strictly sorted and unique"
+                            .into(),
+                    ));
+                }
                 // C2: Never allow a federation-originated melt/sweep txid to confirm a user deposit.
-                if self.federation_originated_txids(false)?.contains(l1_txid) {
+                let fed_txids = self.federation_originated_txids(false)?;
+                if fed_txids.contains(l1_txid) {
                     return Err(FedError::PolicyViolation(
                         "ConfirmDeposit cannot credit a federation-originated melt/sweep transaction"
                             .into(),
                     ));
                 }
-                // H3: Enforce standard_confirmations when quote is expired (even if distributed
-                // quote stayed Unpaid/SeenMempool), fast confs are paused, OR actual confirmed
-                // amount exceeds fast_mint_max_grains!
-                let needed = if q.state == MintQuoteState::Expired
-                    || proposal_ts > q.expiry_unix
+                for (txid, out_index) in credited_outpoints {
+                    if fed_txids.contains(txid) {
+                        return Err(FedError::PolicyViolation(
+                            "ConfirmDeposit outpoint belongs to a federation-originated melt/sweep transaction"
+                                .into(),
+                        ));
+                    }
+                    if let Some(prev_qid) = self
+                        .storage
+                        .is_deposit_outpoint_credited(txid, *out_index)?
+                    {
+                        return Err(FedError::Conflict(format!(
+                            "deposit outpoint {}:{} already credited to {prev_qid}",
+                            hex::encode(txid),
+                            out_index
+                        )));
+                    }
+                }
+                // H3: Enforce standard_confirmations when quote is expired, already Paid/Issued
+                // (additional deposit/overpayment), fast confs paused, OR exceeds fast_mint_max_grains.
+                let needed = if matches!(
+                    q.state,
+                    MintQuoteState::Expired | MintQuoteState::Paid | MintQuoteState::Issued
+                ) || proposal_ts > q.expiry_unix
                     || state.fast_confirmations_paused
                     || *confirmed_grains > self.config.l1_policy.fast_mint_max_grains
                 {
@@ -6246,6 +6736,7 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
                         && obs.l1_txid == *l1_txid
                         && obs.confirmed_grains == *confirmed_grains
                         && obs.confirmations >= needed
+                        && obs.credited_outpoints == *credited_outpoints
                         && !valid_guardians.contains(&obs.guardian_id)
                         && obs.verify(&self.quorum).is_ok()
                     {
@@ -6427,6 +6918,17 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
                     return Err(FedError::Conflict(format!(
                         "melt quote {quote_id} already exists"
                     )));
+                }
+                if !is_replay && self.config.max_active_unpaid_melt_quotes > 0 {
+                    let active_unpaid = self
+                        .storage
+                        .count_active_unpaid_melts(state.epoch_timestamp)?;
+                    if active_unpaid >= self.config.max_active_unpaid_melt_quotes {
+                        return Err(FedError::PolicyViolation(format!(
+                            "active unpaid melt quote cap reached ({active_unpaid}/{})",
+                            self.config.max_active_unpaid_melt_quotes
+                        )));
+                    }
                 }
                 let _ = parse_bech32m_for_network(&req.address, self.config.network)?;
                 if req.amount_grains < self.config.limits.min_melt_grains.max(DUST_FLOOR)
@@ -7423,6 +7925,7 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
                     issued_response: None,
                     guardian_sigs: Vec::new(),
                     credited_l1_txids: Vec::new(),
+                    additional_quote_ids: Vec::new(),
                 };
                 FedStorage::write_deposit_in_wtx(wtx, &stored)?;
                 let (tid, lc, root) = active_snapshot(wtx, state.active_tree_id)?;
@@ -7438,6 +7941,7 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
                 l1_txid,
                 confirmed_grains,
                 confirmations,
+                credited_outpoints,
                 ..
             } => {
                 let mut q = self
@@ -7445,18 +7949,96 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
                     .load_deposit(quote_id)?
                     .ok_or_else(|| FedError::NotFound(format!("mint quote {quote_id}")))?;
                 state.epoch_id += 1;
-                q.state = MintQuoteState::Paid;
-                q.l1_txid = Some(*l1_txid);
-                if !q.credited_l1_txids.contains(l1_txid) {
-                    q.credited_l1_txids.push(*l1_txid);
+                let mut new_txids: Vec<Hash32> = Vec::new();
+                new_txids.push(*l1_txid);
+                for (txid, _) in credited_outpoints {
+                    if !new_txids.contains(txid) {
+                        new_txids.push(*txid);
+                    }
                 }
-                q.credited_grains = *confirmed_grains;
-                q.confirmations = *confirmations;
-                q.used_fast_confirmations =
-                    *confirmations < self.config.l1_policy.standard_confirmations;
-                FedStorage::write_deposit_in_wtx(wtx, &q)?;
+                let outcome_quote = match q.state {
+                    MintQuoteState::Unpaid
+                    | MintQuoteState::SeenMempool
+                    | MintQuoteState::Expired => {
+                        q.state = MintQuoteState::Paid;
+                        q.l1_txid = Some(*l1_txid);
+                        for txid in &new_txids {
+                            if !q.credited_l1_txids.contains(txid) {
+                                q.credited_l1_txids.push(*txid);
+                            }
+                        }
+                        q.credited_grains = *confirmed_grains;
+                        q.confirmations = *confirmations;
+                        q.used_fast_confirmations =
+                            *confirmations < self.config.l1_policy.standard_confirmations;
+                        FedStorage::mark_deposit_outpoints_credited_in_wtx(
+                            wtx,
+                            credited_outpoints,
+                            &q.quote_id,
+                        )?;
+                        FedStorage::write_deposit_in_wtx(wtx, &q)?;
+                        q.to_public()
+                    }
+                    MintQuoteState::Paid
+                        if q.credited_grains
+                            .checked_add(*confirmed_grains)
+                            .map(|tot| tot <= self.config.limits.max_mint_grains)
+                            .unwrap_or(false) =>
+                    {
+                        q.credited_grains = q.credited_grains.saturating_add(*confirmed_grains);
+                        for txid in &new_txids {
+                            if !q.credited_l1_txids.contains(txid) {
+                                q.credited_l1_txids.push(*txid);
+                            }
+                        }
+                        FedStorage::mark_deposit_outpoints_credited_in_wtx(
+                            wtx,
+                            credited_outpoints,
+                            &q.quote_id,
+                        )?;
+                        FedStorage::write_deposit_in_wtx(wtx, &q)?;
+                        q.to_public()
+                    }
+                    _ => {
+                        let sup_id = derive_supplemental_quote_id(&q.quote_id, credited_outpoints);
+                        let sup = StoredDepositQuote {
+                            quote_id: sup_id.clone(),
+                            tier: q.tier,
+                            derivation_index: q.derivation_index,
+                            address: q.address.clone(),
+                            addr_hash: q.addr_hash,
+                            requested_amount_grains: *confirmed_grains,
+                            credited_grains: *confirmed_grains,
+                            confirmations: *confirmations,
+                            required_confirmations: self.config.l1_policy.standard_confirmations,
+                            state: MintQuoteState::Paid,
+                            created_unix: state.epoch_timestamp,
+                            expiry_unix: q.expiry_unix,
+                            monitor_until_unix: q.monitor_until_unix,
+                            l1_txid: Some(*l1_txid),
+                            used_fast_confirmations: false,
+                            fast_reorg_absorbed: false,
+                            issued_request_hash: None,
+                            issued_response: None,
+                            guardian_sigs: Vec::new(),
+                            credited_l1_txids: new_txids,
+                            additional_quote_ids: Vec::new(),
+                        };
+                        if !q.additional_quote_ids.contains(&sup_id) {
+                            q.additional_quote_ids.push(sup_id.clone());
+                        }
+                        FedStorage::mark_deposit_outpoints_credited_in_wtx(
+                            wtx,
+                            credited_outpoints,
+                            &sup_id,
+                        )?;
+                        FedStorage::write_deposit_in_wtx(wtx, &q)?;
+                        FedStorage::write_deposit_in_wtx(wtx, &sup)?;
+                        sup.to_public()
+                    }
+                };
                 let (tid, lc, root) = active_snapshot(wtx, state.active_tree_id)?;
-                Ok((BftActionOutcome::MintQuote(q.to_public()), tid, lc, root))
+                Ok((BftActionOutcome::MintQuote(outcome_quote), tid, lc, root))
             }
             BftAction::RecordFastConfReorg { quote_id, .. } => {
                 let mut q = self
@@ -8819,6 +9401,27 @@ fn melt_record_to_response(rec: &StoredMeltRecord, request_id: &str) -> MeltResp
         epoch_timestamp: rec.last_epoch_timestamp,
         guardian_sigs: rec.guardian_sigs.clone(),
     }
+}
+
+fn is_supplemental_quote_id(quote_id: &str) -> bool {
+    quote_id.contains("_ext_")
+}
+
+/// Deterministically derive the child `PAID` quote ID for an additional confirmed deposit
+/// arriving to an already-`ISSUED` (or cap-full `PAID`) quote's address (#4).
+fn derive_supplemental_quote_id(
+    parent_quote_id: &str,
+    credited_outpoints: &[(Hash32, u32)],
+) -> String {
+    let mut buf = Vec::with_capacity(parent_quote_id.len() + 4 + credited_outpoints.len() * 36);
+    buf.extend_from_slice(parent_quote_id.as_bytes());
+    buf.extend_from_slice(&(credited_outpoints.len() as u32).to_le_bytes());
+    for (txid, out_index) in credited_outpoints {
+        buf.extend_from_slice(txid);
+        buf.extend_from_slice(&out_index.to_le_bytes());
+    }
+    let digest = blake3_domain(b"scruple-ecash-supquote-v1", &buf);
+    format!("{parent_quote_id}_ext_{}", hex::encode(&digest[..8]))
 }
 
 fn decode_stark_proof(b64: &str, max_bytes: usize) -> FedResult<Vec<u8>> {
@@ -11610,6 +12213,7 @@ mod tests {
             l1_txid: dep_txid,
             confirmed_grains: 120_000,
             confirmations: obs0[0].confirmations,
+            credited_outpoints: obs0[0].credited_outpoints.clone(),
             observations: vec![obs0[0].clone(), obs1[0].clone()],
         };
         let next_seq = nodes[0].bft_replica_state().unwrap().current_epoch_seq + 1;
@@ -11638,6 +12242,7 @@ mod tests {
                 l1_txid: dep_txid,
                 confirmed_grains: 120_000,
                 confirmations: obs0[0].confirmations,
+                credited_outpoints: obs0[0].credited_outpoints.clone(),
                 observations: vec![obs0[0].clone(), obs1[0].clone(), obs2[0].clone()],
             },
         );
@@ -12130,6 +12735,7 @@ mod tests {
                 l1_txid: dep_txid,
                 confirmed_grains: 90_000,
                 confirmations: obs[0].confirmations,
+                credited_outpoints: obs[0].credited_outpoints.clone(),
                 observations: obs,
             },
         );
@@ -12301,6 +12907,7 @@ mod tests {
                 l1_txid: dep_txid,
                 confirmed_grains: 120_000,
                 confirmations: dep_obs[0].confirmations,
+                credited_outpoints: dep_obs[0].credited_outpoints.clone(),
                 observations: dep_obs,
             },
         );
@@ -12758,6 +13365,7 @@ mod tests {
                 l1_txid: dep_txid,
                 confirmed_grains: 120_000,
                 confirmations: dep_obs[0].confirmations,
+                credited_outpoints: dep_obs[0].credited_outpoints.clone(),
                 observations: dep_obs,
             },
         );
@@ -12982,6 +13590,7 @@ mod tests {
                 l1_txid: dep_txid,
                 confirmed_grains: 80_000,
                 confirmations: dep_obs[0].confirmations,
+                credited_outpoints: dep_obs[0].credited_outpoints.clone(),
                 observations: dep_obs,
             },
         );
@@ -13243,6 +13852,7 @@ mod tests {
                 l1_txid: dep_txid,
                 confirmed_grains: 1_000_000,
                 confirmations: 6,
+                credited_outpoints: obs[0].credited_outpoints.clone(),
                 observations: obs,
             },
         );
@@ -13356,6 +13966,7 @@ mod tests {
                 l1_txid: dep_txid,
                 confirmed_grains: 500_000,
                 confirmations: obs[0].confirmations,
+                credited_outpoints: obs[0].credited_outpoints.clone(),
                 observations: obs,
             },
         );
@@ -13619,6 +14230,7 @@ mod tests {
                 l1_txid: dep_txid,
                 confirmed_grains: 200_000,
                 confirmations: obs[0].confirmations,
+                credited_outpoints: obs[0].credited_outpoints.clone(),
                 observations: obs,
             },
         );
@@ -14776,6 +15388,7 @@ mod tests {
                 l1_txid: dep_txid,
                 confirmed_grains: 200_000,
                 confirmations: 6,
+                credited_outpoints: dep_obs[0].credited_outpoints.clone(),
                 observations: dep_obs,
             },
         );
@@ -15177,6 +15790,7 @@ mod tests {
                 l1_txid: dep_txid,
                 confirmed_grains: fast_amt,
                 confirmations: fast_confs,
+                credited_outpoints: dep_obs[0].credited_outpoints.clone(),
                 observations: dep_obs,
             },
         );

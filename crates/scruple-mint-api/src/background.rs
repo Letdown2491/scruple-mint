@@ -183,6 +183,25 @@ where
                         let _ = sync_driver
                             .tick_distributed_l1_sync_leader(DEFAULT_CLOCK_MAX_LAG_SECS)
                             .await;
+                        // Dispatch Immediate melts on the fast l1_sync cadence instead of waiting
+                        // for the full `melt_batch_interval` (e.g. 120s).
+                        if sync_driver.is_current_leader().await {
+                            let eng_imm = Arc::clone(sync_driver.engine());
+                            let has_imm = tokio::task::spawn_blocking(move || {
+                                eng_imm.has_pending_immediate_melt()
+                            })
+                            .await
+                            .ok()
+                            .and_then(Result::ok)
+                            .unwrap_or(false);
+                            if has_imm {
+                                if let Err(e) = sync_driver.tick_distributed_melts().await {
+                                    eprintln!(
+                                        "[scruple-mint] distributed immediate melt batch error: {e}"
+                                    );
+                                }
+                            }
+                        }
                     } else if let Err(e) = sync_driver.check_leader_watchdog().await {
                         eprintln!("[scruple-mint] distributed leader watchdog error: {e}");
                     }

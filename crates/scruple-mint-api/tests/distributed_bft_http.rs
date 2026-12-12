@@ -1269,6 +1269,7 @@ async fn distributed_bft_audit_hardening_c2_c3_c4_h2_h3_m4() {
         l1_txid: dep_txid_h3,
         confirmed_grains: 75_000,
         confirmations: 0,
+        credited_outpoints: vec![(dep_txid_h3, 0)],
         guardian_id: h3_byz_gid,
         sig: Vec::new(),
     };
@@ -1526,6 +1527,7 @@ async fn wave2_c3_c7_h4_h5_m1_distributed_http_regressions() {
             l1_txid: [0x55; 32],
             confirmed_grains: 120_000,
             confirmations: 6,
+            credited_outpoints: vec![([0x55; 32], 0)],
             observations: vec![],
         },
     );
@@ -2254,6 +2256,242 @@ async fn distributed_l1_sync_leader_does_not_starve_confirmations_or_deposits_be
     );
 
     for node in &nodes {
+        let _ = node.shutdown_tx.send(true);
+    }
+}
+
+#[tokio::test]
+async fn pentest_distributed_deposit_backlog_and_overpayment_crediting() {
+    let rpc = MockScrupleL1Rpc::new(Network::Devnet);
+    let tmp1 = tempfile::tempdir().unwrap();
+    let db_paths1: Vec<PathBuf> = (0..4)
+        .map(|i| tmp1.path().join(format!("g{i}.redb")))
+        .collect();
+    let (nodes, _, _, _) = spawn_four_server_cluster(rpc.clone(), &db_paths1).await;
+    let client = reqwest::Client::new();
+
+    // Bootstrap consensus clock.
+    let idx0 = current_leader_idx(&nodes).await;
+    let _ = nodes[idx0].driver.tick_distributed_clock().await.unwrap();
+
+    // 1. Create a 12-quote backlog (within the test cluster's 15 Hot HD slots):
+    //    fund 10 of them on L1 and leave 2 unpaid, verifying batched L1 scanning, deterministic
+    //    `max_obs` bounding (`collect_local_deposit_observations_bounded`), and peer deposit-obs
+    //    fan-out confirm deposits cleanly without stalling.
+    let mut quotes: Vec<MintQuote> = Vec::with_capacity(12);
+    for _ in 0..12 {
+        let mq: MintQuote = client
+            .post(format!("{}/v1/mint/quote/xsl", nodes[0].public_url))
+            .json(&MintQuoteRequest {
+                amount_grains: 100_000,
+            })
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        quotes.push(mq);
+    }
+    let mut outputs = Vec::new();
+    for mq in &quotes[..10] {
+        let (_, addr_hash) = parse_bech32m_for_network(&mq.address, Network::Devnet).unwrap();
+        outputs.push(Output::new_v2(addr_hash, 100_000));
+    }
+    rpc.credit_confirmed_outputs(outputs);
+    rpc.mine_empty_blocks(3);
+
+    // Verify bounded observation collection deterministically caps at `max_obs` without redb writes.
+    let bounded_obs = nodes[0]
+        .engine
+        .collect_local_deposit_observations_bounded(4, false)
+        .unwrap();
+    assert_eq!(
+        bounded_obs.len(),
+        4,
+        "collect_local_deposit_observations_bounded must cap signed observations at max_obs"
+    );
+    assert!(
+        bounded_obs
+            .windows(2)
+            .all(|w| w[0].quote_id < w[1].quote_id),
+        "bounded observations must be deterministically ordered by quote_id"
+    );
+
+    // Confirm 4 deposits via distributed BFT `tick_distributed_deposits`.
+    let mut total_confirmed = 0usize;
+    for _ in 0..4 {
+        let lidx = current_leader_idx(&nodes).await;
+        let rep = nodes[lidx]
+            .driver
+            .tick_distributed_deposits()
+            .await
+            .unwrap();
+        total_confirmed += rep.quotes_confirmed;
+    }
+    assert_eq!(
+        total_confirmed, 4,
+        "distributed deposit consensus must confirm 1 deposit per leader turn without stalling"
+    );
+
+    for node in &nodes {
+        let _ = node.shutdown_tx.send(true);
+    }
+
+    // 2. Overpayment / additional-deposit crediting (#4) in distributed BFT mode:
+    let rpc2 = MockScrupleL1Rpc::new(Network::Devnet);
+    let tmp2 = tempfile::tempdir().unwrap();
+    let db_paths2: Vec<PathBuf> = (0..4)
+        .map(|i| tmp2.path().join(format!("g{i}.redb")))
+        .collect();
+    let (nodes2, _, _, _) = spawn_four_server_cluster(rpc2.clone(), &db_paths2).await;
+    let l0 = current_leader_idx(&nodes2).await;
+    let _ = nodes2[l0].driver.tick_distributed_clock().await.unwrap();
+
+    let mq_ov: MintQuote = client
+        .post(format!("{}/v1/mint/quote/xsl", nodes2[0].public_url))
+        .json(&MintQuoteRequest {
+            amount_grains: 1_000_000,
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let (_, ov_hash) = parse_bech32m_for_network(&mq_ov.address, Network::Devnet).unwrap();
+
+    // Deposit #1: 1,000,000 grains -> Paid with credited_grains == 1,000,000.
+    rpc2.credit_confirmed_outputs(vec![Output::new_v2(ov_hash, 1_000_000)]);
+    rpc2.mine_empty_blocks(3);
+    let l1 = current_leader_idx(&nodes2).await;
+    let rep1 = nodes2[l1].driver.tick_distributed_deposits().await.unwrap();
+    assert_eq!(rep1.quotes_confirmed, 1);
+    let q_after1: MintQuote = client
+        .get(format!(
+            "{}/v1/mint/quote/xsl/{}",
+            nodes2[0].public_url, mq_ov.quote_id
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(q_after1.state, MintQuoteState::Paid);
+    assert_eq!(q_after1.credited_grains, 1_000_000);
+
+    // Deposit #2 (while still PAID): another 1,000,000 grains -> tops up in-place to 2,000,000!
+    rpc2.credit_confirmed_outputs(vec![Output::new_v2(ov_hash, 1_000_000)]);
+    rpc2.mine_empty_blocks(3);
+    let l2 = current_leader_idx(&nodes2).await;
+    let rep2 = nodes2[l2].driver.tick_distributed_deposits().await.unwrap();
+    assert_eq!(rep2.quotes_confirmed, 1);
+    let q_after2: MintQuote = client
+        .get(format!(
+            "{}/v1/mint/quote/xsl/{}",
+            nodes2[0].public_url, mq_ov.quote_id
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(q_after2.state, MintQuoteState::Paid);
+    assert_eq!(
+        q_after2.credited_grains, 2_000_000,
+        "#4: second confirmed deposit while PAID must top up credited_grains to 2,000,000"
+    );
+
+    // Mint the full 2,000,000 grains -> parent quote transitions to ISSUED.
+    let mint1_resp: MintResponse = client
+        .post(format!("{}/v1/mint/xsl", nodes2[1].public_url))
+        .json(&MintRequest {
+            quote_id: mq_ov.quote_id.clone(),
+            tree_id: 0,
+            outputs: vec![MintOutputSpec {
+                amount: 2_000_000,
+                lock_hash: BEARER_LOCK_HASH,
+                note_id: compute_note_id(&[0xAB; 32]),
+                recovery_hint: None,
+            }],
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(mint1_resp.leaf_indices.len(), 1);
+
+    // Deposit #3 (AFTER parent quote is ISSUED!): another 1,000,000 grains -> creates deterministic
+    // supplemental PAID quote with M-of-N guardian_sigs, surfaced in `additional_quote_ids`!
+    rpc2.credit_confirmed_outputs(vec![Output::new_v2(ov_hash, 1_000_000)]);
+    rpc2.mine_empty_blocks(3);
+    let l3 = current_leader_idx(&nodes2).await;
+    let rep3 = nodes2[l3].driver.tick_distributed_deposits().await.unwrap();
+    assert_eq!(rep3.quotes_confirmed, 1);
+
+    let q_after3: MintQuote = client
+        .get(format!(
+            "{}/v1/mint/quote/xsl/{}",
+            nodes2[0].public_url, mq_ov.quote_id
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(q_after3.state, MintQuoteState::Issued);
+    assert_eq!(
+        q_after3.additional_quote_ids.len(),
+        1,
+        "#4: extra deposit after ISSUED must surface supplemental quote in additional_quote_ids"
+    );
+    let sup_qid = &q_after3.additional_quote_ids[0];
+    let sup_q: MintQuote = client
+        .get(format!(
+            "{}/v1/mint/quote/xsl/{sup_qid}",
+            nodes2[0].public_url
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(sup_q.state, MintQuoteState::Paid);
+    assert_eq!(sup_q.credited_grains, 1_000_000);
+    assert!(
+        sup_q.guardian_sigs.len() >= 3,
+        "supplemental quote must carry >= M (3) ML-DSA-65 guardian_sigs"
+    );
+    nodes2[0].engine.verify_mint_quote_sigs(&sup_q).unwrap();
+
+    // Mint the supplemental quote end-to-end -> total minted = 3,000,000, zero stranded funds!
+    let mint2_resp: MintResponse = client
+        .post(format!("{}/v1/mint/xsl", nodes2[2].public_url))
+        .json(&MintRequest {
+            quote_id: sup_qid.clone(),
+            tree_id: 0,
+            outputs: vec![MintOutputSpec {
+                amount: 1_000_000,
+                lock_hash: BEARER_LOCK_HASH,
+                note_id: compute_note_id(&[0xCD; 32]),
+                recovery_hint: None,
+            }],
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(mint2_resp.leaf_indices.len(), 1);
+
+    for node in &nodes2 {
         let _ = node.shutdown_tx.send(true);
     }
 }

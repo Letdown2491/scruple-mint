@@ -191,6 +191,10 @@ pub struct StoredDepositQuote {
     /// All L1 transaction IDs whose outputs were credited toward this deposit quote (H3 reorg safety).
     #[serde(default)]
     pub credited_l1_txids: Vec<Hash32>,
+    /// Supplemental `PAID` quote IDs created for additional confirmed deposits to this address
+    /// after this quote was already `ISSUED` (or could not absorb more under `max_mint_grains`).
+    #[serde(default)]
+    pub additional_quote_ids: Vec<String>,
 }
 
 impl StoredDepositQuote {
@@ -207,6 +211,7 @@ impl StoredDepositQuote {
             monitor_until_unix: self.monitor_until_unix,
             l1_txid: self.l1_txid,
             guardian_sigs: self.guardian_sigs.clone(),
+            additional_quote_ids: self.additional_quote_ids.clone(),
         }
     }
 }
@@ -1329,11 +1334,34 @@ impl FedStorage {
             let (_, val) = item.map_err(|e| FedError::Storage(e.to_string()))?;
             let q: StoredDepositQuote = serde_json::from_slice(val.value())
                 .map_err(|e| FedError::Storage(format!("decode deposit quote: {e}")))?;
+            // Exclude quotes with mined on-chain confirmations (`confirmations >= 1`) so real
+            // funded deposits awaiting quorum credit never starve new unpaid mint quotes.
             if matches!(
                 q.state,
                 MintQuoteState::Unpaid | MintQuoteState::SeenMempool
-            ) && now_unix <= q.expiry_unix
+            ) && q.confirmations == 0
+                && now_unix <= q.expiry_unix
             {
+                count += 1;
+            }
+        }
+        Ok(count)
+    }
+
+    pub fn count_active_unpaid_melts(&self, now_unix: u64) -> FedResult<usize> {
+        let rtx = self
+            .db
+            .begin_read()
+            .map_err(|e| FedError::Storage(e.to_string()))?;
+        let tbl = rtx
+            .open_table(MELTS_TABLE)
+            .map_err(|e| FedError::Storage(e.to_string()))?;
+        let mut count = 0usize;
+        for item in tbl.iter().map_err(|e| FedError::Storage(e.to_string()))? {
+            let (_, val) = item.map_err(|e| FedError::Storage(e.to_string()))?;
+            let m: StoredMeltRecord = serde_json::from_slice(val.value())
+                .map_err(|e| FedError::Storage(format!("decode melt record: {e}")))?;
+            if m.state == MeltState::Unpaid && now_unix <= m.expiry_unix {
                 count += 1;
             }
         }
