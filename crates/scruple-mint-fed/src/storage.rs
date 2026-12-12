@@ -4,7 +4,7 @@
 //! crash-atomic updates across Merkle tree nodes, nullifier partitions, deposits, melts,
 //! idempotency caches, recovery hints, and Hot/Cold vault UTXOs.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeSet, VecDeque};
 use std::path::Path;
 
 use redb::backends::InMemoryBackend;
@@ -1318,9 +1318,29 @@ impl FedStorage {
         Ok(false)
     }
 
+    /// Collect all `addr_hash`es currently assigned to deposit quotes in `FED_DEPOSITS_TABLE`
+    /// in a single linear scan (avoids O(UTXOs × deposits) nested scans under engine lock).
+    pub fn deposit_addr_hashes(&self) -> FedResult<BTreeSet<Hash32>> {
+        let rtx = self
+            .db
+            .begin_read()
+            .map_err(|e| FedError::Storage(e.to_string()))?;
+        let tbl = rtx
+            .open_table(FED_DEPOSITS_TABLE)
+            .map_err(|e| FedError::Storage(e.to_string()))?;
+        let mut out = BTreeSet::new();
+        for item in tbl.iter().map_err(|e| FedError::Storage(e.to_string()))? {
+            let (_, val) = item.map_err(|e| FedError::Storage(e.to_string()))?;
+            let q: StoredDepositQuote = serde_json::from_slice(val.value())
+                .map_err(|e| FedError::Storage(format!("decode deposit quote: {e}")))?;
+            out.insert(q.addr_hash);
+        }
+        Ok(out)
+    }
+
     /// Count currently active (unpaid & unexpired) mint quotes (H1 HD-pool exhaustion cap).
     /// Counts both `Unpaid` and `SeenMempool` (pre-confirmation) so distributed BFT validation
-    /// remains 100% deterministic regardless of local mempool observation state.
+    /// remains 100% deterministic regardless of local mempool or confirmation progress state.
     pub fn count_active_unpaid_deposits(&self, now_unix: u64) -> FedResult<usize> {
         let rtx = self
             .db
@@ -1334,13 +1354,10 @@ impl FedStorage {
             let (_, val) = item.map_err(|e| FedError::Storage(e.to_string()))?;
             let q: StoredDepositQuote = serde_json::from_slice(val.value())
                 .map_err(|e| FedError::Storage(format!("decode deposit quote: {e}")))?;
-            // Exclude quotes with mined on-chain confirmations (`confirmations >= 1`) so real
-            // funded deposits awaiting quorum credit never starve new unpaid mint quotes.
             if matches!(
                 q.state,
                 MintQuoteState::Unpaid | MintQuoteState::SeenMempool
-            ) && q.confirmations == 0
-                && now_unix <= q.expiry_unix
+            ) && now_unix <= q.expiry_unix
             {
                 count += 1;
             }

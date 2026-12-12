@@ -642,6 +642,16 @@ async fn run(cli: Cli) -> Result<(), String> {
             }
             let engine = Arc::new(loaded.engine);
 
+            let normalized_client_ip_header = client_ip_header
+                .as_ref()
+                .map(|h| h.trim().to_ascii_lowercase())
+                .filter(|h| !h.is_empty());
+            if normalized_client_ip_header.is_some() && !*trust_forwarded_for {
+                return Err(
+                    "--client-ip-header requires --trust-forwarded-for (refusing to silently ignore --client-ip-header)"
+                        .into(),
+                );
+            }
             let trusted_proxy_cidrs: Vec<IpCidr> = trusted_proxy_ips
                 .iter()
                 .map(|s| IpCidr::parse(s))
@@ -650,10 +660,7 @@ async fn run(cli: Cli) -> Result<(), String> {
                 trust_forwarded_for: *trust_forwarded_for,
                 trusted_proxy_hops: (*trusted_proxy_hops).max(1),
                 trusted_proxy_cidrs,
-                client_ip_header: client_ip_header
-                    .as_ref()
-                    .map(|h| h.trim().to_ascii_lowercase())
-                    .filter(|h| !h.is_empty()),
+                client_ip_header: normalized_client_ip_header,
                 explorer_base_url: explorer_url.clone(),
                 ..ApiConfig::default()
             };

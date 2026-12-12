@@ -105,22 +105,30 @@ impl IpCidr {
     }
 
     pub fn contains(&self, ip: IpAddr) -> bool {
-        match (self.network, ip) {
+        // Normalize IPv4-mapped IPv6 addresses (`::ffff:127.0.0.1` -> `127.0.0.1`) so dual-stack
+        // `[::]` listeners match IPv4 proxy CIDRs like `127.0.0.0/8` cleanly.
+        let net_canon = self.network.to_canonical();
+        let ip_canon = ip.to_canonical();
+        let effective_prefix = match (self.network, net_canon) {
+            (IpAddr::V6(_), IpAddr::V4(_)) => self.prefix_len.saturating_sub(96),
+            _ => self.prefix_len,
+        };
+        match (net_canon, ip_canon) {
             (IpAddr::V4(net), IpAddr::V4(addr)) => {
-                if self.prefix_len == 0 {
+                if effective_prefix == 0 {
                     return true;
                 }
                 let mask = u32::MAX
-                    .checked_shl(32 - u32::from(self.prefix_len))
+                    .checked_shl(32 - u32::from(effective_prefix))
                     .unwrap_or(0);
                 (u32::from(net) & mask) == (u32::from(addr) & mask)
             }
             (IpAddr::V6(net), IpAddr::V6(addr)) => {
-                if self.prefix_len == 0 {
+                if effective_prefix == 0 {
                     return true;
                 }
                 let mask = u128::MAX
-                    .checked_shl(128 - u32::from(self.prefix_len))
+                    .checked_shl(128 - u32::from(effective_prefix))
                     .unwrap_or(0);
                 (u128::from(net) & mask) == (u128::from(addr) & mask)
             }

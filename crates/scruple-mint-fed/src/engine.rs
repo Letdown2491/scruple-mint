@@ -2743,13 +2743,14 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
             .filter(|u| u.tier == VaultTier::HotPayoutPool)
             .map(|u| u.utxo.output.amount)
             .sum();
+        let deposit_addrs = self.storage.deposit_addr_hashes()?;
         let mut avail_hot_utxos: Vec<VaultUtxoRecord> = Vec::new();
         for u in &all_utxos {
             if u.tier == VaultTier::HotPayoutPool
                 && u.mature
                 && u.reserved_by_batch.is_none()
                 && !active_res.contains_key(&u.outpoint)
-                && !self.is_uncredited_deposit_utxo(u)?
+                && !self.is_uncredited_deposit_utxo(&deposit_addrs, u)?
             {
                 avail_hot_utxos.push(u.clone());
             }
@@ -3669,13 +3670,14 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
 
         let all_utxos = self.storage.list_vault_utxos()?;
         let active_res = self.active_utxo_reservations()?;
+        let deposit_addrs = self.storage.deposit_addr_hashes()?;
         let mut avail_hot_utxos: Vec<VaultUtxoRecord> = Vec::new();
         for u in &all_utxos {
             if u.tier == VaultTier::HotPayoutPool
                 && u.mature
                 && u.reserved_by_batch.is_none()
                 && !active_res.contains_key(&u.outpoint)
-                && !self.is_uncredited_deposit_utxo(u)?
+                && !self.is_uncredited_deposit_utxo(&deposit_addrs, u)?
             {
                 avail_hot_utxos.push(u.clone());
             }
@@ -3833,18 +3835,19 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
 
         if total_in < est_fee.saturating_add(DUST_FLOOR) {
             let active_res = self.active_utxo_reservations()?;
-            let mut extras: Vec<VaultUtxoRecord> = self
-                .storage
-                .list_vault_utxos()?
-                .into_iter()
-                .filter(|u| {
-                    u.tier == VaultTier::HotPayoutPool
-                        && u.mature
-                        && u.reserved_by_batch.is_none()
-                        && !active_res.contains_key(&u.outpoint)
-                        && u.outpoint != first_inp.outpoint
-                })
-                .collect();
+            let deposit_addrs = self.storage.deposit_addr_hashes()?;
+            let mut extras: Vec<VaultUtxoRecord> = Vec::new();
+            for u in self.storage.list_vault_utxos()? {
+                if u.tier == VaultTier::HotPayoutPool
+                    && u.mature
+                    && u.reserved_by_batch.is_none()
+                    && !active_res.contains_key(&u.outpoint)
+                    && u.outpoint != first_inp.outpoint
+                    && !self.is_uncredited_deposit_utxo(&deposit_addrs, &u)?
+                {
+                    extras.push(u);
+                }
+            }
             extras.sort_by_key(|u| u.outpoint);
             for u in extras {
                 total_in = total_in.saturating_add(u.utxo.output.amount);
@@ -5034,21 +5037,37 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
     }
 
     /// Returns `true` when `u` is a Hot/Cold vault UTXO at a deposit derivation index (`>= 1`)
-    /// whose address belongs to a deposit quote and whose outpoint has NOT yet been credited.
-    /// Prevents spending uncredited user deposit UTXOs in melt batches before `ConfirmDeposit`.
-    fn is_uncredited_deposit_utxo(&self, u: &VaultUtxoRecord) -> FedResult<bool> {
-        if u.derivation_index == 0 {
-            return Ok(false);
-        }
-        if !self
-            .storage
-            .has_deposit_with_addr_hash(&u.utxo.output.addr_hash)?
-        {
+    /// whose address belongs to `deposit_addrs` and whose outpoint has NOT yet been credited.
+    /// Prevents spending uncredited user deposit UTXOs in melt or anti-zombie sweep batches
+    /// before `ConfirmDeposit` commits, using a precomputed `BTreeSet` for O(log D) lookups.
+    fn is_uncredited_deposit_utxo(
+        &self,
+        deposit_addrs: &BTreeSet<Hash32>,
+        u: &VaultUtxoRecord,
+    ) -> FedResult<bool> {
+        self.is_uncredited_deposit_outpoint(
+            deposit_addrs,
+            u.derivation_index,
+            &u.utxo.output.addr_hash,
+            &u.utxo.txid,
+            u.outpoint.out_index,
+        )
+    }
+
+    fn is_uncredited_deposit_outpoint(
+        &self,
+        deposit_addrs: &BTreeSet<Hash32>,
+        derivation_index: u32,
+        addr_hash: &Hash32,
+        txid: &Hash32,
+        out_index: u32,
+    ) -> FedResult<bool> {
+        if derivation_index == 0 || !deposit_addrs.contains(addr_hash) {
             return Ok(false);
         }
         Ok(self
             .storage
-            .is_deposit_outpoint_credited(&u.utxo.txid, u.outpoint.out_index)?
+            .is_deposit_outpoint_credited(txid, out_index)?
             .is_none())
     }
 
@@ -6667,7 +6686,7 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
                         "confirmed deposit amount out of bounds".into(),
                     ));
                 }
-                if credited_outpoints.is_empty() {
+                if !is_replay && credited_outpoints.is_empty() {
                     return Err(FedError::InvalidRequest(
                         "ConfirmDeposit requires at least one credited outpoint".into(),
                     ));
@@ -7180,6 +7199,11 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
                 } else {
                     BTreeMap::new()
                 };
+                let deposit_addrs = if !is_replay {
+                    self.storage.deposit_addr_hashes()?
+                } else {
+                    BTreeSet::new()
+                };
                 let mut seen_outpoints = BTreeSet::new();
                 let mut total_in = 0u64;
                 for inp in inputs {
@@ -7202,6 +7226,17 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
                         ));
                     }
                     if !is_replay {
+                        if self.is_uncredited_deposit_outpoint(
+                            &deposit_addrs,
+                            derived.index,
+                            &inp.utxo.output.addr_hash,
+                            &inp.utxo.txid,
+                            inp.outpoint.out_index,
+                        )? {
+                            return Err(FedError::PolicyViolation(
+                                "ProposeMeltBatch cannot spend uncredited user deposit UTXO".into(),
+                            ));
+                        }
                         if active_reservations.contains_key(&inp.outpoint) {
                             return Err(FedError::PolicyViolation(
                                 "ProposeMeltBatch input OutPoint is already reserved by an active batch".into(),
@@ -7482,6 +7517,11 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
                 };
                 let mut seen_ops = BTreeSet::new();
                 let mut total_in = 0u64;
+                let deposit_addrs = if !is_replay {
+                    self.storage.deposit_addr_hashes()?
+                } else {
+                    BTreeSet::new()
+                };
                 for inp in inputs {
                     if !seen_ops.insert(inp.outpoint) {
                         return Err(FedError::PolicyViolation(
@@ -7502,6 +7542,18 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
                         ));
                     }
                     if !is_replay && inp.outpoint != first_batch_inp.outpoint {
+                        if self.is_uncredited_deposit_outpoint(
+                            &deposit_addrs,
+                            derived.index,
+                            &inp.utxo.output.addr_hash,
+                            &inp.utxo.txid,
+                            inp.outpoint.out_index,
+                        )? {
+                            return Err(FedError::PolicyViolation(
+                                "ProposeAntiZombieSweep extra input cannot spend uncredited user deposit UTXO"
+                                    .into(),
+                            ));
+                        }
                         let rec = local_utxos.get(&inp.outpoint).ok_or_else(|| {
                             FedError::PolicyViolation(
                                 "ProposeAntiZombieSweep extra input not found in VAULT_UTXOS_TABLE"
@@ -7971,11 +8023,13 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
                         q.confirmations = *confirmations;
                         q.used_fast_confirmations =
                             *confirmations < self.config.l1_policy.standard_confirmations;
-                        FedStorage::mark_deposit_outpoints_credited_in_wtx(
-                            wtx,
-                            credited_outpoints,
-                            &q.quote_id,
-                        )?;
+                        if !credited_outpoints.is_empty() {
+                            FedStorage::mark_deposit_outpoints_credited_in_wtx(
+                                wtx,
+                                credited_outpoints,
+                                &q.quote_id,
+                            )?;
+                        }
                         FedStorage::write_deposit_in_wtx(wtx, &q)?;
                         q.to_public()
                     }

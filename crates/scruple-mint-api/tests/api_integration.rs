@@ -1080,6 +1080,15 @@ async fn pentest_xff_multi_header_spoofing_untrusted_proxy_and_client_ip_header(
         }
     }
     let _ = srv_cf.shutdown_tx.send(true);
+
+    // 4. Dual-stack IPv4-mapped IPv6 normalization: `::ffff:127.0.0.1` MUST match `127.0.0.0/8`,
+    //    while `::ffff:192.0.2.1` MUST NOT match `127.0.0.0/8`.
+    let loopback_v4 = IpCidr::parse("127.0.0.0/8").unwrap();
+    assert!(loopback_v4.contains("::ffff:127.0.0.1".parse().unwrap()));
+    assert!(!loopback_v4.contains("::ffff:192.0.2.1".parse().unwrap()));
+    let lan_v4 = IpCidr::parse("10.0.0.0/8").unwrap();
+    assert!(lan_v4.contains("::ffff:10.1.2.3".parse().unwrap()));
+    assert!(!lan_v4.contains("::1".parse().unwrap()));
 }
 
 #[tokio::test]
