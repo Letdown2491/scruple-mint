@@ -7,7 +7,7 @@ use std::time::Duration;
 use clap::{Parser, Subcommand, ValueEnum};
 
 use scruple_cash_core::{Hash32, MeltSpeed, Network, PK_LEN};
-use scruple_cash_wallet::Wallet;
+use scruple_cash_wallet::{Wallet, WalletStore};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 enum CliNetwork {
@@ -247,6 +247,8 @@ async fn main() -> ExitCode {
 
 async fn run(cli: Cli) -> Result<(), String> {
     let network: Network = cli.network.into();
+    // Serialize concurrent `scruple-cash` CLI invocations targeting the same `--wallet-dir` (#5).
+    let _wallet_lock = WalletStore::lock_wallet_dir(&cli.wallet_dir).map_err(|e| e.to_string())?;
 
     match cli.command {
         Commands::Init { soft_cap } => {

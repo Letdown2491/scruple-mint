@@ -135,10 +135,12 @@ On each guardian server, start `scruple-mint serve` pointing at that server's **
   --peer-bind 10.10.0.1:8081 \
   --l1-sync-interval-secs 10 \
   --melt-batch-interval-secs 120 \
-  --trust-forwarded-for
+  --trust-forwarded-for \
+  --trusted-proxy-ips 127.0.0.0/8,::1/128 \
+  --client-ip-header cf-connecting-ip
 ```
 
-`scruple-mint serve` automatically detects `"distributed": true` in `federation.json`, loads ONLY `local_guardian_key.json`, mounts public routes (`/`, `/health`, `/v1/*`, `/v1/reserves`) on `--bind 127.0.0.1:8080`, and isolates all authenticated `/internal/v1/bft/*` peer routes onto `--peer-bind 10.10.0.1:8081`.
+`scruple-mint serve` automatically detects `"distributed": true` in `federation.json`, loads ONLY `local_guardian_key.json`, mounts public routes (`/`, `/health`, `/v1/*`, `/v1/reserves`) on `--bind 127.0.0.1:8080`, and isolates all authenticated `/internal/v1/bft/*` peer routes onto `--peer-bind 10.10.0.1:8081`. Behind Nginx/Caddy instead of Cloudflare Tunnel, use `--client-ip-header x-real-ip` (or omit `--client-ip-header` if the proxy appends to `X-Forwarded-For` and `--trusted-proxy-hops` matches your hop count).
 
 ### Fronting `--bind 127.0.0.1:8080` with HTTPS
 

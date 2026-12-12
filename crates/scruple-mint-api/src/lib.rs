@@ -18,12 +18,12 @@ pub use bft_driver::{
     peer_auth_header_digest, ClockSampleResponse, CommitRequest, DistributedBftDriver,
     DistributedDepositReport, DistributedMeltReport, DistributedSyncTickReport,
     FinalizeCommitQcRequest, ForwardActionRequest, MeltSigRequest, ReplayCache, TxObsRequest,
-    ViewChangeResponse, DEFAULT_CLOCK_MAX_LAG_SECS, DEFAULT_FORWARD_TIMEOUT,
-    DEFAULT_LEADER_INACTIVITY_TIMEOUT, DEFAULT_LOG_SYNC_BATCH, DEFAULT_LOG_SYNC_MAX_BYTES,
-    DEFAULT_PEER_CONNECT_TIMEOUT, DEFAULT_PEER_TIMEOUT, DEFAULT_SUB_RPC_TIMEOUT,
-    HEADER_BFT_GUARDIAN_ID, HEADER_BFT_NONCE, HEADER_BFT_SIG, HEADER_BFT_TIMESTAMP,
-    PEER_REPLAY_WINDOW_SECS, PEER_TAG_AUTH_HEADER, PEER_TAG_FORWARD, PEER_TAG_MELT_SIG_REQ,
-    PEER_TAG_TX_OBS_REQ,
+    ViewChangeResponse, DEFAULT_CLOCK_MAX_LAG_SECS, DEFAULT_DEPOSIT_OBS_TIMEOUT,
+    DEFAULT_FORWARD_TIMEOUT, DEFAULT_LEADER_INACTIVITY_TIMEOUT, DEFAULT_LOG_SYNC_BATCH,
+    DEFAULT_LOG_SYNC_MAX_BYTES, DEFAULT_PEER_CONNECT_TIMEOUT, DEFAULT_PEER_TIMEOUT,
+    DEFAULT_SUB_RPC_TIMEOUT, HEADER_BFT_GUARDIAN_ID, HEADER_BFT_NONCE, HEADER_BFT_SIG,
+    HEADER_BFT_TIMESTAMP, PEER_REPLAY_WINDOW_SECS, PEER_TAG_AUTH_HEADER, PEER_TAG_FORWARD,
+    PEER_TAG_MELT_SIG_REQ, PEER_TAG_TX_OBS_REQ,
 };
 pub use config::{
     assemble_federation_dir, init_federation_dir, init_guardian_dir, load_federation_auto,
@@ -41,5 +41,5 @@ pub use peer_router::{
 pub use rate_limit::{BucketPolicy, IpRateLimiter, RateLimitClass, RateLimitConfig};
 pub use router::{
     build_router, build_router_with_peers, serve_listener, ApiConfig, ApiState, HealthResponse,
-    DEFAULT_MAX_BODY_BYTES,
+    IpCidr, DEFAULT_MAX_BODY_BYTES,
 };

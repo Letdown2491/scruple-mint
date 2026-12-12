@@ -1668,6 +1668,7 @@ fn pr1_review_5_rejects_oversized_signature_vectors() {
         monitor_until_unix: 1_800_010_000,
         l1_txid: None,
         guardian_sigs: valid_mq_sigs,
+        additional_quote_ids: Vec::new(),
     };
     verify_mint_quote_sigs(&info, &quote)
         .expect("exact guardians_total (4) valid mint quote sigs must succeed");

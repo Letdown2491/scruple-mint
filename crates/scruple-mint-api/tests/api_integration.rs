@@ -958,3 +958,248 @@ async fn wave2_m1_xff_rightmost_ip_rate_limit_prevents_leftmost_spoofing() {
 
     let _ = srv.shutdown_tx.send(true);
 }
+
+#[tokio::test]
+async fn pentest_xff_multi_header_spoofing_untrusted_proxy_and_client_ip_header() {
+    use scruple_mint_api::IpCidr;
+
+    // 1. Multi-header X-Forwarded-For bypass prevention: when an attacker supplies a first
+    //    `X-Forwarded-For` header and the proxy appends a second `X-Forwarded-For` header,
+    //    `extract_client_ip` MUST aggregate ALL headers (`get_all`) and rate-limit the rightmost IP!
+    let srv_multi = spawn_test_server(ApiConfig {
+        trust_forwarded_for: true,
+        trusted_proxy_hops: 1,
+        rate_limit: RateLimitConfig {
+            quote: BucketPolicy {
+                burst: 2.0,
+                refill_per_sec: 0.01,
+            },
+            ..RateLimitConfig::permissive()
+        },
+        ..ApiConfig::default()
+    })
+    .await;
+    let client = reqwest::Client::new();
+    for i in 1..=3u8 {
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.append("x-forwarded-for", format!("10.20.30.{i}").parse().unwrap());
+        headers.append("x-forwarded-for", "198.51.100.77".parse().unwrap());
+        let resp = client
+            .post(format!("{}/v1/mint/quote/xsl", srv_multi.base_url))
+            .headers(headers)
+            .json(&MintQuoteRequest {
+                amount_grains: 50_000,
+            })
+            .send()
+            .await
+            .unwrap();
+        if i <= 2 {
+            assert_eq!(resp.status(), 200);
+        } else {
+            assert_eq!(
+                resp.status(),
+                429,
+                "rotating a first X-Forwarded-For header MUST NOT bypass rate limit when proxy appends a second header"
+            );
+        }
+    }
+    let _ = srv_multi.shutdown_tx.send(true);
+
+    // 2. Untrusted direct peer CIDR: when `trusted_proxy_cidrs` does NOT contain `127.0.0.1`,
+    //    ALL X-Forwarded-For headers MUST be ignored and the direct TCP peer rate-limited!
+    let srv_untrusted = spawn_test_server(ApiConfig {
+        trust_forwarded_for: true,
+        trusted_proxy_hops: 1,
+        trusted_proxy_cidrs: vec![IpCidr::parse("10.99.0.0/16").unwrap()],
+        rate_limit: RateLimitConfig {
+            quote: BucketPolicy {
+                burst: 2.0,
+                refill_per_sec: 0.01,
+            },
+            ..RateLimitConfig::permissive()
+        },
+        ..ApiConfig::default()
+    })
+    .await;
+    for i in 1..=3u8 {
+        let resp = client
+            .post(format!("{}/v1/mint/quote/xsl", srv_untrusted.base_url))
+            .header("x-forwarded-for", format!("203.0.113.{i}"))
+            .json(&MintQuoteRequest {
+                amount_grains: 50_000,
+            })
+            .send()
+            .await
+            .unwrap();
+        if i <= 2 {
+            assert_eq!(resp.status(), 200);
+        } else {
+            assert_eq!(
+                resp.status(),
+                429,
+                "untrusted direct peer MUST NOT spoof rate-limit key via X-Forwarded-For"
+            );
+        }
+    }
+    let _ = srv_untrusted.shutdown_tx.send(true);
+
+    // 3. Dedicated single-value `client_ip_header` (e.g. `cf-connecting-ip`): rotating
+    //    `X-Forwarded-For` is ignored completely and `cf-connecting-ip` is rate-limited.
+    let srv_cf = spawn_test_server(ApiConfig {
+        trust_forwarded_for: true,
+        client_ip_header: Some("cf-connecting-ip".to_string()),
+        rate_limit: RateLimitConfig {
+            quote: BucketPolicy {
+                burst: 2.0,
+                refill_per_sec: 0.01,
+            },
+            ..RateLimitConfig::permissive()
+        },
+        ..ApiConfig::default()
+    })
+    .await;
+    for i in 1..=3u8 {
+        let resp = client
+            .post(format!("{}/v1/mint/quote/xsl", srv_cf.base_url))
+            .header("x-forwarded-for", format!("192.0.2.{i}"))
+            .header("cf-connecting-ip", "198.51.100.88")
+            .json(&MintQuoteRequest {
+                amount_grains: 50_000,
+            })
+            .send()
+            .await
+            .unwrap();
+        if i <= 2 {
+            assert_eq!(resp.status(), 200);
+        } else {
+            assert_eq!(
+                resp.status(),
+                429,
+                "client_ip_header=cf-connecting-ip MUST ignore spoofed X-Forwarded-For"
+            );
+        }
+    }
+    let _ = srv_cf.shutdown_tx.send(true);
+
+    // 4. Dual-stack IPv4-mapped IPv6 normalization: `::ffff:127.0.0.1` MUST match `127.0.0.0/8`,
+    //    while `::ffff:192.0.2.1` MUST NOT match `127.0.0.0/8`.
+    let loopback_v4 = IpCidr::parse("127.0.0.0/8").unwrap();
+    assert!(loopback_v4.contains("::ffff:127.0.0.1".parse().unwrap()));
+    assert!(!loopback_v4.contains("::ffff:192.0.2.1".parse().unwrap()));
+    let lan_v4 = IpCidr::parse("10.0.0.0/8").unwrap();
+    assert!(lan_v4.contains("::ffff:10.1.2.3".parse().unwrap()));
+    assert!(!lan_v4.contains("::1".parse().unwrap()));
+}
+
+#[tokio::test]
+async fn pentest_quote_cap_per_ip_limits_and_melt_quote_cap() {
+    let srv = spawn_test_server(ApiConfig {
+        trust_forwarded_for: true,
+        trusted_proxy_hops: 1,
+        rate_limit: RateLimitConfig {
+            max_active_unpaid_mint_quotes_per_ip: 2,
+            max_active_unpaid_melt_quotes_per_ip: 2,
+            ..RateLimitConfig::permissive()
+        },
+        ..ApiConfig::default()
+    })
+    .await;
+    let client = reqwest::Client::new();
+
+    // IP A creates 2 unpaid mint quotes -> 3rd rejected with 429 before exhausting global cap!
+    let mut ip_a_quotes: Vec<MintQuote> = Vec::new();
+    for _ in 0..2 {
+        let q: MintQuote = client
+            .post(format!("{}/v1/mint/quote/xsl", srv.base_url))
+            .header("x-forwarded-for", "198.51.100.10")
+            .json(&MintQuoteRequest {
+                amount_grains: 50_000,
+            })
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        ip_a_quotes.push(q);
+    }
+    let r3 = client
+        .post(format!("{}/v1/mint/quote/xsl", srv.base_url))
+        .header("x-forwarded-for", "198.51.100.10")
+        .json(&MintQuoteRequest {
+            amount_grains: 50_000,
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        r3.status(),
+        429,
+        "per-IP unpaid mint quote cap must return 429"
+    );
+
+    // Distinct IP B is completely unaffected by IP A's unpaid quote flood.
+    let r_b = client
+        .post(format!("{}/v1/mint/quote/xsl", srv.base_url))
+        .header("x-forwarded-for", "198.51.100.20")
+        .json(&MintQuoteRequest {
+            amount_grains: 50_000,
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_b.status(), 200);
+
+    // Paying & confirming one of IP A's quotes frees its per-IP slot immediately!
+    let (_, h0) = parse_bech32m_for_network(&ip_a_quotes[0].address, Network::Devnet).unwrap();
+    srv.rpc
+        .credit_confirmed_outputs(vec![Output::new_v2(h0, 50_000)]);
+    srv.rpc.mine_empty_blocks(3);
+    srv.engine.tick_l1_sync().unwrap();
+
+    let r_a_after = client
+        .post(format!("{}/v1/mint/quote/xsl", srv.base_url))
+        .header("x-forwarded-for", "198.51.100.10")
+        .json(&MintQuoteRequest {
+            amount_grains: 50_000,
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        r_a_after.status(),
+        200,
+        "paying a quote must free the IP's unpaid quote slot"
+    );
+
+    // Per-IP unpaid melt quote cap also enforces 429 on 3rd unpaid melt quote from IP A.
+    let dest = scruple_cash_core::format_address_bech32m(
+        Network::Devnet,
+        scruple_cash_core::ADDR_VERSION_SQISIGN_L1,
+        &[0x44; 32],
+    );
+    for i in 1..=3 {
+        let resp = client
+            .post(format!("{}/v1/melt/quote/xsl", srv.base_url))
+            .header("x-forwarded-for", "198.51.100.10")
+            .json(&MeltQuoteRequest {
+                address: dest.clone(),
+                amount_grains: 10_000,
+                speed: MeltSpeed::Batched,
+            })
+            .send()
+            .await
+            .unwrap();
+        if i <= 2 {
+            assert_eq!(resp.status(), 200);
+        } else {
+            assert_eq!(
+                resp.status(),
+                429,
+                "per-IP unpaid melt quote cap must return 429"
+            );
+        }
+    }
+
+    let _ = srv.shutdown_tx.send(true);
+}

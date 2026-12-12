@@ -188,8 +188,22 @@ pub struct PendingSendRecord {
     pub memo: String,
 }
 
+/// Mode under which a persisted `PendingReceiveRecord` should be resumed by `recover_pending()`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum PendingReceiveMode {
+    #[default]
+    Plain,
+    HtlcClaim {
+        #[serde(with = "hex_arr32")]
+        preimage: Hash32,
+    },
+    Refund,
+}
+
 /// Persisted idempotency record for an in-flight `receive` swap-on-receipt, ensuring retries
-/// after a dropped HTTP response reuse the exact same `(out_tree_id, hd_counter, request_id)`.
+/// after a dropped HTTP response reuse the exact same `(out_tree_id, hd_counter, request_id,
+/// fee_grains, out_amount, out_commitments, bind_digest, recovery_hints, mode)` (#5).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PendingReceiveRecord {
     pub out_tree_id: u32,
@@ -198,6 +212,18 @@ pub struct PendingReceiveRecord {
     /// Original `scashA...` token string so `recover_pending()` can resume an interrupted receive.
     #[serde(default)]
     pub token_str: String,
+    #[serde(default)]
+    pub fee_grains: u64,
+    #[serde(default)]
+    pub out_amount: u64,
+    #[serde(default, with = "hex_arr32_vec")]
+    pub out_commitments: Vec<Hash32>,
+    #[serde(default, with = "opt_hex_arr32")]
+    pub bind_digest: Option<Hash32>,
+    #[serde(default)]
+    pub recovery_hints: Vec<RecoveryHintEnvelope>,
+    #[serde(default)]
+    pub mode: PendingReceiveMode,
 }
 
 /// Write-ahead persisted record for an in-flight confirmation-atomic L1 melt, written & `fsync`ed
@@ -393,6 +419,33 @@ impl WalletStore {
         self.path.is_file()
     }
 
+    /// Acquire an exclusive advisory lock on `<wallet_dir>/wallet.lock` to serialize concurrent
+    /// `scruple-cash` CLI processes touching the same wallet directory (#5).
+    pub fn lock_wallet_dir(wallet_dir: impl AsRef<Path>) -> WalletResult<File> {
+        let dir = wallet_dir.as_ref();
+        fs::create_dir_all(dir).map_err(|e| WalletError::Storage(e.to_string()))?;
+        let lock_path = dir.join("wallet.lock");
+        let file = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(&lock_path)
+            .map_err(|e| {
+                WalletError::Storage(format!(
+                    "failed to open wallet lock file {}: {e}",
+                    lock_path.display()
+                ))
+            })?;
+        file.lock().map_err(|e| {
+            WalletError::Storage(format!(
+                "failed to lock wallet file {}: {e}",
+                lock_path.display()
+            ))
+        })?;
+        Ok(file)
+    }
+
     pub fn save(&self, data: &WalletData) -> WalletResult<()> {
         if let Some(parent) = self.path.parent() {
             fs::create_dir_all(parent).map_err(|e| WalletError::Storage(e.to_string()))?;
@@ -436,10 +489,16 @@ impl WalletStore {
                 .map_err(|e| WalletError::Storage(format!("encode wallet file: {e}")))?,
         );
 
-        let tmp = self.path.with_extension("json.tmp");
+        // Unique per-process/per-save temp file so concurrent saves never truncate each other (#5).
+        let rand_suffix = OsRng.next_u64();
+        let pid = std::process::id();
+        let tmp = self.path.with_file_name(format!(
+            ".{}.{pid}.{rand_suffix:016x}.tmp",
+            WALLET_STATE_FILE
+        ));
         {
             let mut opts = OpenOptions::new();
-            opts.create(true).write(true).truncate(true);
+            opts.create_new(true).write(true);
             #[cfg(unix)]
             {
                 use std::os::unix::fs::OpenOptionsExt;

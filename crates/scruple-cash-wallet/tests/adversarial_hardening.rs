@@ -1904,6 +1904,12 @@ async fn tree_rotation_before_uncommitted_mint_and_receive_reallocates_on_active
             hd_counter: bob_c0,
             request_id: "stale_tree0_rx".into(),
             token_str: sent.token.clone(),
+            fee_grains: 0,
+            out_amount: 0,
+            out_commitments: Vec::new(),
+            bind_digest: None,
+            recovery_hints: Vec::new(),
+            mode: scruple_cash_wallet::PendingReceiveMode::Plain,
         },
     );
 
@@ -2553,4 +2559,172 @@ async fn distributed_four_server_single_key_bft_real_wallet_stark_failover_and_r
         let _ = node.pub_handle.await;
         let _ = node.peer_handle.await;
     }
+}
+
+#[tokio::test]
+async fn pentest_wallet_pending_receive_409_reconciles_onchain_note_and_melt_breakdown() {
+    let rpc = MockScrupleL1Rpc::new(Network::Devnet);
+    let cold_seed = [0x51u8; 64];
+    let hot_seed = [0x61u8; 64];
+    let mut cfg = FederationConfig::default_for_network(
+        Network::Devnet,
+        1,
+        vec![GuardianDescriptor {
+            guardian_id: 0,
+            name: "g0".into(),
+            url: "http://127.0.0.1".into(),
+            mldsa65_pk: GuardianBftKeypair::from_seed(0, &[0x41; 32])
+                .public_key
+                .to_vec(),
+            cold_master_pk: scruple_cash_core::derive_multisig_pubkey(
+                &cold_seed,
+                scruple_mint_fed::COLD_VAULT_ACCOUNT,
+                0,
+            ),
+            hot_master_pk: scruple_cash_core::derive_multisig_pubkey(
+                &hot_seed,
+                scruple_mint_fed::HOT_POOL_ACCOUNT,
+                0,
+            ),
+        }],
+        1_800_000_000,
+    );
+    cfg.custody_mode = scruple_cash_core::CustodyMode::SingleNodeDev;
+    cfg.fees.min_melt_fee_reserve_grains = 5_000;
+    let kp0 = GuardianBftKeypair::from_seed(0, &[0x41; 32]);
+    let quorum = GuardianQuorum::new(1, &cfg.guardians, vec![kp0]).unwrap();
+    let vault_keys =
+        VaultKeyManager::from_seeds_for_setup(Network::Devnet, 1, &[cold_seed], vec![hot_seed], 8)
+            .unwrap();
+    let engine = Arc::new(
+        FederationEngine::new(
+            cfg,
+            quorum,
+            vault_keys,
+            FedStorage::in_memory().unwrap(),
+            rpc.clone(),
+            ScrupleCashZkVerifier,
+        )
+        .unwrap(),
+    );
+    let listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
+        .await
+        .unwrap();
+    let base_url = format!("http://{}", listener.local_addr().unwrap());
+    let (tx, rx) = watch::channel(false);
+    let router = build_router(ApiState::new(
+        Arc::clone(&engine),
+        ApiConfig {
+            rate_limit: RateLimitConfig::permissive(),
+            ..ApiConfig::default()
+        },
+    ));
+    let handle = tokio::spawn(async move {
+        let _ = serve_listener(listener, router, rx).await;
+    });
+
+    let alice_dir = tempfile::tempdir().unwrap();
+    let bob_dir = tempfile::tempdir().unwrap();
+    let (mut alice, _) =
+        Wallet::init(alice_dir.path(), Network::Devnet, None, Some(10_000_000)).unwrap();
+    let (mut bob, _) =
+        Wallet::init(bob_dir.path(), Network::Devnet, None, Some(10_000_000)).unwrap();
+
+    let info = alice
+        .join_federation(std::slice::from_ref(&base_url), None)
+        .await
+        .unwrap();
+    let fed_id = info.federation_id;
+    bob.join_federation(std::slice::from_ref(&base_url), None)
+        .await
+        .unwrap();
+
+    // Fund Alice with 1,000,000 grains and send 500,000 grains to Bob.
+    let mq = alice.mint_quote(&fed_id, 1_000_000).await.unwrap();
+    let (_, dep_hash) = parse_bech32m_for_network(&mq.address, Network::Devnet).unwrap();
+    rpc.credit_confirmed_outputs(vec![Output::new_v2(dep_hash, 1_000_000)]);
+    rpc.mine_empty_blocks(3);
+    engine.tick_l1_sync().unwrap();
+    alice.mint(&fed_id, &mq.quote_id).await.unwrap();
+    let sent = alice.send(&fed_id, 500_000, "for bob").await.unwrap();
+
+    // Bob receives the token normally on-chain (counter 0 -> 499,999 grains), then simulate the
+    // exact pen-test #5 corruption state: Bob's local `notes` is empty and `pending_receives` has
+    // a conflicting `hd_counter = 1, request_id = "conflicting_rx"` for the same token!
+    let (bob_note, _) = bob.receive(&sent.token).await.unwrap();
+    assert_eq!(bob_note.amount, 499_999);
+
+    let decoded = TokenV1::decode_string(&sent.token).unwrap();
+    let in_cm = compute_commitment(
+        &fed_id,
+        decoded.notes[0].tree_id,
+        decoded.notes[0].amount,
+        &BEARER_LOCK_HASH,
+        &compute_note_id(&decoded.notes[0].secret),
+    )
+    .unwrap();
+    let in_nf = compute_nullifier(
+        &fed_id,
+        decoded.notes[0].tree_id,
+        &in_cm,
+        &decoded.notes[0].secret,
+    );
+    let rx_key = format!(
+        "{}:{}:{}",
+        hex::encode(fed_id),
+        decoded.notes[0].tree_id,
+        hex::encode(in_nf)
+    );
+    let conflicting_counter = bob.data_mut().counters.allocate_next(&fed_id, 0).unwrap();
+    bob.data_mut().notes.clear();
+    bob.data_mut().pending_receives.insert(
+        rx_key.clone(),
+        PendingReceiveRecord {
+            out_tree_id: 0,
+            hd_counter: conflicting_counter,
+            request_id: "conflicting_rx_req".into(),
+            token_str: sent.token.clone(),
+            fee_grains: 1,
+            out_amount: 499_999,
+            out_commitments: Vec::new(),
+            bind_digest: None,
+            recovery_hints: Vec::new(),
+            mode: scruple_cash_wallet::PendingReceiveMode::Plain,
+        },
+    );
+    assert_eq!(bob.balance_for_federation(&fed_id), 0);
+
+    // Direct receive() fails with 409 idempotency conflict; recover_pending() MUST reconcile via
+    // quorum checkstate + /v1/restore, recover the 499,999-grain note, and clear pending_receives!
+    let rec_summary = bob.recover_pending().await.unwrap();
+    assert!(
+        rec_summary.errors.is_empty(),
+        "recover_pending must reconcile 409 conflict cleanly without errors, got: {:?}",
+        rec_summary.errors
+    );
+    assert!(bob.data().pending_receives.is_empty());
+    assert_eq!(
+        bob.balance_for_federation(&fed_id),
+        499_999,
+        "#5: recover_pending must recover the unspent 499,999-grain note onto Bob's balance"
+    );
+
+    // #6 verification: Batched melt of 5,000 grains with 5,000 fee reserve burns exactly 10,000
+    // (leaving 489,999 change), and exposes `melt_amount_grains` + `fee_reserve_grains` explicitly!
+    let dest = scruple_cash_core::format_address_bech32m(
+        Network::Devnet,
+        scruple_cash_core::ADDR_VERSION_SQISIGN_L1,
+        &[0x91; 32],
+    );
+    let melt_sub = bob
+        .melt(&fed_id, &dest, 5_000, MeltSpeed::Batched, false)
+        .await
+        .unwrap();
+    assert_eq!(melt_sub.quote.fee_reserve_grains, 5_000);
+    assert_eq!(melt_sub.fee_reserve_grains, 5_000);
+    assert_eq!(melt_sub.melt_amount_grains, 10_000);
+    assert_eq!(melt_sub.change_grains, 489_999);
+
+    let _ = tx.send(true);
+    let _ = handle.await;
 }

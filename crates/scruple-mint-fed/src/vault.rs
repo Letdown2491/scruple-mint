@@ -35,10 +35,10 @@ pub const HOT_POOL_ACCOUNT: u32 = 1;
 pub const MAX_MELTS_PER_BATCH: usize = MAX_STANDARD_TX_OUTPUTS - 1;
 
 /// Recommended default Cold Reserve HD pubkey batch size for distributed guardian ceremonies.
-pub const DEFAULT_COLD_HD_COUNT: u32 = 64;
+pub const DEFAULT_COLD_HD_COUNT: u32 = 256;
 
 /// Recommended default Hot Payout Pool HD pubkey batch size for distributed guardian ceremonies.
-pub const DEFAULT_HOT_HD_COUNT: u32 = 512;
+pub const DEFAULT_HOT_HD_COUNT: u32 = 2048;
 
 /// Vault custody tier.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]

@@ -22,8 +22,8 @@ pub use htlc::{
 };
 pub use storage::{
     FederationRecord, HtlcSecretRecord, PendingMeltRecord, PendingMintQuoteRecord,
-    PendingOutputNote, PendingReceiveRecord, PendingSendRecord, WalletData, WalletNote,
-    WalletNoteState, WalletStore, DEFAULT_SOFT_BALANCE_CAP_GRAINS, WALLET_STATE_FILE,
+    PendingOutputNote, PendingReceiveMode, PendingReceiveRecord, PendingSendRecord, WalletData,
+    WalletNote, WalletNoteState, WalletStore, DEFAULT_SOFT_BALANCE_CAP_GRAINS, WALLET_STATE_FILE,
 };
 pub use wallet::{
     build_padded_checkstate_batch, build_padded_restore_batch, FederationBalance, HtlcInvoice,

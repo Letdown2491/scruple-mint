@@ -244,6 +244,10 @@ pub struct MintQuote {
     /// ML-DSA-65 guardian quorum signatures over `compute_mint_quote_attestation_digest` (C7).
     #[serde(default)]
     pub guardian_sigs: Vec<GuardianSignature>,
+    /// Supplemental `PAID` quote IDs created when additional L1 deposits confirm to this quote's
+    /// address after the original quote was already `ISSUED` (or exceeded `max_mint_grains`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub additional_quote_ids: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

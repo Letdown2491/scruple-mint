@@ -107,19 +107,29 @@ pub struct DepositObservation {
     pub l1_txid: Hash32,
     pub confirmed_grains: u64,
     pub confirmations: u64,
+    /// Canonically sorted `(txid, out_index)` L1 outpoints covered by this observation (C2 + #4).
+    #[serde(default)]
+    pub credited_outpoints: Vec<(Hash32, u32)>,
     pub guardian_id: u8,
     pub sig: Vec<u8>,
 }
 
 impl DepositObservation {
     pub fn digest(&self) -> Hash32 {
-        let mut buf = Vec::with_capacity(32 + 4 + self.quote_id.len() + 32 + 8 + 8);
+        let mut buf = Vec::with_capacity(
+            32 + 4 + self.quote_id.len() + 32 + 8 + 8 + 4 + self.credited_outpoints.len() * 36,
+        );
         buf.extend_from_slice(&self.federation_id);
         buf.extend_from_slice(&(self.quote_id.len() as u32).to_le_bytes());
         buf.extend_from_slice(self.quote_id.as_bytes());
         buf.extend_from_slice(&self.l1_txid);
         buf.extend_from_slice(&self.confirmed_grains.to_le_bytes());
         buf.extend_from_slice(&self.confirmations.to_le_bytes());
+        buf.extend_from_slice(&(self.credited_outpoints.len() as u32).to_le_bytes());
+        for (txid, out_index) in &self.credited_outpoints {
+            buf.extend_from_slice(txid);
+            buf.extend_from_slice(&out_index.to_le_bytes());
+        }
         bft_msg_digest(BFT_TAG_DEPOSIT_OBS, &buf)
     }
 
@@ -476,6 +486,8 @@ pub enum BftAction {
         l1_txid: Hash32,
         confirmed_grains: u64,
         confirmations: u64,
+        #[serde(default)]
+        credited_outpoints: Vec<(Hash32, u32)>,
         observations: Vec<DepositObservation>,
     },
     /// Record an `$M$-of-$N$` guardian-attested fast-confirmation L1 reorg for an already-issued

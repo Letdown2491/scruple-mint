@@ -4,7 +4,7 @@
 //! crash-atomic updates across Merkle tree nodes, nullifier partitions, deposits, melts,
 //! idempotency caches, recovery hints, and Hot/Cold vault UTXOs.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeSet, VecDeque};
 use std::path::Path;
 
 use redb::backends::InMemoryBackend;
@@ -191,6 +191,10 @@ pub struct StoredDepositQuote {
     /// All L1 transaction IDs whose outputs were credited toward this deposit quote (H3 reorg safety).
     #[serde(default)]
     pub credited_l1_txids: Vec<Hash32>,
+    /// Supplemental `PAID` quote IDs created for additional confirmed deposits to this address
+    /// after this quote was already `ISSUED` (or could not absorb more under `max_mint_grains`).
+    #[serde(default)]
+    pub additional_quote_ids: Vec<String>,
 }
 
 impl StoredDepositQuote {
@@ -207,6 +211,7 @@ impl StoredDepositQuote {
             monitor_until_unix: self.monitor_until_unix,
             l1_txid: self.l1_txid,
             guardian_sigs: self.guardian_sigs.clone(),
+            additional_quote_ids: self.additional_quote_ids.clone(),
         }
     }
 }
@@ -1313,9 +1318,29 @@ impl FedStorage {
         Ok(false)
     }
 
+    /// Collect all `addr_hash`es currently assigned to deposit quotes in `FED_DEPOSITS_TABLE`
+    /// in a single linear scan (avoids O(UTXOs × deposits) nested scans under engine lock).
+    pub fn deposit_addr_hashes(&self) -> FedResult<BTreeSet<Hash32>> {
+        let rtx = self
+            .db
+            .begin_read()
+            .map_err(|e| FedError::Storage(e.to_string()))?;
+        let tbl = rtx
+            .open_table(FED_DEPOSITS_TABLE)
+            .map_err(|e| FedError::Storage(e.to_string()))?;
+        let mut out = BTreeSet::new();
+        for item in tbl.iter().map_err(|e| FedError::Storage(e.to_string()))? {
+            let (_, val) = item.map_err(|e| FedError::Storage(e.to_string()))?;
+            let q: StoredDepositQuote = serde_json::from_slice(val.value())
+                .map_err(|e| FedError::Storage(format!("decode deposit quote: {e}")))?;
+            out.insert(q.addr_hash);
+        }
+        Ok(out)
+    }
+
     /// Count currently active (unpaid & unexpired) mint quotes (H1 HD-pool exhaustion cap).
     /// Counts both `Unpaid` and `SeenMempool` (pre-confirmation) so distributed BFT validation
-    /// remains 100% deterministic regardless of local mempool observation state.
+    /// remains 100% deterministic regardless of local mempool or confirmation progress state.
     pub fn count_active_unpaid_deposits(&self, now_unix: u64) -> FedResult<usize> {
         let rtx = self
             .db
@@ -1334,6 +1359,26 @@ impl FedStorage {
                 MintQuoteState::Unpaid | MintQuoteState::SeenMempool
             ) && now_unix <= q.expiry_unix
             {
+                count += 1;
+            }
+        }
+        Ok(count)
+    }
+
+    pub fn count_active_unpaid_melts(&self, now_unix: u64) -> FedResult<usize> {
+        let rtx = self
+            .db
+            .begin_read()
+            .map_err(|e| FedError::Storage(e.to_string()))?;
+        let tbl = rtx
+            .open_table(MELTS_TABLE)
+            .map_err(|e| FedError::Storage(e.to_string()))?;
+        let mut count = 0usize;
+        for item in tbl.iter().map_err(|e| FedError::Storage(e.to_string()))? {
+            let (_, val) = item.map_err(|e| FedError::Storage(e.to_string()))?;
+            let m: StoredMeltRecord = serde_json::from_slice(val.value())
+                .map_err(|e| FedError::Storage(format!("decode melt record: {e}")))?;
+            if m.state == MeltState::Unpaid && now_unix <= m.expiry_unix {
                 count += 1;
             }
         }

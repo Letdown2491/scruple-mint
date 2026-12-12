@@ -2,7 +2,7 @@
 //! `Arc<FederationEngine<R, V>>`, with per-IP token-bucket rate limiting, strict JSON body
 //! limits, and parallel off-lock STARK pre-verification via `tokio::task::spawn_blocking`.
 
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -41,17 +41,119 @@ use crate::rate_limit::{IpRateLimiter, RateLimitClass, RateLimitConfig};
 /// Default hard HTTP JSON request body cap (`256 KiB`, comfortably above a `64 KiB` base64 STARK).
 pub const DEFAULT_MAX_BODY_BYTES: usize = 256 * 1024;
 
+/// Pure-Rust IPv4/IPv6 CIDR block used to validate trusted reverse proxies before honoring
+/// forwarded client IP headers (#2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IpCidr {
+    pub network: IpAddr,
+    pub prefix_len: u8,
+}
+
+impl IpCidr {
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err("empty CIDR entry".into());
+        }
+        if let Some((ip_str, prefix_str)) = trimmed.split_once('/') {
+            let network: IpAddr = ip_str
+                .trim()
+                .parse()
+                .map_err(|e| format!("invalid IP {ip_str:?} in CIDR {trimmed:?}: {e}"))?;
+            let max_bits = match network {
+                IpAddr::V4(_) => 32u8,
+                IpAddr::V6(_) => 128u8,
+            };
+            let prefix_len: u8 = prefix_str.trim().parse().map_err(|e| {
+                format!("invalid prefix length {prefix_str:?} in CIDR {trimmed:?}: {e}")
+            })?;
+            if prefix_len > max_bits {
+                return Err(format!(
+                    "CIDR prefix length {prefix_len} exceeds {max_bits} in {trimmed:?}"
+                ));
+            }
+            Ok(Self {
+                network,
+                prefix_len,
+            })
+        } else {
+            let network: IpAddr = trimmed
+                .parse()
+                .map_err(|e| format!("invalid IP {trimmed:?}: {e}"))?;
+            let prefix_len = match network {
+                IpAddr::V4(_) => 32,
+                IpAddr::V6(_) => 128,
+            };
+            Ok(Self {
+                network,
+                prefix_len,
+            })
+        }
+    }
+
+    pub fn loopback_defaults() -> Vec<Self> {
+        vec![
+            Self {
+                network: IpAddr::V4(Ipv4Addr::new(127, 0, 0, 0)),
+                prefix_len: 8,
+            },
+            Self {
+                network: IpAddr::V6(Ipv6Addr::LOCALHOST),
+                prefix_len: 128,
+            },
+        ]
+    }
+
+    pub fn contains(&self, ip: IpAddr) -> bool {
+        // Normalize IPv4-mapped IPv6 addresses (`::ffff:127.0.0.1` -> `127.0.0.1`) so dual-stack
+        // `[::]` listeners match IPv4 proxy CIDRs like `127.0.0.0/8` cleanly.
+        let net_canon = self.network.to_canonical();
+        let ip_canon = ip.to_canonical();
+        let effective_prefix = match (self.network, net_canon) {
+            (IpAddr::V6(_), IpAddr::V4(_)) => self.prefix_len.saturating_sub(96),
+            _ => self.prefix_len,
+        };
+        match (net_canon, ip_canon) {
+            (IpAddr::V4(net), IpAddr::V4(addr)) => {
+                if effective_prefix == 0 {
+                    return true;
+                }
+                let mask = u32::MAX
+                    .checked_shl(32 - u32::from(effective_prefix))
+                    .unwrap_or(0);
+                (u32::from(net) & mask) == (u32::from(addr) & mask)
+            }
+            (IpAddr::V6(net), IpAddr::V6(addr)) => {
+                if effective_prefix == 0 {
+                    return true;
+                }
+                let mask = u128::MAX
+                    .checked_shl(128 - u32::from(effective_prefix))
+                    .unwrap_or(0);
+                (u128::from(net) & mask) == (u128::from(addr) & mask)
+            }
+            _ => false,
+        }
+    }
+}
+
 /// Configuration for the HTTP/JSON gateway router.
 #[derive(Debug, Clone)]
 pub struct ApiConfig {
     pub max_body_bytes: usize,
     pub max_stark_proof_bytes: usize,
     pub rate_limit: RateLimitConfig,
-    /// When `true`, extract client IP from `X-Forwarded-For` (only enable behind a trusted proxy).
+    /// When `true`, extract client IP from proxy headers ONLY when the direct TCP peer matches
+    /// `trusted_proxy_cidrs` (default loopback `127.0.0.0/8, ::1/128`, #2).
     pub trust_forwarded_for: bool,
     /// Number of trusted reverse-proxy hops appending to `X-Forwarded-For` (default `1`, picking
-    /// the rightmost proxy-appended IP `ips[ips.len().saturating_sub(trusted_proxy_hops)]`, M1A).
+    /// `parts[parts.len() - trusted_proxy_hops]` across ALL `X-Forwarded-For` headers, M1A + #2).
     pub trusted_proxy_hops: usize,
+    /// Direct peer IP/CIDR allowlist permitted to supply forwarded client IP headers.
+    pub trusted_proxy_cidrs: Vec<IpCidr>,
+    /// Optional single-value proxy-overwritten header (e.g. `"cf-connecting-ip"` or `"x-real-ip"`).
+    /// When set alongside `trust_forwarded_for`, this header is used instead of `X-Forwarded-For`.
+    pub client_ip_header: Option<String>,
     /// Base URL of the Scruple block explorer linked from the mint home page.
     pub explorer_base_url: String,
 }
@@ -64,6 +166,8 @@ impl Default for ApiConfig {
             rate_limit: RateLimitConfig::default(),
             trust_forwarded_for: false,
             trusted_proxy_hops: 1,
+            trusted_proxy_cidrs: IpCidr::loopback_defaults(),
+            client_ip_header: None,
             explorer_base_url: DEFAULT_EXPLORER_BASE_URL.to_string(),
         }
     }
@@ -226,34 +330,54 @@ impl<S: Send + Sync> FromRequestParts<S> for MaybePeerAddr {
     }
 }
 
-fn extract_client_ip(
-    peer_addr: MaybePeerAddr,
-    headers: &HeaderMap,
-    trust_forwarded_for: bool,
-    trusted_proxy_hops: usize,
-) -> IpAddr {
-    if trust_forwarded_for {
-        if let Some(val) = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok()) {
-            // M1A: Select the rightmost proxy-appended client IP based on `trusted_proxy_hops`
-            // (never `split(',').next()`, which is attacker-spoofable!).
-            let hops = trusted_proxy_hops.max(1);
-            let parts: Vec<&str> = val
-                .split(',')
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .collect();
-            if !parts.is_empty() {
-                let idx = parts.len().saturating_sub(hops);
-                if let Ok(ip) = parts[idx].parse::<IpAddr>() {
-                    return ip;
-                }
-            }
-        }
-    }
-    peer_addr
+fn extract_client_ip(peer_addr: MaybePeerAddr, headers: &HeaderMap, config: &ApiConfig) -> IpAddr {
+    let direct_ip = peer_addr
         .0
         .map(|s| s.ip())
-        .unwrap_or(IpAddr::V4(Ipv4Addr::LOCALHOST))
+        .unwrap_or(IpAddr::V4(Ipv4Addr::LOCALHOST));
+    if !config.trust_forwarded_for {
+        return direct_ip;
+    }
+    // #2: NEVER trust forwarded headers from untrusted direct TCP peers!
+    if !config
+        .trusted_proxy_cidrs
+        .iter()
+        .any(|c| c.contains(direct_ip))
+    {
+        return direct_ip;
+    }
+    if let Some(ref hdr_name) = config.client_ip_header {
+        let name = hdr_name.trim().to_ascii_lowercase();
+        if !name.is_empty() {
+            if let Some(ip) = headers
+                .get_all(name.as_str())
+                .iter()
+                .filter_map(|v| v.to_str().ok())
+                .rev()
+                .find_map(|s| s.trim().parse::<IpAddr>().ok())
+            {
+                return ip;
+            }
+            return direct_ip;
+        }
+    }
+    // M1A + #2: Aggregate ALL `X-Forwarded-For` header values in arrival order (`get_all`, NEVER
+    // `get`, which reads only the first attacker-controlled header when a proxy appends a second!)
+    // and select `parts[parts.len() - hops]` (falling back to `direct_ip` if fewer than `hops`).
+    let hops = config.trusted_proxy_hops.max(1);
+    let mut parts: Vec<&str> = Vec::new();
+    for val in headers.get_all("x-forwarded-for") {
+        if let Ok(s) = val.to_str() {
+            parts.extend(s.split(',').map(str::trim).filter(|p| !p.is_empty()));
+        }
+    }
+    if parts.len() >= hops {
+        let idx = parts.len() - hops;
+        if let Ok(ip) = parts[idx].parse::<IpAddr>() {
+            return ip;
+        }
+    }
+    direct_ip
 }
 
 fn enforce_rate_limit<R: ScrupleL1Rpc, V: StarkVerifier>(
@@ -261,13 +385,8 @@ fn enforce_rate_limit<R: ScrupleL1Rpc, V: StarkVerifier>(
     peer_addr: MaybePeerAddr,
     headers: &HeaderMap,
     class: RateLimitClass,
-) -> Result<(), ApiError> {
-    let ip = extract_client_ip(
-        peer_addr,
-        headers,
-        state.config.trust_forwarded_for,
-        state.config.trusted_proxy_hops,
-    );
+) -> Result<IpAddr, ApiError> {
+    let ip = extract_client_ip(peer_addr, headers, &state.config);
     state
         .rate_limiter
         .check_and_consume(ip, class)
@@ -275,7 +394,8 @@ fn enforce_rate_limit<R: ScrupleL1Rpc, V: StarkVerifier>(
             ApiError::rate_limited(format!(
                 "rate limit exceeded for {ip}; retry after {retry_secs}s"
             ))
-        })
+        })?;
+    Ok(ip)
 }
 
 fn decode_and_cap_stark_proof(b64: &str, max_bytes: usize) -> Result<Vec<u8>, ApiError> {
@@ -454,20 +574,49 @@ where
     R: ScrupleL1Rpc + 'static,
     V: StarkVerifier + 'static,
 {
-    enforce_rate_limit(&state, connect_info, &headers, RateLimitClass::Quote)?;
-    if let Some(driver) = &state.bft_driver {
+    let client_ip = enforce_rate_limit(&state, connect_info, &headers, RateLimitClass::Quote)?;
+    if state.config.rate_limit.max_active_unpaid_mint_quotes_per_ip > 0 {
+        let eng_chk = Arc::clone(&state.engine);
+        let rl_chk = Arc::clone(&state.rate_limiter);
+        let check_res = tokio::task::spawn_blocking(move || {
+            let now_ts = eng_chk.info().map(|i| i.epoch_timestamp).unwrap_or(0);
+            rl_chk.check_unpaid_mint_quote_cap(client_ip, |qid| match eng_chk.get_mint_quote(qid) {
+                Ok(q) => {
+                    matches!(
+                        q.state,
+                        scruple_cash_core::MintQuoteState::Unpaid
+                            | scruple_cash_core::MintQuoteState::SeenMempool
+                    ) && q.confirmations == 0
+                        && now_ts <= q.expiry_unix
+                }
+                Err(_) => false,
+            })
+        })
+        .await
+        .map_err(|e| ApiError::internal(format!("worker join error: {e}")))?;
+        if let Err(cap) = check_res {
+            return Err(ApiError::rate_limited(format!(
+                "per-IP active unpaid mint quote limit reached ({cap}/{cap}) for {client_ip}; pay or wait for existing quotes to expire"
+            )));
+        }
+    }
+    let quote = if let Some(driver) = &state.bft_driver {
         let outcome = driver.execute_create_mint_quote(&req).await?;
         let BftActionOutcome::MintQuote(quote) = outcome else {
             return Err(ApiError::internal(
                 "unexpected BFT outcome for CreateMintQuote",
             ));
         };
-        return Ok(Json(quote));
-    }
-    let engine = Arc::clone(&state.engine);
-    let quote = tokio::task::spawn_blocking(move || engine.create_mint_quote(req))
-        .await
-        .map_err(|e| ApiError::internal(format!("worker join error: {e}")))??;
+        quote
+    } else {
+        let engine = Arc::clone(&state.engine);
+        tokio::task::spawn_blocking(move || engine.create_mint_quote(req))
+            .await
+            .map_err(|e| ApiError::internal(format!("worker join error: {e}")))??
+    };
+    state
+        .rate_limiter
+        .record_mint_quote(client_ip, quote.quote_id.clone());
     Ok(Json(quote))
 }
 
@@ -496,7 +645,7 @@ where
     R: ScrupleL1Rpc + 'static,
     V: StarkVerifier + 'static,
 {
-    enforce_rate_limit(&state, connect_info, &headers, RateLimitClass::Quote)?;
+    enforce_rate_limit(&state, connect_info, &headers, RateLimitClass::Mint)?;
     // H4: Fast-path idempotency check BEFORE proposing a new BFT epoch!
     let engine_cache = Arc::clone(&state.engine);
     let req_for_cache = req.clone();
@@ -687,20 +836,42 @@ where
     R: ScrupleL1Rpc + 'static,
     V: StarkVerifier + 'static,
 {
-    enforce_rate_limit(&state, connect_info, &headers, RateLimitClass::Quote)?;
-    if let Some(driver) = &state.bft_driver {
+    let client_ip = enforce_rate_limit(&state, connect_info, &headers, RateLimitClass::Quote)?;
+    if state.config.rate_limit.max_active_unpaid_melt_quotes_per_ip > 0 {
+        let eng_chk = Arc::clone(&state.engine);
+        let rl_chk = Arc::clone(&state.rate_limiter);
+        let check_res = tokio::task::spawn_blocking(move || {
+            let now_ts = eng_chk.info().map(|i| i.epoch_timestamp).unwrap_or(0);
+            rl_chk.check_unpaid_melt_quote_cap(client_ip, |qid| match eng_chk.get_melt_quote(qid) {
+                Ok(q) => q.state == scruple_cash_core::MeltState::Unpaid && now_ts <= q.expiry_unix,
+                Err(_) => false,
+            })
+        })
+        .await
+        .map_err(|e| ApiError::internal(format!("worker join error: {e}")))?;
+        if let Err(cap) = check_res {
+            return Err(ApiError::rate_limited(format!(
+                "per-IP active unpaid melt quote limit reached ({cap}/{cap}) for {client_ip}; submit or wait for existing quotes to expire"
+            )));
+        }
+    }
+    let quote = if let Some(driver) = &state.bft_driver {
         let outcome = driver.execute_create_melt_quote(req).await?;
         let BftActionOutcome::MeltQuote(quote) = outcome else {
             return Err(ApiError::internal(
                 "unexpected BFT outcome for CreateMeltQuote",
             ));
         };
-        return Ok(Json(quote));
-    }
-    let engine = Arc::clone(&state.engine);
-    let quote = tokio::task::spawn_blocking(move || engine.create_melt_quote(req))
-        .await
-        .map_err(|e| ApiError::internal(format!("worker join error: {e}")))??;
+        quote
+    } else {
+        let engine = Arc::clone(&state.engine);
+        tokio::task::spawn_blocking(move || engine.create_melt_quote(req))
+            .await
+            .map_err(|e| ApiError::internal(format!("worker join error: {e}")))??
+    };
+    state
+        .rate_limiter
+        .record_melt_quote(client_ip, quote.quote_id.clone());
     Ok(Json(quote))
 }
 
