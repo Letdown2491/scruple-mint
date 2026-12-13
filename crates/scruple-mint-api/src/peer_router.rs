@@ -29,7 +29,7 @@ use crate::bft_driver::{
     ForwardActionRequest, MeltSigRequest, TxObsRequest, ViewChangeResponse,
     DEFAULT_LOG_SYNC_MAX_BYTES,
 };
-use crate::error::{codes, ApiError, ApiJson};
+use crate::error::{codes, spawn_blocking_api, spawn_blocking_join, ApiError, ApiJson};
 
 /// Maximum JSON body size for `/internal/v1/bft/*` peer messages (`4 MiB`).
 pub const DEFAULT_PEER_MAX_BODY_BYTES: usize = 4 * 1024 * 1024;
@@ -120,11 +120,56 @@ where
 }
 
 fn map_auth_err(err: FedError) -> ApiError {
-    ApiError::new(
-        StatusCode::UNAUTHORIZED,
-        codes::INVALID_REQUEST,
-        err.to_string(),
-    )
+    ApiError::unauthorized(err.to_string())
+}
+
+async fn verify_peer_headers<R, V>(
+    driver: &DistributedBftDriver<R, V>,
+    headers: &HeaderMap,
+    uri: &axum::http::Uri,
+    fallback_path: &str,
+) -> Result<u8, ApiError>
+where
+    R: ScrupleL1Rpc + 'static,
+    V: StarkVerifier + 'static,
+{
+    let pq = uri
+        .path_and_query()
+        .map(|p| p.as_str())
+        .unwrap_or(fallback_path);
+    driver
+        .verify_peer_auth_headers(headers, pq)
+        .await
+        .map_err(map_auth_err)
+}
+
+/// Verify proposer ML-DSA-65 signature & `federation_id` off the async runtime (C1 + M1) and
+/// trigger peer catch-up if this replica is more than 1 epoch behind `proposal.epoch_seq`.
+async fn verify_proposal_and_catchup<R, V>(
+    driver: &DistributedBftDriver<R, V>,
+    proposal: &Arc<BftProposal>,
+    mismatch_msg: &'static str,
+) -> Result<(), ApiError>
+where
+    R: ScrupleL1Rpc + 'static,
+    V: StarkVerifier + 'static,
+{
+    let eng_chk = Arc::clone(driver.engine());
+    let prop_chk = Arc::clone(proposal);
+    let replica = spawn_blocking_join(move || {
+        if prop_chk.federation_id != eng_chk.federation_id() {
+            return Err(FedError::Quorum(mismatch_msg.into()));
+        }
+        prop_chk.verify_proposer_sig(eng_chk.quorum())?;
+        eng_chk.bft_replica_state()
+    })
+    .await?
+    .map_err(map_auth_err)?;
+
+    if proposal.epoch_seq > replica.current_epoch_seq + 1 {
+        let _ = driver.sync_from_peers().await;
+    }
+    Ok(())
 }
 
 async fn handle_peer_forward<R, V>(
@@ -147,32 +192,13 @@ where
     R: ScrupleL1Rpc + 'static,
     V: StarkVerifier + 'static,
 {
-    // M1: Verify proposer ML-DSA-65 signature & inspect replica state off the async runtime.
+    let proposal = Arc::new(proposal);
+    verify_proposal_and_catchup(&driver, &proposal, "proposal federation_id mismatch").await?;
+
     let engine = Arc::clone(driver.engine());
-    let eng_chk = Arc::clone(&engine);
-    let prop_chk = proposal.clone();
-    let replica = tokio::task::spawn_blocking(move || {
-        if prop_chk.federation_id != eng_chk.federation_id() {
-            return Err(FedError::Quorum("proposal federation_id mismatch".into()));
-        }
-        prop_chk.verify_proposer_sig(eng_chk.quorum())?;
-        eng_chk.bft_replica_state()
-    })
-    .await
-    .map_err(|e| ApiError::internal(format!("worker join error: {e}")))?
-    .map_err(map_auth_err)?;
-
-    if proposal.epoch_seq > replica.current_epoch_seq + 1 {
-        let _ = driver.sync_from_peers().await;
-    }
-
-    let prop_for_cache = proposal.clone();
-    let vote = tokio::task::spawn_blocking(move || engine.handle_prepare(&proposal))
-        .await
-        .map_err(|e| ApiError::internal(format!("worker join error: {e}")))??;
-    driver
-        .cache_proposal(vote.proposal_hash, prop_for_cache)
-        .await;
+    let prop_run = Arc::clone(&proposal);
+    let vote = spawn_blocking_api(move || engine.handle_prepare(&prop_run)).await?;
+    driver.cache_proposal_arc(vote.proposal_hash, proposal);
     Ok(Json(vote))
 }
 
@@ -185,45 +211,42 @@ async fn resolve_peer_proposal<R, V>(
     inline_proposal: Option<BftProposal>,
     expected_epoch_seq: u64,
     expected_prop_hash: Hash32,
-) -> Result<BftProposal, ApiError>
+) -> Result<Arc<BftProposal>, ApiError>
 where
     R: ScrupleL1Rpc + 'static,
     V: StarkVerifier + 'static,
 {
     if let Some(proposal) = inline_proposal {
-        return Ok(proposal);
+        return Ok(Arc::new(proposal));
     }
-    if let Some(cached) = driver.get_cached_proposal(&expected_prop_hash).await {
+    if let Some(cached) = driver.get_cached_proposal_arc(&expected_prop_hash) {
         return Ok(cached);
     }
     let engine = Arc::clone(driver.engine());
-    let persisted =
-        tokio::task::spawn_blocking(move || -> Result<Option<BftProposal>, FedError> {
-            if let Ok(replica) = engine.bft_replica_state() {
-                if let Some(locked) = replica.locked_proposal {
-                    if locked.envelope_digest() == expected_prop_hash {
-                        return Ok(Some(*locked));
-                    }
+    let persisted = spawn_blocking_api(move || {
+        if let Ok(replica) = engine.bft_replica_state() {
+            if let Some(locked) = replica.locked_proposal {
+                if locked.envelope_digest() == expected_prop_hash {
+                    return Ok(Some(*locked));
                 }
             }
-            if let Ok(mut entries) = engine.bft_log_from(expected_epoch_seq, 1) {
-                if let Some(entry) = entries.pop() {
-                    if entry.epoch_seq == expected_epoch_seq
-                        && entry.proposal.envelope_digest() == expected_prop_hash
-                    {
-                        return Ok(Some(entry.proposal));
-                    }
+        }
+        if let Ok(mut entries) = engine.bft_log_from(expected_epoch_seq, 1) {
+            if let Some(entry) = entries.pop() {
+                if entry.epoch_seq == expected_epoch_seq
+                    && entry.proposal.envelope_digest() == expected_prop_hash
+                {
+                    return Ok(Some(entry.proposal));
                 }
             }
-            Ok(None)
-        })
-        .await
-        .map_err(|e| ApiError::internal(format!("worker join error: {e}")))??;
+        }
+        Ok(None)
+    })
+    .await?;
 
     if let Some(proposal) = persisted {
-        driver
-            .cache_proposal(expected_prop_hash, proposal.clone())
-            .await;
+        let proposal = Arc::new(proposal);
+        driver.cache_proposal_arc(expected_prop_hash, Arc::clone(&proposal));
         return Ok(proposal);
     }
     Err(ApiError::new(
@@ -251,36 +274,18 @@ where
         req.prepare_qc.proposal_hash,
     )
     .await?;
+    verify_proposal_and_catchup(
+        &driver,
+        &proposal,
+        "pre-commit proposal federation_id mismatch",
+    )
+    .await?;
 
-    // C1 + M1: Verify proposer ML-DSA-65 signature & inspect replica state off the async runtime.
     let engine = Arc::clone(driver.engine());
-    let eng_chk = Arc::clone(&engine);
-    let prop_chk = proposal.clone();
-    let replica = tokio::task::spawn_blocking(move || {
-        if prop_chk.federation_id != eng_chk.federation_id() {
-            return Err(FedError::Quorum(
-                "pre-commit proposal federation_id mismatch".into(),
-            ));
-        }
-        prop_chk.verify_proposer_sig(eng_chk.quorum())?;
-        eng_chk.bft_replica_state()
-    })
-    .await
-    .map_err(|e| ApiError::internal(format!("worker join error: {e}")))?
-    .map_err(map_auth_err)?;
-
-    if proposal.epoch_seq > replica.current_epoch_seq + 1 {
-        let _ = driver.sync_from_peers().await;
-    }
-
-    let prop_for_cache = proposal.clone();
+    let prop_run = Arc::clone(&proposal);
     let vote =
-        tokio::task::spawn_blocking(move || engine.handle_pre_commit(&proposal, &req.prepare_qc))
-            .await
-            .map_err(|e| ApiError::internal(format!("worker join error: {e}")))??;
-    driver
-        .cache_proposal(vote.proposal_hash, prop_for_cache)
-        .await;
+        spawn_blocking_api(move || engine.handle_pre_commit(&prop_run, &req.prepare_qc)).await?;
+    driver.cache_proposal_arc(vote.proposal_hash, proposal);
     Ok(Json(vote))
 }
 
@@ -299,32 +304,14 @@ where
         req.prepare_qc.proposal_hash,
     )
     .await?;
+    verify_proposal_and_catchup(&driver, &proposal, "commit proposal federation_id mismatch")
+        .await?;
 
     let engine = Arc::clone(driver.engine());
-    let eng_chk = Arc::clone(&engine);
-    let prop_chk = proposal.clone();
-    let replica = tokio::task::spawn_blocking(move || {
-        if prop_chk.federation_id != eng_chk.federation_id() {
-            return Err(FedError::Quorum(
-                "commit proposal federation_id mismatch".into(),
-            ));
-        }
-        prop_chk.verify_proposer_sig(eng_chk.quorum())?;
-        eng_chk.bft_replica_state()
-    })
-    .await
-    .map_err(|e| ApiError::internal(format!("worker join error: {e}")))?
-    .map_err(map_auth_err)?;
-
-    if proposal.epoch_seq > replica.current_epoch_seq + 1 {
-        let _ = driver.sync_from_peers().await;
-    }
-
-    let (vote, _outcome) = tokio::task::spawn_blocking(move || {
+    let (vote, _outcome) = spawn_blocking_api(move || {
         engine.handle_commit(&proposal, &req.prepare_qc, &req.pre_commit_qc)
     })
-    .await
-    .map_err(|e| ApiError::internal(format!("worker join error: {e}")))??;
+    .await?;
     Ok(Json(vote))
 }
 
@@ -340,14 +327,7 @@ where
 {
     // M1C: Require authenticated peer headers on `/internal/v1/bft/commit-qc` before touching
     // engine state or triggering catch-up sync!
-    let pq = uri
-        .path_and_query()
-        .map(|p| p.as_str())
-        .unwrap_or("/internal/v1/bft/commit-qc");
-    driver
-        .verify_peer_auth_headers(&headers, pq)
-        .await
-        .map_err(map_auth_err)?;
+    verify_peer_headers(&driver, &headers, &uri, "/internal/v1/bft/commit-qc").await?;
 
     let engine = Arc::clone(driver.engine());
     if req.federation_id != engine.federation_id() {
@@ -356,12 +336,10 @@ where
             "commit-qc federation_id mismatch",
         ));
     }
-    let eng_fin = Arc::clone(&engine);
-    let seq = req.epoch_seq;
-    let cqc = req.commit_qc;
-    let res = tokio::task::spawn_blocking(move || eng_fin.handle_finalize_commit_qc(seq, &cqc))
-        .await
-        .map_err(|e| ApiError::internal(format!("worker join error: {e}")))?;
+    let res = spawn_blocking_join(move || {
+        engine.handle_finalize_commit_qc(req.epoch_seq, &req.commit_qc)
+    })
+    .await?;
 
     match res {
         Ok(()) => Ok(Json(PeerOkResponse { ok: true })),
@@ -395,26 +373,18 @@ where
     R: ScrupleL1Rpc + 'static,
     V: StarkVerifier + 'static,
 {
-    let pq = uri
-        .path_and_query()
-        .map(|p| p.as_str())
-        .unwrap_or("/internal/v1/bft/log");
-    driver
-        .verify_peer_auth_headers(&headers, pq)
-        .await
-        .map_err(map_auth_err)?;
+    verify_peer_headers(&driver, &headers, &uri, "/internal/v1/bft/log").await?;
 
     let engine = Arc::clone(driver.engine());
     let from_seq = q.from_seq.max(1);
     let limit = q.limit.clamp(1, MAX_LOG_PAGE_LIMIT);
     // M5: Enforce 2 MiB JSON serialized byte budget well below `DEFAULT_PEER_MAX_BODY_BYTES`.
-    let (entries, earliest_seq) = tokio::task::spawn_blocking(move || {
+    let (entries, earliest_seq) = spawn_blocking_api(move || {
         let entries = engine.bft_log_from_budget(from_seq, limit, DEFAULT_LOG_SYNC_MAX_BYTES)?;
         let earliest = engine.earliest_bft_log_seq()?;
-        Ok::<_, FedError>((entries, earliest))
+        Ok((entries, earliest))
     })
-    .await
-    .map_err(|e| ApiError::internal(format!("worker join error: {e}")))??;
+    .await?;
     let mut resp_headers = HeaderMap::new();
     if let Some(earliest) = earliest_seq {
         resp_headers.insert(
@@ -434,21 +404,13 @@ where
     R: ScrupleL1Rpc + 'static,
     V: StarkVerifier + 'static,
 {
-    let pq = uri
-        .path_and_query()
-        .map(|p| p.as_str())
-        .unwrap_or("/internal/v1/bft/deposit-obs");
-    driver
-        .verify_peer_auth_headers(&headers, pq)
-        .await
-        .map_err(map_auth_err)?;
+    verify_peer_headers(&driver, &headers, &uri, "/internal/v1/bft/deposit-obs").await?;
 
     let engine = Arc::clone(driver.engine());
-    let obs = tokio::task::spawn_blocking(move || {
+    let obs = spawn_blocking_api(move || {
         engine.collect_local_deposit_observations_bounded(DEFAULT_MAX_DEPOSIT_OBS_PER_POLL, false)
     })
-    .await
-    .map_err(|e| ApiError::internal(format!("worker join error: {e}")))??;
+    .await?;
     Ok(Json(obs))
 }
 
@@ -461,19 +423,16 @@ where
     R: ScrupleL1Rpc + 'static,
     V: StarkVerifier + 'static,
 {
-    let pq = uri
-        .path_and_query()
-        .map(|p| p.as_str())
-        .unwrap_or("/internal/v1/bft/fast-reorg-observations");
-    driver
-        .verify_peer_auth_headers(&headers, pq)
-        .await
-        .map_err(map_auth_err)?;
+    verify_peer_headers(
+        &driver,
+        &headers,
+        &uri,
+        "/internal/v1/bft/fast-reorg-observations",
+    )
+    .await?;
 
     let engine = Arc::clone(driver.engine());
-    let obs = tokio::task::spawn_blocking(move || engine.collect_local_fast_reorg_observations())
-        .await
-        .map_err(|e| ApiError::internal(format!("worker join error: {e}")))??;
+    let obs = spawn_blocking_api(move || engine.collect_local_fast_reorg_observations()).await?;
     Ok(Json(obs))
 }
 
@@ -485,35 +444,51 @@ where
     R: ScrupleL1Rpc + 'static,
     V: StarkVerifier + 'static,
 {
-    let engine = Arc::clone(driver.engine());
-    let eng_v = Arc::clone(&engine);
-    let req_v = req.clone();
-    tokio::task::spawn_blocking(move || {
+    let req = Arc::new(req);
+    let eng_v = Arc::clone(driver.engine());
+    let req_v = Arc::clone(&req);
+    spawn_blocking_join(move || {
         if req_v.federation_id != eng_v.federation_id() {
             return Err(FedError::Quorum("tx-obs federation_id mismatch".into()));
         }
         req_v.verify(eng_v.quorum())
     })
-    .await
-    .map_err(|e| ApiError::internal(format!("worker join error: {e}")))?
+    .await?
     .map_err(map_auth_err)?;
 
     driver
-        .record_peer_replay_nonce(req.from_guardian_id, req.timestamp_unix, req.nonce)
-        .await
+        .record_peer_replay_nonce_sync(req.from_guardian_id, req.timestamp_unix, req.nonce)
         .map_err(map_auth_err)?;
 
-    let txids = req.txids;
-    if txids.len() > 256 {
+    if req.txids.len() > 256 {
         return Err(ApiError::bad_request(
             codes::INVALID_REQUEST,
             "tx-obs txids length exceeds cap of 256",
         ));
     }
-    let obs = tokio::task::spawn_blocking(move || engine.collect_local_tx_observations(&txids))
-        .await
-        .map_err(|e| ApiError::internal(format!("worker join error: {e}")))??;
+    let engine = Arc::clone(driver.engine());
+    let obs = spawn_blocking_api(move || engine.collect_local_tx_observations(&req.txids)).await?;
     Ok(Json(obs))
+}
+
+async fn sign_local_batch<R, V>(
+    driver: &DistributedBftDriver<R, V>,
+    batch_id: String,
+    is_anti_zombie: bool,
+) -> Result<Result<MeltPartialSig, FedError>, ApiError>
+where
+    R: ScrupleL1Rpc + 'static,
+    V: StarkVerifier + 'static,
+{
+    let engine = Arc::clone(driver.engine());
+    spawn_blocking_join(move || {
+        if is_anti_zombie {
+            engine.sign_local_anti_zombie_sweep(&batch_id)
+        } else {
+            engine.sign_local_melt_batch(&batch_id)
+        }
+    })
+    .await
 }
 
 async fn handle_peer_melt_sig<R, V>(
@@ -524,52 +499,28 @@ where
     R: ScrupleL1Rpc + 'static,
     V: StarkVerifier + 'static,
 {
-    let engine = Arc::clone(driver.engine());
-    let eng_v = Arc::clone(&engine);
-    let req_v = req.clone();
-    tokio::task::spawn_blocking(move || {
+    let req = Arc::new(req);
+    let eng_v = Arc::clone(driver.engine());
+    let req_v = Arc::clone(&req);
+    spawn_blocking_join(move || {
         if req_v.federation_id != eng_v.federation_id() {
             return Err(FedError::Quorum("melt-sig federation_id mismatch".into()));
         }
         req_v.verify(eng_v.quorum())
     })
-    .await
-    .map_err(|e| ApiError::internal(format!("worker join error: {e}")))?
+    .await?
     .map_err(map_auth_err)?;
 
     driver
-        .record_peer_replay_nonce(req.from_guardian_id, req.timestamp_unix, req.nonce)
-        .await
+        .record_peer_replay_nonce_sync(req.from_guardian_id, req.timestamp_unix, req.nonce)
         .map_err(map_auth_err)?;
 
-    let is_az = req.is_anti_zombie;
-    let eng1 = Arc::clone(&engine);
-    let bid1 = req.batch_id.clone();
-    let first = tokio::task::spawn_blocking(move || {
-        if is_az {
-            eng1.sign_local_anti_zombie_sweep(&bid1)
-        } else {
-            eng1.sign_local_melt_batch(&bid1)
-        }
-    })
-    .await
-    .map_err(|e| ApiError::internal(format!("worker join error: {e}")))?;
-
-    match first {
+    match sign_local_batch(&driver, req.batch_id.clone(), req.is_anti_zombie).await? {
         Ok(ps) => Ok(Json(ps)),
         Err(FedError::NotFound(_)) => {
             let _ = driver.sync_from_peers().await;
-            let eng2 = Arc::clone(&engine);
-            let bid2 = req.batch_id;
-            let retry = tokio::task::spawn_blocking(move || {
-                if is_az {
-                    eng2.sign_local_anti_zombie_sweep(&bid2)
-                } else {
-                    eng2.sign_local_melt_batch(&bid2)
-                }
-            })
-            .await
-            .map_err(|e| ApiError::internal(format!("worker join error: {e}")))??;
+            let retry =
+                sign_local_batch(&driver, req.batch_id.clone(), req.is_anti_zombie).await??;
             Ok(Json(retry))
         }
         Err(e) => Err(e.into()),
@@ -586,14 +537,7 @@ where
     R: ScrupleL1Rpc + 'static,
     V: StarkVerifier + 'static,
 {
-    let pq = uri
-        .path_and_query()
-        .map(|p| p.as_str())
-        .unwrap_or("/internal/v1/bft/clock-sample");
-    driver
-        .verify_peer_auth_headers(&headers, pq)
-        .await
-        .map_err(map_auth_err)?;
+    verify_peer_headers(&driver, &headers, &uri, "/internal/v1/bft/clock-sample").await?;
 
     let engine = Arc::clone(driver.engine());
     let now_unix = SystemTime::now()
@@ -601,16 +545,15 @@ where
         .map(|d| d.as_secs())
         .unwrap_or(0);
     let requested_seq = q.epoch_seq;
-    let (epoch_seq, guardian_id, timestamp_unix, sig) = tokio::task::spawn_blocking(move || {
+    let (epoch_seq, guardian_id, timestamp_unix, sig) = spawn_blocking_api(move || {
         let seq = match requested_seq {
             Some(s) => s,
             None => engine.bft_replica_state()?.current_epoch_seq + 1,
         };
         let (gid, ts, sig) = engine.sign_local_clock_sample_for_epoch(seq, now_unix)?;
-        Ok::<_, FedError>((seq, gid, ts, sig))
+        Ok((seq, gid, ts, sig))
     })
-    .await
-    .map_err(|e| ApiError::internal(format!("worker join error: {e}")))??;
+    .await?;
 
     Ok(Json(ClockSampleResponse {
         epoch_seq,

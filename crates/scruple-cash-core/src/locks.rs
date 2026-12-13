@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::codec::{Decoder, Encoder};
-use crate::crypto::{Hash32, DOMAIN_HTLC, DOMAIN_P2PK};
+use crate::crypto::{blake3_domain, Hash32, DOMAIN_HTLC, DOMAIN_P2PK};
 use crate::error::{CoreError, CoreResult};
 use crate::serde_hex::{hex176, hex32, hex83};
 use crate::sqisign::{check_signature_hints_fast, verify_signature, PK_LEN, SIG_LEN};
@@ -29,6 +29,25 @@ pub struct P2pkLock {
     pub refund_pk: [u8; PK_LEN],
 }
 
+fn verify_sqisign_sig(
+    pk: &[u8; PK_LEN],
+    spend_digest: &Hash32,
+    sig: &[u8; SIG_LEN],
+) -> CoreResult<()> {
+    check_signature_hints_fast(pk, sig)?;
+    verify_signature(pk, spend_digest, sig)
+}
+
+fn ensure_refund_locktime_reached(locktime: u64, epoch_timestamp: u64) -> CoreResult<()> {
+    if locktime == 0 || epoch_timestamp < locktime {
+        return Err(CoreError::LocktimeNotReached {
+            epoch_timestamp,
+            locktime,
+        });
+    }
+    Ok(())
+}
+
 impl P2pkLock {
     pub fn lock_hash(&self) -> Hash32 {
         let mut hasher = blake3::Hasher::new();
@@ -47,18 +66,11 @@ impl P2pkLock {
     ) -> CoreResult<()> {
         match witness {
             P2pkWitness::Receiver { sig } => {
-                check_signature_hints_fast(&self.receiver_pk, sig)?;
-                verify_signature(&self.receiver_pk, spend_digest, sig)
+                verify_sqisign_sig(&self.receiver_pk, spend_digest, sig)
             }
             P2pkWitness::Refund { sig } => {
-                if self.locktime == 0 || epoch_timestamp < self.locktime {
-                    return Err(CoreError::LocktimeNotReached {
-                        epoch_timestamp,
-                        locktime: self.locktime,
-                    });
-                }
-                check_signature_hints_fast(&self.refund_pk, sig)?;
-                verify_signature(&self.refund_pk, spend_digest, sig)
+                ensure_refund_locktime_reached(self.locktime, epoch_timestamp)?;
+                verify_sqisign_sig(&self.refund_pk, spend_digest, sig)
             }
         }
     }
@@ -100,10 +112,7 @@ pub enum P2pkWitness {
 ///
 /// `htlc_digest = BLAKE3("scruple-ecash-htlc-v1" || preimage_32)`
 pub fn compute_htlc_digest(preimage: &Hash32) -> Hash32 {
-    let mut hasher = blake3::Hasher::new();
-    hasher.update(DOMAIN_HTLC);
-    hasher.update(preimage);
-    *hasher.finalize().as_bytes()
+    blake3_domain(DOMAIN_HTLC, preimage)
 }
 
 /// Post-Quantum BLAKE3 HTLC lock with native SQIsign Round-3 Level 1 keys.
@@ -157,18 +166,11 @@ impl HtlcLock {
                 if compute_htlc_digest(preimage) != self.htlc_digest {
                     return Err(CoreError::HtlcPreimageMismatch);
                 }
-                check_signature_hints_fast(&self.receiver_pk, sig)?;
-                verify_signature(&self.receiver_pk, spend_digest, sig)
+                verify_sqisign_sig(&self.receiver_pk, spend_digest, sig)
             }
             HtlcWitness::Refund { sig } => {
-                if self.locktime == 0 || epoch_timestamp < self.locktime {
-                    return Err(CoreError::LocktimeNotReached {
-                        epoch_timestamp,
-                        locktime: self.locktime,
-                    });
-                }
-                check_signature_hints_fast(&self.refund_pk, sig)?;
-                verify_signature(&self.refund_pk, spend_digest, sig)
+                ensure_refund_locktime_reached(self.locktime, epoch_timestamp)?;
+                verify_sqisign_sig(&self.refund_pk, spend_digest, sig)
             }
         }
     }

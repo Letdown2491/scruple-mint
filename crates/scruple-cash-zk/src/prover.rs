@@ -334,16 +334,32 @@ fn validate_proof_header(
             proof.fri_proof.num_layers()
         )));
     }
-    let mut fri_bytes = Vec::new();
-    fri_bytes.write(&proof.fri_proof);
-    if fri_bytes.last() != Some(&0) {
+    let mut fri_last = LastByteWriter(None);
+    fri_last.write(&proof.fri_proof);
+    if fri_last.0 != Some(0) {
         return Err(ZkError::VerificationFailed(format!(
             "unsupported FRI num_partitions exponent {:?}: expected 0 (1 partition)",
-            fri_bytes.last()
+            fri_last.0
         )));
     }
 
     Ok(())
+}
+
+/// Stack-only `ByteWriter` recording only the final byte written, avoiding a full multi-KiB
+/// heap serialization of `FriProof` when inspecting its trailing `num_partitions` exponent.
+struct LastByteWriter(Option<u8>);
+
+impl ByteWriter for LastByteWriter {
+    fn write_u8(&mut self, value: u8) {
+        self.0 = Some(value);
+    }
+
+    fn write_bytes(&mut self, values: &[u8]) {
+        if let Some(&last) = values.last() {
+            self.0 = Some(last);
+        }
+    }
 }
 
 /// Extract a diagnostic message from a caught panic payload.

@@ -16,6 +16,7 @@ use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
+use scruple_cash_core::serde_hex::{hex32, hex32_vec, opt_hex32, opt_hex_bytes};
 use scruple_cash_core::{
     compute_commitment, compute_note_id, compute_nullifier, FederationInfo, Hash32, MeltState,
     MerklePath, MerkleSubtreeResponse, MintQuote, MonotonicCounterTracker, Network, Note,
@@ -52,23 +53,23 @@ pub enum WalletNoteState {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WalletNote {
     pub id: String,
-    #[serde(with = "hex_arr32")]
+    #[serde(with = "hex32")]
     pub fed_id: Hash32,
     pub tree_id: u32,
     pub leaf_index: u32,
     pub amount: u64,
-    #[serde(with = "hex_arr32")]
+    #[serde(with = "hex32")]
     pub lock_hash: Hash32,
     #[serde(default, with = "opt_hex_bytes")]
     pub lock_desc: Option<Vec<u8>>,
-    #[serde(with = "hex_arr32")]
+    #[serde(with = "hex32")]
     pub secret: Hash32,
     /// `Some(counter)` for deterministic `scruple-ecash-hd-v1` seed-derived notes.
     pub hd_counter: Option<u32>,
     pub state: WalletNoteState,
     #[serde(default)]
     pub cached_path: Option<MerklePath>,
-    #[serde(default, with = "opt_hex_arr32")]
+    #[serde(default, with = "opt_hex32")]
     pub cached_anchor_root: Option<Hash32>,
 }
 
@@ -111,13 +112,13 @@ impl WalletNote {
 /// Pending output note (change or Path-B refund) held locally until an L1 melt confirms or refunds.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PendingOutputNote {
-    #[serde(with = "hex_arr32")]
+    #[serde(with = "hex32")]
     pub fed_id: Hash32,
     pub tree_id: u32,
     pub amount: u64,
-    #[serde(with = "hex_arr32")]
+    #[serde(with = "hex32")]
     pub lock_hash: Hash32,
-    #[serde(with = "hex_arr32")]
+    #[serde(with = "hex32")]
     pub secret: Hash32,
     pub hd_counter: u32,
 }
@@ -149,7 +150,7 @@ impl FederationRecord {
 /// Persisted record for a pending L1 deposit mint quote.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PendingMintQuoteRecord {
-    #[serde(with = "hex_arr32")]
+    #[serde(with = "hex32")]
     pub fed_id: Hash32,
     pub quote: MintQuote,
     /// Allocated `(tree_id, hd_counter)` for idempotent retry of `POST /v1/mint/xsl`.
@@ -162,25 +163,25 @@ pub struct PendingMintQuoteRecord {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PendingSendRecord {
     pub request_id: String,
-    #[serde(with = "hex_arr32")]
+    #[serde(with = "hex32")]
     pub fed_id: Hash32,
     pub suite_id: u8,
     pub gateway_url: String,
     pub in_tree_id: u32,
     pub out_tree_id: u32,
     pub input_note_ids: Vec<String>,
-    #[serde(with = "hex_arr32_vec")]
+    #[serde(with = "hex32_vec")]
     pub input_nullifiers: Vec<Hash32>,
     pub change_counter: Option<u32>,
     pub change_amount: u64,
-    #[serde(with = "hex_arr32")]
+    #[serde(with = "hex32")]
     pub recipient_secret: Hash32,
     pub recipient_amount: u64,
     #[serde(default, with = "opt_hex_bytes")]
     pub recipient_lock_desc: Option<Vec<u8>>,
-    #[serde(with = "hex_arr32_vec")]
+    #[serde(with = "hex32_vec")]
     pub out_commitments: Vec<Hash32>,
-    #[serde(with = "hex_arr32")]
+    #[serde(with = "hex32")]
     pub bind_digest: Hash32,
     #[serde(default)]
     pub recovery_hints: Vec<RecoveryHintEnvelope>,
@@ -195,7 +196,7 @@ pub enum PendingReceiveMode {
     #[default]
     Plain,
     HtlcClaim {
-        #[serde(with = "hex_arr32")]
+        #[serde(with = "hex32")]
         preimage: Hash32,
     },
     Refund,
@@ -216,9 +217,9 @@ pub struct PendingReceiveRecord {
     pub fee_grains: u64,
     #[serde(default)]
     pub out_amount: u64,
-    #[serde(default, with = "hex_arr32_vec")]
+    #[serde(default, with = "hex32_vec")]
     pub out_commitments: Vec<Hash32>,
-    #[serde(default, with = "opt_hex_arr32")]
+    #[serde(default, with = "opt_hex32")]
     pub bind_digest: Option<Hash32>,
     #[serde(default)]
     pub recovery_hints: Vec<RecoveryHintEnvelope>,
@@ -232,7 +233,7 @@ pub struct PendingReceiveRecord {
 pub struct PendingMeltRecord {
     pub quote_id: String,
     pub request_id: String,
-    #[serde(with = "hex_arr32")]
+    #[serde(with = "hex32")]
     pub fed_id: Hash32,
     pub in_tree_id: u32,
     pub out_tree_id: u32,
@@ -240,19 +241,19 @@ pub struct PendingMeltRecord {
     pub amount_grains: u64,
     pub fee_reserve_grains: u64,
     pub input_note_ids: Vec<String>,
-    #[serde(default, with = "hex_arr32_vec")]
+    #[serde(default, with = "hex32_vec")]
     pub input_nullifiers: Vec<Hash32>,
     pub pending_change_notes: Vec<PendingOutputNote>,
     pub pending_refund_note: Option<PendingOutputNote>,
-    #[serde(default, with = "opt_hex_arr32")]
+    #[serde(default, with = "opt_hex32")]
     pub refund_note_id: Option<Hash32>,
-    #[serde(default, with = "opt_hex_arr32")]
+    #[serde(default, with = "opt_hex32")]
     pub refund_lock_hash: Option<Hash32>,
     #[serde(default)]
     pub refund_recovery_hint: Option<RecoveryHintEnvelope>,
-    #[serde(default, with = "hex_arr32_vec")]
+    #[serde(default, with = "hex32_vec")]
     pub out_commitments: Vec<Hash32>,
-    #[serde(default, with = "hex_arr32")]
+    #[serde(default, with = "hex32")]
     pub bind_digest: Hash32,
     #[serde(default)]
     pub recovery_hints: Vec<RecoveryHintEnvelope>,
@@ -260,7 +261,7 @@ pub struct PendingMeltRecord {
     #[serde(default = "default_true")]
     pub submitted: bool,
     pub state: MeltState,
-    #[serde(default, with = "opt_hex_arr32")]
+    #[serde(default, with = "opt_hex32")]
     pub l1_txid: Option<Hash32>,
 }
 
@@ -271,9 +272,9 @@ fn default_true() -> bool {
 /// Persisted HTLC preimage secret created by this wallet when generating an HTLC invoice.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HtlcSecretRecord {
-    #[serde(with = "hex_arr32")]
+    #[serde(with = "hex32")]
     pub htlc_digest: Hash32,
-    #[serde(with = "hex_arr32")]
+    #[serde(with = "hex32")]
     pub preimage: Hash32,
     pub amount_grains: u64,
     /// Optional lowercase-hex federation ID binding this HTLC invoice to a specific federation.
@@ -286,7 +287,7 @@ pub struct HtlcSecretRecord {
 /// quotes surfaced in `additional_quote_ids`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct IssuedMintQuoteRef {
-    #[serde(with = "hex_arr32")]
+    #[serde(with = "hex32")]
     pub fed_id: Hash32,
     pub monitor_until_unix: u64,
 }
@@ -369,7 +370,7 @@ impl WalletData {
     }
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Deserialize)]
 #[serde(tag = "format", rename_all = "snake_case")]
 enum DiskEnvelope {
     Plain {
@@ -382,6 +383,22 @@ enum DiskEnvelope {
         ciphertext_hex: String,
     },
     /// Hardened Argon2id + ChaCha20-Poly1305 encrypted wallet envelope.
+    EncryptedArgon2idChaCha20Poly1305 {
+        salt_hex: String,
+        nonce_hex: String,
+        ciphertext_hex: String,
+        m_cost_kib: u32,
+        t_cost: u32,
+        p_cost: u32,
+    },
+}
+
+#[derive(Serialize)]
+#[serde(tag = "format", rename_all = "snake_case")]
+enum DiskEnvelopeRef<'a> {
+    Plain {
+        data: &'a WalletData,
+    },
     EncryptedArgon2idChaCha20Poly1305 {
         salt_hex: String,
         nonce_hex: String,
@@ -502,7 +519,7 @@ impl WalletStore {
                 let ciphertext = cipher
                     .encrypt(Nonce::from_slice(&nonce), plaintext.as_slice())
                     .map_err(|_| WalletError::Crypto("wallet AEAD encryption failed".into()))?;
-                DiskEnvelope::EncryptedArgon2idChaCha20Poly1305 {
+                DiskEnvelopeRef::EncryptedArgon2idChaCha20Poly1305 {
                     salt_hex: hex::encode(salt),
                     nonce_hex: hex::encode(nonce),
                     ciphertext_hex: hex::encode(ciphertext),
@@ -511,9 +528,7 @@ impl WalletStore {
                     p_cost: ARGON2_P_COST,
                 }
             }
-            None => DiskEnvelope::Plain {
-                data: Box::new(data.clone()),
-            },
+            None => DiskEnvelopeRef::Plain { data },
         };
 
         let bytes = Zeroizing::new(
@@ -571,8 +586,8 @@ impl WalletStore {
         let envelope: DiskEnvelope = serde_json::from_slice(bytes.as_slice())
             .map_err(|e| WalletError::Storage(format!("corrupt wallet file: {e}")))?;
 
-        match envelope {
-            DiskEnvelope::Plain { data } => Ok(*data),
+        let (salt_hex, nonce_hex, ciphertext_hex, argon2_params) = match envelope {
+            DiskEnvelope::Plain { data } => return Ok(*data),
             DiskEnvelope::EncryptedArgon2idChaCha20Poly1305 {
                 salt_hex,
                 nonce_hex,
@@ -580,35 +595,29 @@ impl WalletStore {
                 m_cost_kib,
                 t_cost,
                 p_cost,
-            } => {
-                let pass = self.passphrase.as_ref().ok_or_else(|| {
-                    WalletError::Crypto("wallet is encrypted; provide --passphrase".into())
-                })?;
-                let (salt, nonce, ct) =
-                    decode_encrypted_fields(&salt_hex, &nonce_hex, &ciphertext_hex)?;
-                let key = derive_wallet_enc_key_argon2id(
-                    pass.as_str(),
-                    &salt,
-                    m_cost_kib,
-                    t_cost,
-                    p_cost,
-                )?;
-                decrypt_wallet_json(&key, &nonce, &ct)
-            }
+            } => (
+                salt_hex,
+                nonce_hex,
+                ciphertext_hex,
+                Some((m_cost_kib, t_cost, p_cost)),
+            ),
             DiskEnvelope::EncryptedChaCha20Poly1305 {
                 salt_hex,
                 nonce_hex,
                 ciphertext_hex,
-            } => {
-                let pass = self.passphrase.as_ref().ok_or_else(|| {
-                    WalletError::Crypto("wallet is encrypted; provide --passphrase".into())
-                })?;
-                let (salt, nonce, ct) =
-                    decode_encrypted_fields(&salt_hex, &nonce_hex, &ciphertext_hex)?;
-                let key = derive_wallet_enc_key_legacy(pass.as_str(), &salt);
-                decrypt_wallet_json(&key, &nonce, &ct)
+            } => (salt_hex, nonce_hex, ciphertext_hex, None),
+        };
+        let pass = self.passphrase.as_ref().ok_or_else(|| {
+            WalletError::Crypto("wallet is encrypted; provide --passphrase".into())
+        })?;
+        let (salt, nonce, ct) = decode_encrypted_fields(&salt_hex, &nonce_hex, &ciphertext_hex)?;
+        let key = match argon2_params {
+            Some((m_cost_kib, t_cost, p_cost)) => {
+                derive_wallet_enc_key_argon2id(pass.as_str(), &salt, m_cost_kib, t_cost, p_cost)?
             }
-        }
+            None => derive_wallet_enc_key_legacy(pass.as_str(), &salt),
+        };
+        decrypt_wallet_json(&key, &nonce, &ct)
     }
 }
 
@@ -639,86 +648,6 @@ fn decrypt_wallet_json(key: &[u8; 32], nonce: &[u8; 12], ct: &[u8]) -> WalletRes
     })?);
     serde_json::from_slice(pt.as_slice())
         .map_err(|e| WalletError::Storage(format!("corrupt decrypted wallet: {e}")))
-}
-
-mod hex_arr32 {
-    use serde::{de::Error, Deserialize, Deserializer, Serializer};
-
-    pub fn serialize<S: Serializer>(val: &[u8; 32], s: S) -> Result<S::Ok, S::Error> {
-        s.serialize_str(&hex::encode(val))
-    }
-
-    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<[u8; 32], D::Error> {
-        let st = String::deserialize(d)?;
-        let raw = hex::decode(&st).map_err(D::Error::custom)?;
-        raw.try_into()
-            .map_err(|_| D::Error::custom("expected 32-byte hex string"))
-    }
-}
-
-mod hex_arr32_vec {
-    use serde::{de::Error, Deserialize, Deserializer, Serializer};
-
-    pub fn serialize<S: Serializer>(val: &[[u8; 32]], s: S) -> Result<S::Ok, S::Error> {
-        let hexes: Vec<String> = val.iter().map(hex::encode).collect();
-        serde::Serialize::serialize(&hexes, s)
-    }
-
-    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<[u8; 32]>, D::Error> {
-        let hexes = Vec::<String>::deserialize(d)?;
-        hexes
-            .into_iter()
-            .map(|st| {
-                let raw = hex::decode(&st).map_err(D::Error::custom)?;
-                raw.try_into()
-                    .map_err(|_| D::Error::custom("expected 32-byte hex string"))
-            })
-            .collect()
-    }
-}
-
-mod opt_hex_arr32 {
-    use serde::{de::Error, Deserialize, Deserializer, Serializer};
-
-    pub fn serialize<S: Serializer>(val: &Option<[u8; 32]>, s: S) -> Result<S::Ok, S::Error> {
-        match val {
-            Some(v) => s.serialize_some(&hex::encode(v)),
-            None => s.serialize_none(),
-        }
-    }
-
-    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Option<[u8; 32]>, D::Error> {
-        let opt = Option::<String>::deserialize(d)?;
-        match opt {
-            None => Ok(None),
-            Some(st) => {
-                let raw = hex::decode(&st).map_err(D::Error::custom)?;
-                let arr: [u8; 32] = raw
-                    .try_into()
-                    .map_err(|_| D::Error::custom("expected 32-byte hex string"))?;
-                Ok(Some(arr))
-            }
-        }
-    }
-}
-
-mod opt_hex_bytes {
-    use serde::{de::Error, Deserialize, Deserializer, Serializer};
-
-    pub fn serialize<S: Serializer>(val: &Option<Vec<u8>>, s: S) -> Result<S::Ok, S::Error> {
-        match val {
-            Some(v) => s.serialize_some(&hex::encode(v)),
-            None => s.serialize_none(),
-        }
-    }
-
-    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Vec<u8>>, D::Error> {
-        let opt = Option::<String>::deserialize(d)?;
-        match opt {
-            None => Ok(None),
-            Some(st) => hex::decode(&st).map(Some).map_err(D::Error::custom),
-        }
-    }
 }
 
 #[cfg(test)]

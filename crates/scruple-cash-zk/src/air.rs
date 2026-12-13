@@ -151,31 +151,24 @@ impl ToElements<BaseElement> for AirPublicInputs {
         elems.push(BaseElement::new(p.melt_amount));
         elems.push(BaseElement::new(p.fee));
 
-        for w in bytes32_to_words(&p.federation_id) {
-            elems.push(BaseElement::new(u64::from(w)));
-        }
-        for w in bytes32_to_words(&p.anchor_root) {
-            elems.push(BaseElement::new(u64::from(w)));
-        }
-        for nf in &p.nullifiers {
-            for w in bytes32_to_words(nf) {
+        let mut push_hash = |h: &[u8; 32]| {
+            for w in bytes32_to_words(h) {
                 elems.push(BaseElement::new(u64::from(w)));
             }
+        };
+        push_hash(&p.federation_id);
+        push_hash(&p.anchor_root);
+        for nf in &p.nullifiers {
+            push_hash(nf);
         }
         for cm in &p.out_commitments {
-            for w in bytes32_to_words(cm) {
-                elems.push(BaseElement::new(u64::from(w)));
-            }
+            push_hash(cm);
         }
         for lh in &p.in_lock_hashes {
-            for w in bytes32_to_words(lh) {
-                elems.push(BaseElement::new(u64::from(w)));
-            }
+            push_hash(lh);
         }
         // Explicitly absorb every 32-bit word of bind_digest into the Fiat-Shamir transcript!
-        for w in bytes32_to_words(&p.bind_digest) {
-            elems.push(BaseElement::new(u64::from(w)));
-        }
+        push_hash(&p.bind_digest);
         elems
     }
 }
@@ -190,6 +183,9 @@ pub struct SwapMeltAir {
     cm_out_w13_shifted: BaseElement,
     nf_prefix: [BaseElement; 13],
     nf_w13_shifted: BaseElement,
+    bias_lo_e: BaseElement,
+    out_init_lo_add_e: BaseElement,
+    out_init_hi_add_e: BaseElement,
 }
 
 impl SwapMeltAir {
@@ -324,6 +320,7 @@ impl Air for SwapMeltAir {
         let (cm_in_w, cm_in_w13) = cm_b0_public_prefix(&p.federation_id, p.in_tree_id);
         let (cm_out_w, cm_out_w13) = cm_b0_public_prefix(&p.federation_id, p.out_tree_id);
         let (nf_w, nf_w13) = nf_b0_public_prefix(&p.federation_id, p.in_tree_id);
+        let (bias_lo, out_init_lo_add, out_init_hi_add) = sum_init_deltas(p.melt_amount, p.fee);
 
         Self {
             context,
@@ -334,6 +331,9 @@ impl Air for SwapMeltAir {
             cm_out_w13_shifted: BaseElement::new(u64::from(cm_out_w13) << 8),
             nf_prefix: nf_w.map(|w| BaseElement::new(u64::from(w))),
             nf_w13_shifted: BaseElement::new(u64::from(nf_w13) << 8),
+            bias_lo_e: BaseElement::new(u64::from(bias_lo)),
+            out_init_lo_add_e: BaseElement::new(u64::from(out_init_lo_add)),
+            out_init_hi_add_e: BaseElement::new(out_init_hi_add),
         }
     }
 
@@ -663,11 +663,9 @@ impl Air for SwapMeltAir {
         // `melt_amount + fee`, ensuring every sum column and difference has full polynomial degree
         // even for small amounts or 0-output melts.
         let not_s234 = one - is_s234;
-        let (bias_lo, out_init_lo_add, out_init_hi_add) =
-            sum_init_deltas(self.pub_inputs.melt_amount, self.pub_inputs.fee);
-        let bias_lo_e = E::from(BaseElement::new(u64::from(bias_lo)));
-        let out_lo_add_e = E::from(BaseElement::new(u64::from(out_init_lo_add)));
-        let out_hi_add_e = E::from(BaseElement::new(out_init_hi_add));
+        let bias_lo_e = E::from(self.bias_lo_e);
+        let out_lo_add_e = E::from(self.out_init_lo_add_e);
+        let out_hi_add_e = E::from(self.out_init_hi_add_e);
         let is_slot0 = cur[COL_IS_SLOT0];
 
         result[129] = is_s234 * is_amt_slot * aux * (aux - one);
@@ -952,22 +950,20 @@ impl Air for SwapMeltAir {
         let k_out = p.out_commitments.len();
         let trace_len = self.trace_length();
         let mut a = Vec::with_capacity(Self::count_assertions(p));
+        let push_words =
+            |a: &mut Vec<Assertion<BaseElement>>, base_col: usize, row: usize, words: &[u32]| {
+                for (i, &w) in words.iter().enumerate() {
+                    a.push(Assertion::single(
+                        base_col + i,
+                        row,
+                        BaseElement::new(u64::from(w)),
+                    ));
+                }
+            };
 
         // 1. Row 0 initial state: BLAKE3 IV + note_id params
-        for (i, &iv) in IV.iter().enumerate() {
-            a.push(Assertion::single(
-                COL_V + i,
-                0,
-                BaseElement::new(u64::from(iv)),
-            ));
-        }
-        for (i, &iv) in IV.iter().enumerate().take(4) {
-            a.push(Assertion::single(
-                COL_V + 8 + i,
-                0,
-                BaseElement::new(u64::from(iv)),
-            ));
-        }
+        push_words(&mut a, COL_V, 0, &IV);
+        push_words(&mut a, COL_V + 8, 0, &IV[..4]);
         a.push(Assertion::single(COL_V + 12, 0, BaseElement::ZERO));
         a.push(Assertion::single(COL_V + 13, 0, BaseElement::ZERO));
         a.push(Assertion::single(
@@ -982,14 +978,7 @@ impl Air for SwapMeltAir {
         ));
 
         // 2. Row 0: pin all 8 words of bind_digest into reg_b[0..8] + bind_acc = 0
-        let bind_words = bytes32_to_words(&p.bind_digest);
-        for (w, &bw) in bind_words.iter().enumerate() {
-            a.push(Assertion::single(
-                COL_B + w,
-                0,
-                BaseElement::new(u64::from(bw)),
-            ));
-        }
+        push_words(&mut a, COL_B, 0, &bytes32_to_words(&p.bind_digest));
         a.push(Assertion::single(COL_BIND_ACC, 0, BaseElement::ZERO));
 
         // 3. Row 0: initial sums (in_sum = (0, 0), out_sum = (0, 1); slot 0 step 234 adds the
@@ -1033,47 +1022,29 @@ impl Air for SwapMeltAir {
             ));
 
             // s_cm1 step 232: pin all 8 words of in_lock_hashes[i] in v[8..16]
-            let cm1_row = (base_slot + 2) * SLOT_LEN + 232;
-            for (w, &lw) in lh_words.iter().enumerate() {
-                a.push(Assertion::single(
-                    COL_V + 8 + w,
-                    cm1_row,
-                    BaseElement::new(u64::from(lw)),
-                ));
-            }
+            push_words(
+                &mut a,
+                COL_V + 8,
+                (base_slot + 2) * SLOT_LEN + 232,
+                &lh_words,
+            );
 
             // s_nf1 step 232: assert v[0..8] == nullifiers[i]
-            let nf1_row = (base_slot + 4) * SLOT_LEN + 232;
-            for (w, &nw) in nf_words.iter().enumerate() {
-                a.push(Assertion::single(
-                    COL_V + w,
-                    nf1_row,
-                    BaseElement::new(u64::from(nw)),
-                ));
-            }
+            push_words(&mut a, COL_V, (base_slot + 4) * SLOT_LEN + 232, &nf_words);
 
             // s_mnode1 (lvl 27) step 232: assert v[0..8] == anchor_root
-            let root_row = (base_slot + 61) * SLOT_LEN + 232;
-            for (w, &aw) in anchor_words.iter().enumerate() {
-                a.push(Assertion::single(
-                    COL_V + w,
-                    root_row,
-                    BaseElement::new(u64::from(aw)),
-                ));
-            }
+            push_words(
+                &mut a,
+                COL_V,
+                (base_slot + 61) * SLOT_LEN + 232,
+                &anchor_words,
+            );
         }
 
         // 6. Per-output public commitment assertions: out_commitments[j]
         for (j, out_cm) in p.out_commitments.iter().enumerate() {
-            let out_cm_words = bytes32_to_words(out_cm);
             let out1_row = (k_in * SLOTS_PER_INPUT + j * SLOTS_PER_OUTPUT + 1) * SLOT_LEN + 232;
-            for (w, &cw) in out_cm_words.iter().enumerate() {
-                a.push(Assertion::single(
-                    COL_V + w,
-                    out1_row,
-                    BaseElement::new(u64::from(cw)),
-                ));
-            }
+            push_words(&mut a, COL_V, out1_row, &bytes32_to_words(out_cm));
         }
 
         // 7. Last row: assert propagated in-circuit bind_digest accumulator

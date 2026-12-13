@@ -76,23 +76,15 @@ impl RateLimitConfig {
     /// Generous configuration convenient for automated integration tests that still want
     /// the rate limiter middleware active without tripping on bursts.
     pub fn permissive() -> Self {
+        let p = BucketPolicy {
+            burst: 1_000.0,
+            refill_per_sec: 1_000.0,
+        };
         Self {
-            quote: BucketPolicy {
-                burst: 1_000.0,
-                refill_per_sec: 1_000.0,
-            },
-            mint: BucketPolicy {
-                burst: 1_000.0,
-                refill_per_sec: 1_000.0,
-            },
-            swap_or_melt: BucketPolicy {
-                burst: 1_000.0,
-                refill_per_sec: 1_000.0,
-            },
-            restore_or_check: BucketPolicy {
-                burst: 1_000.0,
-                refill_per_sec: 1_000.0,
-            },
+            quote: p,
+            mint: p,
+            swap_or_melt: p,
+            restore_or_check: p,
             max_active_unpaid_mint_quotes_per_ip: 0,
             max_active_unpaid_melt_quotes_per_ip: 0,
             ..Self::default()
@@ -148,12 +140,8 @@ impl QuoteCapReservation {
             return;
         }
         self.active = false;
-        let table = match self.kind {
-            QuoteKind::Mint => &self.limiter.mint_quotes_by_ip,
-            QuoteKind::Melt => &self.limiter.melt_quotes_by_ip,
-        };
         let now = Instant::now();
-        let mut map = table.lock().unwrap();
+        let mut map = self.limiter.quote_table(self.kind).lock().unwrap();
         let entry = map.entry(self.ip).or_insert_with(|| IpTrackedQuotes {
             quote_ids: Vec::new(),
             in_flight: 0,
@@ -173,11 +161,7 @@ impl Drop for QuoteCapReservation {
             return;
         }
         self.active = false;
-        let table = match self.kind {
-            QuoteKind::Mint => &self.limiter.mint_quotes_by_ip,
-            QuoteKind::Melt => &self.limiter.melt_quotes_by_ip,
-        };
-        let mut map = table.lock().unwrap();
+        let mut map = self.limiter.quote_table(self.kind).lock().unwrap();
         if let Some(entry) = map.get_mut(&self.ip) {
             entry.in_flight = entry.in_flight.saturating_sub(1);
             if entry.quote_ids.is_empty() && entry.in_flight == 0 {
@@ -236,6 +220,13 @@ impl IpRateLimiter {
         )
     }
 
+    fn quote_table(&self, kind: QuoteKind) -> &Mutex<HashMap<IpAddr, IpTrackedQuotes>> {
+        match kind {
+            QuoteKind::Mint => &self.mint_quotes_by_ip,
+            QuoteKind::Melt => &self.melt_quotes_by_ip,
+        }
+    }
+
     fn reserve_quote_slot_inner(
         self: &Arc<Self>,
         kind: QuoteKind,
@@ -246,12 +237,8 @@ impl IpRateLimiter {
         if cap == 0 {
             return Ok(None);
         }
-        let table = match kind {
-            QuoteKind::Mint => &self.mint_quotes_by_ip,
-            QuoteKind::Melt => &self.melt_quotes_by_ip,
-        };
         let now = Instant::now();
-        let mut map = table.lock().unwrap();
+        let mut map = self.quote_table(kind).lock().unwrap();
         if let Some(entry) = map.get_mut(&ip) {
             entry.quote_ids.retain(|qid| is_still_unpaid(qid));
             if entry.quote_ids.len().saturating_add(entry.in_flight) >= cap {
@@ -285,116 +272,6 @@ impl IpRateLimiter {
             kind,
             active: true,
         }))
-    }
-
-    /// Check whether `ip` is below `max_active_unpaid_mint_quotes_per_ip`, pruning any tracked
-    /// quote IDs for which `is_still_unpaid(qid)` returns `false`.
-    pub fn check_unpaid_mint_quote_cap(
-        &self,
-        ip: IpAddr,
-        is_still_unpaid: impl Fn(&str) -> bool,
-    ) -> Result<(), usize> {
-        Self::check_unpaid_quote_cap_inner(
-            &self.mint_quotes_by_ip,
-            ip,
-            self.config.max_active_unpaid_mint_quotes_per_ip,
-            is_still_unpaid,
-        )
-    }
-
-    /// Record a newly created mint `quote_id` against `ip` for per-IP unpaid cap tracking.
-    pub fn record_mint_quote(&self, ip: IpAddr, quote_id: String) {
-        if self.config.max_active_unpaid_mint_quotes_per_ip == 0 {
-            return;
-        }
-        Self::record_quote_inner(
-            &self.mint_quotes_by_ip,
-            ip,
-            quote_id,
-            self.config.max_tracked_entries,
-        );
-    }
-
-    /// Check whether `ip` is below `max_active_unpaid_melt_quotes_per_ip`, pruning any tracked
-    /// quote IDs for which `is_still_unpaid(qid)` returns `false`.
-    pub fn check_unpaid_melt_quote_cap(
-        &self,
-        ip: IpAddr,
-        is_still_unpaid: impl Fn(&str) -> bool,
-    ) -> Result<(), usize> {
-        Self::check_unpaid_quote_cap_inner(
-            &self.melt_quotes_by_ip,
-            ip,
-            self.config.max_active_unpaid_melt_quotes_per_ip,
-            is_still_unpaid,
-        )
-    }
-
-    /// Record a newly created melt `quote_id` against `ip` for per-IP unpaid cap tracking.
-    pub fn record_melt_quote(&self, ip: IpAddr, quote_id: String) {
-        if self.config.max_active_unpaid_melt_quotes_per_ip == 0 {
-            return;
-        }
-        Self::record_quote_inner(
-            &self.melt_quotes_by_ip,
-            ip,
-            quote_id,
-            self.config.max_tracked_entries,
-        );
-    }
-
-    fn check_unpaid_quote_cap_inner(
-        table: &Mutex<HashMap<IpAddr, IpTrackedQuotes>>,
-        ip: IpAddr,
-        cap: usize,
-        is_still_unpaid: impl Fn(&str) -> bool,
-    ) -> Result<(), usize> {
-        if cap == 0 {
-            return Ok(());
-        }
-        let mut map = table.lock().unwrap();
-        let Some(entry) = map.get_mut(&ip) else {
-            return Ok(());
-        };
-        entry.quote_ids.retain(|qid| is_still_unpaid(qid));
-        if entry.quote_ids.is_empty() && entry.in_flight == 0 {
-            map.remove(&ip);
-            return Ok(());
-        }
-        if entry.quote_ids.len().saturating_add(entry.in_flight) >= cap {
-            Err(cap)
-        } else {
-            Ok(())
-        }
-    }
-
-    fn record_quote_inner(
-        table: &Mutex<HashMap<IpAddr, IpTrackedQuotes>>,
-        ip: IpAddr,
-        quote_id: String,
-        max_tracked: usize,
-    ) {
-        let now = Instant::now();
-        let mut map = table.lock().unwrap();
-        if !map.contains_key(&ip) && map.len() >= max_tracked {
-            if let Some(oldest_ip) = map
-                .iter()
-                .filter(|(_, v)| v.in_flight == 0)
-                .min_by_key(|(_, v)| v.last_touched)
-                .map(|(k, _)| *k)
-            {
-                map.remove(&oldest_ip);
-            }
-        }
-        let entry = map.entry(ip).or_insert_with(|| IpTrackedQuotes {
-            quote_ids: Vec::new(),
-            in_flight: 0,
-            last_touched: now,
-        });
-        entry.last_touched = now;
-        if !entry.quote_ids.contains(&quote_id) {
-            entry.quote_ids.push(quote_id);
-        }
     }
 
     /// Attempt to consume 1 token for `(ip, class)`. Returns `Ok(())` if permitted, or

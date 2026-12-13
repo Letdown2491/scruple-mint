@@ -1272,7 +1272,6 @@ version = "0.1.0"
 dependencies = [
  "argon2",
  "base64 0.22.1",
- "bip39",
  "blake3",
  "chacha20poly1305",
  "clap",
@@ -1336,7 +1335,6 @@ dependencies = [
  "fips204",
  "hex",
  "rand 0.8.8",
- "rand_chacha",
  "redb",
  "scruple-cash-core",
  "scruple-cash-zk",

@@ -4,6 +4,7 @@
 //! Hot Payout Pool `xsl2:` vaults with direct links to addresses, transactions, and blocks
 //! on `explorer.scruple.money`, alongside all public metadata from `GET /v1/info`.
 
+use std::borrow::Cow;
 use std::fmt::Write as _;
 
 use scruple_cash_core::{
@@ -144,12 +145,12 @@ pub fn render_home_page(
   <main>
 "##,
         CSS = PAGE_CSS,
-        net_label = html_escape(net_label),
-        quorum_label = html_escape(&quorum_label),
+        net_label = html_escape_cow(net_label),
+        quorum_label = html_escape_cow(&quorum_label),
         net_class = net_class,
         status_class = status_class,
         status_label = status_label,
-        explorer_esc = html_escape(&explorer),
+        explorer_esc = html_escape_cow(&explorer),
         EXT_ICON = EXT_ARROW_SVG,
     );
 
@@ -166,7 +167,7 @@ pub fn render_home_page(
       <span>{reason}</span>
     </div>
 "#,
-            reason = html_escape(reason)
+            reason = html_escape_cow(reason)
         );
     }
     if info.status == FederationStatus::Migrating {
@@ -185,8 +186,8 @@ pub fn render_home_page(
       <span>Target: <code class="mono">{target}</code> · Deadline: {deadline}</span>
     </div>
 "#,
-            target = html_escape(&short_hex(&target, 12, 8)),
-            deadline = html_escape(&deadline),
+            target = html_escape_cow(&short_text(&target, 12, 8)),
+            deadline = html_escape_cow(&deadline),
         );
     }
 
@@ -246,7 +247,7 @@ pub fn render_home_page(
     </section>
 "#,
         solvency_badge_class = solvency_badge_class,
-        solvency_badge_text = html_escape(&solvency_badge_text),
+        solvency_badge_text = html_escape_cow(&solvency_badge_text),
         total_xsl = format_xsl_u128(total_reserves),
         total_grains = format_u128_commas(total_reserves),
         total_utxos = reserves.cold_utxos.len() + reserves.hot_utxos.len(),
@@ -415,9 +416,9 @@ pub fn render_home_page(
 "#,
         fed_id_hex = fed_id_hex,
         custody_mode_label = custody_mode_label,
-        quorum_label = html_escape(&quorum_label),
+        quorum_label = html_escape_cow(&quorum_label),
         bft_tag = bft_tag,
-        suite_label = html_escape(&suite_label),
+        suite_label = html_escape_cow(&suite_label),
         epoch_id = info.epoch_id,
         epoch_utc = format_unix_utc(info.epoch_timestamp),
         swap_fee = format_grains_verbose(info.fees.swap_fee_grains),
@@ -429,7 +430,7 @@ pub fn render_home_page(
         max_proof = format_bytes(info.limits.max_stark_proof_bytes),
         std_confs = info.l1_policy.standard_confirmations,
         std_confs_s = plural(info.l1_policy.standard_confirmations as usize),
-        fast_conf_text = html_escape(&fast_conf_text),
+        fast_conf_text = html_escape_cow(&fast_conf_text),
         melt_batch_int = format_duration(info.l1_policy.melt_batch_interval_secs),
         melt_timeout = format_duration(info.l1_policy.melt_timeout_secs),
         late_deposit = format_duration(info.l1_policy.late_deposit_monitor_secs),
@@ -439,7 +440,7 @@ pub fn render_home_page(
         tree_pct = tree_pct,
         rot_leaves = format_u128_commas(u128::from(TREE_ROTATION_THRESHOLD_LEAVES)),
         active_root_hex = active_root_hex,
-        active_root_short = short_hex(&active_root_hex, 12, 10),
+        active_root_short = short_text(&active_root_hex, 12, 10),
         retired_count = info.trees.retired_trees.len(),
     );
 
@@ -480,7 +481,7 @@ pub fn render_home_page(
                 tree_id = rt.tree_id,
                 leaves = format_u128_commas(u128::from(rt.leaf_count)),
                 root_hex = root_hex,
-                root_short = short_hex(&root_hex, 10, 8),
+                root_short = short_text(&root_hex, 10, 8),
                 epoch = rt.retired_at_epoch,
                 sunset = format_unix_utc(rt.sunset_unix),
             );
@@ -518,7 +519,7 @@ pub fn render_home_page(
         let mldsa_hex = hex::encode(&g.mldsa65_pk);
         let cold_pk_hex = hex::encode(g.cold_master_pk);
         let hot_pk_hex = hex::encode(g.hot_master_pk);
-        let url_esc = html_escape(&g.url);
+        let url_esc = html_escape_cow(&g.url);
         let url_cell = if is_safe_http_url(&g.url) {
             format!(
                 r#"<a class="link mono" href="{url_esc}" target="_blank" rel="noopener noreferrer">{url_esc}</a>"#
@@ -538,14 +539,14 @@ pub fn render_home_page(
               </tr>
 "#,
             gid = g.guardian_id,
-            name = html_escape(&g.name),
+            name = html_escape_cow(&g.name),
             url_cell = url_cell,
             mldsa_hex = mldsa_hex,
-            mldsa_short = short_hex(&mldsa_hex, 8, 6),
+            mldsa_short = short_text(&mldsa_hex, 8, 6),
             cold_pk_hex = cold_pk_hex,
-            cold_short = short_hex(&cold_pk_hex, 8, 6),
+            cold_short = short_text(&cold_pk_hex, 8, 6),
             hot_pk_hex = hot_pk_hex,
-            hot_short = short_hex(&hot_pk_hex, 8, 6),
+            hot_short = short_text(&hot_pk_hex, 8, 6),
         );
     }
 
@@ -588,7 +589,7 @@ document.addEventListener('click',function(e){{
 </body>
 </html>
 "#,
-        explorer_esc = html_escape(&explorer),
+        explorer_esc = html_escape_cow(&explorer),
     );
 
     html
@@ -636,8 +637,8 @@ fn render_vault_section(html: &mut String, args: VaultSectionArgs<'_>) {
         </div>
 "#,
         tier_class = args.tier_class,
-        title = html_escape(args.title),
-        subtitle = html_escape(args.subtitle),
+        title = html_escape_cow(args.title),
+        subtitle = html_escape_cow(args.subtitle),
         bal_xsl = format_xsl(args.total_grains),
         utxo_count = args.utxos.len(),
         utxo_s = plural(args.utxos.len()),
@@ -660,9 +661,9 @@ fn render_vault_section(html: &mut String, args: VaultSectionArgs<'_>) {
         );
     } else {
         html.push_str("          <div class=\"addr-list\">\n");
+        let explorer_esc = html_escape_cow(args.explorer);
         for addr in &visible_addrs {
-            let addr_esc = html_escape(&addr.address);
-            let addr_url = explorer_address_url(args.explorer, &addr.address);
+            let addr_esc = html_escape_cow(&addr.address);
             let role_tag = if addr.derivation_index == 0 {
                 format!("#{} · Primary", addr.derivation_index)
             } else {
@@ -678,7 +679,7 @@ fn render_vault_section(html: &mut String, args: VaultSectionArgs<'_>) {
                 r#"            <div class="addr-row {funded_class}">
               <div class="addr-main">
                 <span class="idx-tag mono">{role_tag}</span>
-                <a class="link mono break-all" href="{addr_url}" target="_blank" rel="noopener noreferrer">{addr_esc} {EXT_ICON}</a>
+                <a class="link mono break-all" href="{explorer_esc}/address/{addr_esc}" target="_blank" rel="noopener noreferrer">{addr_esc} {EXT_ICON}</a>
                 <button type="button" class="copy-btn copy-sm" data-copy="{addr_esc}" title="Copy address">Copy</button>
               </div>
               <div class="addr-bal mono">
@@ -689,7 +690,7 @@ fn render_vault_section(html: &mut String, args: VaultSectionArgs<'_>) {
 "#,
                 funded_class = funded_class,
                 role_tag = role_tag,
-                addr_url = html_escape(&addr_url),
+                explorer_esc = explorer_esc,
                 addr_esc = addr_esc,
                 EXT_ICON = EXT_ARROW_SVG,
                 bal = format_xsl(addr.balance_grains),
@@ -736,11 +737,10 @@ fn render_vault_section(html: &mut String, args: VaultSectionArgs<'_>) {
               <tbody>
 "#,
         );
+        let explorer_esc = html_escape_cow(args.explorer);
         for u in args.utxos {
             let txid_hex = hex::encode(u.txid);
-            let tx_url = explorer_tx_url(args.explorer, &txid_hex);
-            let block_url = explorer_block_url(args.explorer, u.height);
-            let addr_url = explorer_address_url(args.explorer, &u.address);
+            let addr_full = html_escape_cow(&u.address);
             let (st_class, st_label) = if u.reserved {
                 ("pill-warn", "Reserved")
             } else if !u.mature {
@@ -752,29 +752,28 @@ fn render_vault_section(html: &mut String, args: VaultSectionArgs<'_>) {
                 html,
                 r#"                <tr>
                   <td class="mono">
-                    <a class="link" href="{tx_url}" target="_blank" rel="noopener noreferrer" title="{txid_hex}">{tx_short}:{out_idx} {EXT_ICON}</a>
+                    <a class="link" href="{explorer_esc}/tx/{txid_hex}" target="_blank" rel="noopener noreferrer" title="{txid_hex}">{tx_short}:{out_idx} {EXT_ICON}</a>
                   </td>
                   <td class="mono">
-                    <a class="link" href="{block_url}" target="_blank" rel="noopener noreferrer">#{height}</a>
+                    <a class="link" href="{explorer_esc}/block/{raw_height}" target="_blank" rel="noopener noreferrer">#{height}</a>
                   </td>
                   <td class="mono">
-                    <a class="link muted-link" href="{addr_url}" target="_blank" rel="noopener noreferrer" title="{addr_full}">#{deriv} · {addr_short}</a>
+                    <a class="link muted-link" href="{explorer_esc}/address/{addr_full}" target="_blank" rel="noopener noreferrer" title="{addr_full}">#{deriv} · {addr_short}</a>
                   </td>
                   <td class="mono num"><strong>{amt}</strong></td>
                   <td class="num"><span class="pill pill-sm {st_class}">{st_label}</span></td>
                 </tr>
 "#,
-                tx_url = html_escape(&tx_url),
+                explorer_esc = explorer_esc,
                 txid_hex = txid_hex,
-                tx_short = short_hex(&txid_hex, 10, 8),
+                tx_short = short_text(&txid_hex, 10, 8),
                 out_idx = u.out_index,
                 EXT_ICON = EXT_ARROW_SVG,
-                block_url = html_escape(&block_url),
+                raw_height = u.height,
                 height = format_u128_commas(u128::from(u.height)),
-                addr_url = html_escape(&addr_url),
-                addr_full = html_escape(&u.address),
+                addr_full = addr_full,
                 deriv = u.derivation_index,
-                addr_short = html_escape(&short_text(&u.address, 12, 8)),
+                addr_short = html_escape_cow(&short_text(&u.address, 12, 8)),
                 amt = format_xsl(u.amount_grains),
                 st_class = st_class,
                 st_label = st_label,
@@ -906,19 +905,31 @@ pub fn format_unix_utc(secs: u64) -> String {
     format!("{year:04}-{m:02}-{d:02} {hour:02}:{min:02}:{sec:02} UTC")
 }
 
-fn short_hex(s: &str, head: usize, tail: usize) -> String {
-    short_text(s, head, tail)
-}
-
 fn short_text(s: &str, head: usize, tail: usize) -> String {
-    let chars: Vec<char> = s.chars().collect();
-    if chars.len() <= head + tail + 1 {
-        s.to_string()
-    } else {
-        let prefix: String = chars[..head].iter().collect();
-        let suffix: String = chars[chars.len() - tail..].iter().collect();
-        format!("{prefix}…{suffix}")
+    if s.is_ascii() {
+        if s.len() <= head + tail + 1 {
+            return s.to_string();
+        }
+        let mut out = String::with_capacity(head + tail + 3);
+        out.push_str(&s[..head]);
+        out.push('…');
+        out.push_str(&s[s.len() - tail..]);
+        return out;
     }
+    let char_count = s.chars().count();
+    if char_count <= head + tail + 1 {
+        return s.to_string();
+    }
+    let head_end = s.char_indices().nth(head).map_or(s.len(), |(idx, _)| idx);
+    let tail_start = s
+        .char_indices()
+        .nth(char_count - tail)
+        .map_or(s.len(), |(idx, _)| idx);
+    let mut out = String::with_capacity(head_end + (s.len() - tail_start) + 3);
+    out.push_str(&s[..head_end]);
+    out.push('…');
+    out.push_str(&s[tail_start..]);
+    out
 }
 
 fn plural(n: usize) -> &'static str {
@@ -929,9 +940,14 @@ fn plural(n: usize) -> &'static str {
     }
 }
 
-/// Escape untrusted text for safe insertion into HTML body and quoted attributes.
-pub fn html_escape(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
+fn html_escape_cow(input: &str) -> Cow<'_, str> {
+    if !input
+        .bytes()
+        .any(|b| matches!(b, b'&' | b'<' | b'>' | b'"' | b'\''))
+    {
+        return Cow::Borrowed(input);
+    }
+    let mut out = String::with_capacity(input.len() + 8);
     for ch in input.chars() {
         match ch {
             '&' => out.push_str("&amp;"),
@@ -942,7 +958,12 @@ pub fn html_escape(input: &str) -> String {
             _ => out.push(ch),
         }
     }
-    out
+    Cow::Owned(out)
+}
+
+/// Escape untrusted text for safe insertion into HTML body and quoted attributes.
+pub fn html_escape(input: &str) -> String {
+    html_escape_cow(input).into_owned()
 }
 
 const EXT_ARROW_SVG: &str = r#"<svg class="ext-ic" viewBox="0 0 12 12" width="11" height="11" fill="none" aria-hidden="true"><path d="M4 2.5h5.5V8M9.5 2.5L2.5 9.5" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round"/></svg>"#;

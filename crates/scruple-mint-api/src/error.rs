@@ -63,6 +63,10 @@ impl ApiError {
         }
     }
 
+    pub fn unauthorized(detail: impl Into<String>) -> Self {
+        Self::new(StatusCode::UNAUTHORIZED, codes::INVALID_REQUEST, detail)
+    }
+
     pub fn bad_request(code: u32, detail: impl Into<String>) -> Self {
         Self::new(StatusCode::BAD_REQUEST, code, detail)
     }
@@ -190,4 +194,26 @@ where
             }
         }
     }
+}
+
+/// Run a fallible blocking engine/crypto closure off the Tokio async runtime and map both join
+/// errors and `FedError` into `ApiError`.
+pub(crate) async fn spawn_blocking_api<T, F>(f: F) -> Result<T, ApiError>
+where
+    T: Send + 'static,
+    F: FnOnce() -> Result<T, FedError> + Send + 'static,
+{
+    spawn_blocking_join(f).await?.map_err(ApiError::from)
+}
+
+/// Run an arbitrary blocking closure off the Tokio async runtime, mapping only join failures into
+/// `ApiError::internal`.
+pub(crate) async fn spawn_blocking_join<T, F>(f: F) -> Result<T, ApiError>
+where
+    T: Send + 'static,
+    F: FnOnce() -> T + Send + 'static,
+{
+    tokio::task::spawn_blocking(f)
+        .await
+        .map_err(|e| ApiError::internal(format!("worker join error: {e}")))
 }

@@ -10,6 +10,7 @@ use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
+use scruple_cash_core::serde_hex::{hex83, hex83_vec, hex_bytes};
 use scruple_cash_core::{
     check_signature_hints_fast, derive_multisig_keypair, derive_multisig_pubkey,
     format_address_bech32m, multisig_address_hash, sign_message, validate_bft_quorum_numbers,
@@ -376,6 +377,28 @@ impl VaultKeyManager {
         Ok(out)
     }
 
+    fn extract_required_v2_addrs(
+        unsigned_tx: &Transaction,
+        spent_utxos: &[Utxo],
+        caller: &str,
+    ) -> FedResult<Vec<(u8, Hash32)>> {
+        if spent_utxos.len() != unsigned_tx.inputs.len() {
+            return Err(FedError::InvalidRequest(
+                "spent_utxos length != unsigned_tx.inputs length".into(),
+            ));
+        }
+        let mut required_addrs: BTreeSet<(u8, Hash32)> = BTreeSet::new();
+        for u in spent_utxos {
+            if u.output.addr_version != ADDR_VERSION_MULTISIG_SQISIGN_L1 {
+                return Err(FedError::InvalidRequest(format!(
+                    "{caller} expects v2 xsl2: multisig UTXOs"
+                )));
+            }
+            required_addrs.insert((u.output.addr_version, u.output.addr_hash));
+        }
+        Ok(required_addrs.into_iter().collect())
+    }
+
     /// Verify a single guardian's inner SQIsign partial signature(s) against the canonical
     /// `sighash` and expected Hot Pool pubkey(s) (H4: called BEFORE inserting into the partial-sig
     /// quorum set / calling `set.abort_all()` so a fast Byzantine peer returning empty or invalid
@@ -387,22 +410,9 @@ impl VaultKeyManager {
         partial_sigs: &[(u8, [u8; SIG_LEN])],
         expected_guardian_pos: Option<usize>,
     ) -> FedResult<()> {
-        if spent_utxos.len() != unsigned_tx.inputs.len() {
-            return Err(FedError::InvalidRequest(
-                "spent_utxos length != unsigned_tx.inputs length".into(),
-            ));
-        }
+        let required_list =
+            Self::extract_required_v2_addrs(unsigned_tx, spent_utxos, "verify_partial_hot_sigs")?;
         let sh = unsigned_tx.sighash(spent_utxos)?;
-        let mut required_addrs: BTreeSet<(u8, Hash32)> = BTreeSet::new();
-        for u in spent_utxos {
-            if u.output.addr_version != ADDR_VERSION_MULTISIG_SQISIGN_L1 {
-                return Err(FedError::InvalidRequest(
-                    "verify_partial_hot_sigs expects v2 xsl2: multisig UTXOs".into(),
-                ));
-            }
-            required_addrs.insert((u.output.addr_version, u.output.addr_hash));
-        }
-        let required_list: Vec<(u8, Hash32)> = required_addrs.into_iter().collect();
         if partial_sigs.len() != required_list.len() {
             return Err(FedError::Quorum(format!(
                 "partial SQIsign count {} != required unique spent addresses {}",
@@ -465,22 +475,12 @@ impl VaultKeyManager {
         spent_utxos: &[Utxo],
         partial_sigs_by_guardian: &[GuardianPartialSigs],
     ) -> FedResult<Transaction> {
-        if spent_utxos.len() != unsigned_tx.inputs.len() {
-            return Err(FedError::InvalidRequest(
-                "spent_utxos length != unsigned_tx.inputs length".into(),
-            ));
-        }
+        let required_list = Self::extract_required_v2_addrs(
+            unsigned_tx,
+            spent_utxos,
+            "assemble_hot_tx_with_partial_sigs",
+        )?;
         let sh = unsigned_tx.sighash(spent_utxos)?;
-        let mut required_addrs: BTreeSet<(u8, Hash32)> = BTreeSet::new();
-        for u in spent_utxos {
-            if u.output.addr_version != ADDR_VERSION_MULTISIG_SQISIGN_L1 {
-                return Err(FedError::InvalidRequest(
-                    "assemble_hot_tx_with_partial_sigs expects v2 xsl2: multisig UTXOs".into(),
-                ));
-            }
-            required_addrs.insert((u.output.addr_version, u.output.addr_hash));
-        }
-        let required_list: Vec<(u8, Hash32)> = required_addrs.into_iter().collect();
         let mut auth_entries = Vec::with_capacity(required_list.len());
 
         for (pos, &(_, addr_hash)) in required_list.iter().enumerate() {
@@ -927,34 +927,12 @@ impl IsolatedHotSigner {
         };
         let actual_fee = total_in - total_payout - change_amount;
 
-        // Build spent_inputs & descriptors.
-        let mut spent_inputs = Vec::with_capacity(hot_inputs.len());
-        let mut descriptors_map: BTreeMap<Hash32, MultisigDescriptor> = BTreeMap::new();
-        let mut input_indices: BTreeSet<u32> = BTreeSet::new();
-        for rec in hot_inputs {
-            let derived = vault_keys
-                .lookup_by_hash(&rec.utxo.output.addr_hash)
-                .ok_or_else(|| {
-                    FedError::InvalidRequest("missing vault descriptor for hot input".into())
-                })?;
-            descriptors_map.insert(derived.addr_hash, derived.descriptor.clone());
-            input_indices.insert(derived.index);
-            spent_inputs.push(PartialInput {
-                outpoint: rec.outpoint,
-                utxo: rec.utxo.clone(),
-            });
-        }
-        let descriptors: Vec<MultisigDescriptor> = descriptors_map.into_values().collect();
-        let mut ptx = PartialTx::propose(spent_inputs.clone(), outputs, descriptors.clone())?;
-
-        // Sign each unique derivation index with the online Hot Pool cosigner keys.
-        for idx in input_indices {
-            let keys = vault_keys.hot_signing_keys_for_index(idx);
-            for (pk, sk) in &keys {
-                ptx.add_partial_sig(pk, sk)?;
-            }
-        }
-        let tx = ptx.finalize()?;
+        let (tx, spent_inputs, descriptors) = propose_and_sign_hot_tx(
+            hot_inputs,
+            outputs,
+            vault_keys,
+            "missing vault descriptor for hot input",
+        )?;
         let txid = tx.txid();
 
         // Record approved outflow in rolling rate-limit window.
@@ -998,22 +976,25 @@ impl IsolatedHotSigner {
             )));
         }
 
-        // Gather all needed Hot Pool child signing keys (inputs + change descriptor).
+        // Gather all needed Hot Pool child signing keys (inputs + change descriptor), keeping
+        // every secret key inside `Zeroizing<Vec<u8>>` until dropped.
         let mut all_indices: BTreeSet<u32> = input_derivation_indices.iter().copied().collect();
         all_indices.insert(change_derivation_index);
-        let mut cosigner_keys = Vec::new();
-        for idx in all_indices {
-            for (pk, sk) in vault_keys.hot_signing_keys_for_index(idx) {
-                cosigner_keys.push((pk, sk.to_vec()));
-            }
-        }
+        let owned_keys: Vec<([u8; PK_LEN], Zeroizing<Vec<u8>>)> = all_indices
+            .into_iter()
+            .flat_map(|idx| vault_keys.hot_signing_keys_for_index(idx))
+            .collect();
+        let cosigner_refs: Vec<([u8; PK_LEN], &[u8])> = owned_keys
+            .iter()
+            .map(|(pk, sk)| (*pk, sk.as_slice()))
+            .collect();
         build_multisig_rbf_bump(
             old_tx,
             spent_inputs,
             input_descriptors,
             change_descriptor,
             additional_fee_grains,
-            &cosigner_keys,
+            &cosigner_refs,
         )
     }
 
@@ -1083,34 +1064,13 @@ impl IsolatedHotSigner {
         }
 
         let sweep_out = Output::new_v2(sweep_dest.addr_hash, total_in - fee);
-        let mut spent_inputs = Vec::with_capacity(sweep_inputs.len());
-        let mut descriptors_map = BTreeMap::new();
-        let mut indices = BTreeSet::new();
-        for rec in sweep_inputs {
-            let derived = vault_keys
-                .lookup_by_hash(&rec.utxo.output.addr_hash)
-                .ok_or_else(|| {
-                    FedError::InvalidRequest("missing descriptor for anti-zombie hot input".into())
-                })?;
-            descriptors_map.insert(derived.addr_hash, derived.descriptor.clone());
-            indices.insert(derived.index);
-            spent_inputs.push(PartialInput {
-                outpoint: rec.outpoint,
-                utxo: rec.utxo.clone(),
-            });
-        }
-
-        let mut ptx = PartialTx::propose(
-            spent_inputs,
+        let (tx, _, _) = propose_and_sign_hot_tx(
+            sweep_inputs,
             vec![sweep_out],
-            descriptors_map.into_values().collect(),
+            vault_keys,
+            "missing descriptor for anti-zombie hot input",
         )?;
-        for idx in indices {
-            for (pk, sk) in vault_keys.hot_signing_keys_for_index(idx) {
-                ptx.add_partial_sig(&pk, &sk)?;
-            }
-        }
-        ptx.finalize()
+        Ok(tx)
     }
 
     /// Build and sign a Hot -> Cold surplus sweep transaction whenever Hot Pool balance exceeds
@@ -1160,32 +1120,54 @@ impl IsolatedHotSigner {
         if change >= DUST_FLOOR {
             outputs.push(Output::new_v2(hot_change_dest.addr_hash, change));
         }
-        let mut spent_inputs = Vec::new();
-        let mut descriptors_map = BTreeMap::new();
-        let mut indices = BTreeSet::new();
-        for rec in hot_inputs {
-            let derived = vault_keys
-                .lookup_by_hash(&rec.utxo.output.addr_hash)
-                .ok_or_else(|| FedError::InvalidRequest("missing hot descriptor".into()))?;
-            descriptors_map.insert(derived.addr_hash, derived.descriptor.clone());
-            indices.insert(derived.index);
-            spent_inputs.push(PartialInput {
-                outpoint: rec.outpoint,
-                utxo: rec.utxo.clone(),
-            });
-        }
-        let mut ptx = PartialTx::propose(
-            spent_inputs,
-            outputs,
-            descriptors_map.into_values().collect(),
-        )?;
-        for idx in indices {
-            for (pk, sk) in vault_keys.hot_signing_keys_for_index(idx) {
-                ptx.add_partial_sig(&pk, &sk)?;
-            }
-        }
-        ptx.finalize()
+        let (tx, _, _) =
+            propose_and_sign_hot_tx(hot_inputs, outputs, vault_keys, "missing hot descriptor")?;
+        Ok(tx)
     }
+}
+
+fn collect_vault_inputs_and_descriptors<'a>(
+    records: impl IntoIterator<Item = &'a VaultUtxoRecord>,
+    vault_keys: &VaultKeyManager,
+    missing_msg: &str,
+) -> FedResult<(Vec<PartialInput>, Vec<MultisigDescriptor>, BTreeSet<u32>)> {
+    let mut spent_inputs = Vec::new();
+    let mut descriptors_map: BTreeMap<Hash32, MultisigDescriptor> = BTreeMap::new();
+    let mut indices: BTreeSet<u32> = BTreeSet::new();
+    for rec in records {
+        let derived = vault_keys
+            .lookup_by_hash(&rec.utxo.output.addr_hash)
+            .ok_or_else(|| FedError::InvalidRequest(missing_msg.into()))?;
+        descriptors_map.insert(derived.addr_hash, derived.descriptor.clone());
+        indices.insert(derived.index);
+        spent_inputs.push(PartialInput {
+            outpoint: rec.outpoint,
+            utxo: rec.utxo.clone(),
+        });
+    }
+    Ok((
+        spent_inputs,
+        descriptors_map.into_values().collect(),
+        indices,
+    ))
+}
+
+fn propose_and_sign_hot_tx(
+    records: &[VaultUtxoRecord],
+    outputs: Vec<Output>,
+    vault_keys: &VaultKeyManager,
+    missing_msg: &str,
+) -> FedResult<(Transaction, Vec<PartialInput>, Vec<MultisigDescriptor>)> {
+    let (spent_inputs, descriptors, indices) =
+        collect_vault_inputs_and_descriptors(records.iter(), vault_keys, missing_msg)?;
+    let mut ptx = PartialTx::propose(spent_inputs.clone(), outputs, descriptors.clone())?;
+    for idx in indices {
+        for (pk, sk) in vault_keys.hot_signing_keys_for_index(idx) {
+            ptx.add_partial_sig(&pk, &sk)?;
+        }
+    }
+    let tx = ptx.finalize()?;
+    Ok((tx, spent_inputs, descriptors))
 }
 
 /// Result of assembling & signing a Hot Pool melt payout batch.
@@ -1284,23 +1266,12 @@ pub fn export_cold_to_hot_refill(
     let actual_fee =
         total_in - refill_amount_grains - if change >= DUST_FLOOR { change } else { 0 };
 
-    let mut spent_inputs = Vec::with_capacity(selected.len());
-    let mut descriptors_map: BTreeMap<Hash32, MultisigDescriptor> = BTreeMap::new();
-    for rec in selected {
-        let derived = vault_keys
-            .lookup_by_hash(&rec.utxo.output.addr_hash)
-            .ok_or_else(|| FedError::InvalidRequest("missing cold vault descriptor".into()))?;
-        descriptors_map.insert(derived.addr_hash, derived.descriptor.clone());
-        spent_inputs.push(PartialInput {
-            outpoint: rec.outpoint,
-            utxo: rec.utxo.clone(),
-        });
-    }
-    let partial_tx = PartialTx::propose(
-        spent_inputs,
-        outputs,
-        descriptors_map.into_values().collect(),
+    let (spent_inputs, descriptors, _) = collect_vault_inputs_and_descriptors(
+        selected,
+        vault_keys,
+        "missing cold vault descriptor",
     )?;
+    let partial_tx = PartialTx::propose(spent_inputs, outputs, descriptors)?;
     let partial_tx_json = serde_json::to_string_pretty(&partial_tx)
         .map_err(|e| FedError::MultisigQr(e.to_string()))?;
     let xslms_qr = partial_tx.to_xslms_qr(network)?;
@@ -1336,59 +1307,6 @@ pub fn estimate_multisig_tx_fee(
 // v0.2 Distributed Single-Guardian Key Ceremony Helpers
 // ---------------------------------------------------------------------------
 
-mod serde_pk_hex {
-    use scruple_cash_core::PK_LEN;
-    use serde::{Deserialize, Deserializer, Serializer};
-
-    pub fn serialize<S: Serializer>(pk: &[u8; PK_LEN], s: S) -> Result<S::Ok, S::Error> {
-        s.serialize_str(&hex::encode(pk))
-    }
-
-    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<[u8; PK_LEN], D::Error> {
-        let raw = String::deserialize(d)?;
-        let bytes = hex::decode(raw.trim()).map_err(serde::de::Error::custom)?;
-        bytes
-            .try_into()
-            .map_err(|_| serde::de::Error::custom("SQIsign pubkey must be 83 bytes"))
-    }
-}
-
-mod serde_pk_vec_hex {
-    use scruple_cash_core::PK_LEN;
-    use serde::{Deserialize, Deserializer, Serialize, Serializer};
-
-    pub fn serialize<S: Serializer>(list: &[[u8; PK_LEN]], s: S) -> Result<S::Ok, S::Error> {
-        let hexes: Vec<String> = list.iter().map(hex::encode).collect();
-        hexes.serialize(s)
-    }
-
-    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<[u8; PK_LEN]>, D::Error> {
-        let hexes = Vec::<String>::deserialize(d)?;
-        let mut out = Vec::with_capacity(hexes.len());
-        for h in hexes {
-            let bytes = hex::decode(h.trim()).map_err(serde::de::Error::custom)?;
-            let arr: [u8; PK_LEN] = bytes
-                .try_into()
-                .map_err(|_| serde::de::Error::custom("SQIsign pubkey must be 83 bytes"))?;
-            out.push(arr);
-        }
-        Ok(out)
-    }
-}
-
-mod serde_bytes_hex {
-    use serde::{Deserialize, Deserializer, Serializer};
-
-    pub fn serialize<S: Serializer>(bytes: &[u8], s: S) -> Result<S::Ok, S::Error> {
-        s.serialize_str(&hex::encode(bytes))
-    }
-
-    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<u8>, D::Error> {
-        let raw = String::deserialize(d)?;
-        hex::decode(raw.trim()).map_err(serde::de::Error::custom)
-    }
-}
-
 /// Public bundle exported by an individual guardian server during the distributed setup ceremony.
 ///
 /// Contains ZERO secret material; `N` independent guardian operators exchange their
@@ -1400,15 +1318,15 @@ pub struct GuardianPublicBundle {
     pub name: String,
     pub api_url: String,
     pub peer_url: String,
-    #[serde(with = "serde_bytes_hex")]
+    #[serde(with = "hex_bytes")]
     pub mldsa65_pk: Vec<u8>,
-    #[serde(with = "serde_pk_hex")]
+    #[serde(with = "hex83")]
     pub cold_master_pk: [u8; PK_LEN],
-    #[serde(with = "serde_pk_hex")]
+    #[serde(with = "hex83")]
     pub hot_master_pk: [u8; PK_LEN],
-    #[serde(with = "serde_pk_vec_hex")]
+    #[serde(with = "hex83_vec")]
     pub cold_pubkey_batch: Vec<[u8; PK_LEN]>,
-    #[serde(with = "serde_pk_vec_hex")]
+    #[serde(with = "hex83_vec")]
     pub hot_pubkey_batch: Vec<[u8; PK_LEN]>,
     pub hot_hd_count: u32,
     pub cold_hd_count: u32,
@@ -1444,21 +1362,33 @@ pub struct LocalGuardianSecretFile {
 
 impl LocalGuardianSecretFile {
     pub fn decode_mldsa65_keypair(&self) -> FedResult<GuardianBftKeypair> {
-        let raw = hex::decode(self.mldsa65_seed_hex.trim())
-            .map_err(|e| FedError::Quorum(format!("bad mldsa65_seed_hex: {e}")))?;
-        let seed: [u8; 32] = raw
-            .try_into()
-            .map_err(|_| FedError::Quorum("mldsa65_seed_hex must decode to 32 bytes".into()))?;
+        let raw = Zeroizing::new(
+            hex::decode(self.mldsa65_seed_hex.trim())
+                .map_err(|e| FedError::Quorum(format!("bad mldsa65_seed_hex: {e}")))?,
+        );
+        if raw.len() != 32 {
+            return Err(FedError::Quorum(
+                "mldsa65_seed_hex must decode to 32 bytes".into(),
+            ));
+        }
+        let mut seed = Zeroizing::new([0u8; 32]);
+        seed.copy_from_slice(&raw);
         Ok(GuardianBftKeypair::from_seed(self.guardian_id, &seed))
     }
 
     pub fn decode_hot_master_seed(&self) -> FedResult<Zeroizing<[u8; 64]>> {
-        let raw = hex::decode(self.hot_master_seed_hex.trim())
-            .map_err(|e| FedError::InvalidRequest(format!("bad hot_master_seed_hex: {e}")))?;
-        let seed: [u8; 64] = raw
-            .try_into()
-            .map_err(|_| FedError::InvalidRequest("hot_master_seed_hex must be 64 bytes".into()))?;
-        Ok(Zeroizing::new(seed))
+        let raw = Zeroizing::new(
+            hex::decode(self.hot_master_seed_hex.trim())
+                .map_err(|e| FedError::InvalidRequest(format!("bad hot_master_seed_hex: {e}")))?,
+        );
+        if raw.len() != 64 {
+            return Err(FedError::InvalidRequest(
+                "hot_master_seed_hex must be 64 bytes".into(),
+            ));
+        }
+        let mut seed = Zeroizing::new([0u8; 64]);
+        seed.copy_from_slice(&raw);
+        Ok(seed)
     }
 }
 
@@ -1557,6 +1487,30 @@ pub fn generate_local_guardian_keys_from_seeds(
     Ok((Zeroizing::new(cold_seed), secret_file, bundle))
 }
 
+fn transpose_tier_batches(
+    sorted_bundles: &[GuardianPublicBundle],
+    count: usize,
+    tier_field: &str,
+    get_batch: impl Fn(&GuardianPublicBundle) -> &[[u8; PK_LEN]],
+) -> FedResult<BTreeMap<u32, Vec<[u8; PK_LEN]>>> {
+    let mut batches = BTreeMap::new();
+    for idx in 0..count {
+        let mut pks = Vec::with_capacity(sorted_bundles.len());
+        for b in sorted_bundles {
+            let pk = get_batch(b)[idx];
+            if pk == [0u8; PK_LEN] || validate_public_key_curve(&pk).is_err() {
+                return Err(FedError::InvalidRequest(format!(
+                    "guardian {} has invalid SQIsign curve in {tier_field}[{idx}]",
+                    b.guardian_id
+                )));
+            }
+            pks.push(pk);
+        }
+        batches.insert(idx as u32, pks);
+    }
+    Ok(batches)
+}
+
 /// Transpose per-guardian [`GuardianPublicBundle`]s (sorted by `guardian_id`) into per-index
 /// `(cold_pubkey_batches, hot_pubkey_batches)` maps, curve-validating EVERY pre-derived Cold & Hot
 /// SQIsign public key across `0..min_cold` and `0..min_hot` (not just index 0!).
@@ -1587,38 +1541,13 @@ pub fn transpose_pubkey_batches(
         ));
     }
 
-    let mut cold_batches: BTreeMap<u32, Vec<[u8; PK_LEN]>> = BTreeMap::new();
-    for idx in 0..min_cold {
-        let mut pks = Vec::with_capacity(sorted_bundles.len());
-        for b in &sorted_bundles {
-            let pk = b.cold_pubkey_batch[idx];
-            if pk == [0u8; PK_LEN] || validate_public_key_curve(&pk).is_err() {
-                return Err(FedError::InvalidRequest(format!(
-                    "guardian {} has invalid SQIsign curve in cold_pubkey_batch[{idx}]",
-                    b.guardian_id
-                )));
-            }
-            pks.push(pk);
-        }
-        cold_batches.insert(idx as u32, pks);
-    }
-
-    let mut hot_batches: BTreeMap<u32, Vec<[u8; PK_LEN]>> = BTreeMap::new();
-    for idx in 0..min_hot {
-        let mut pks = Vec::with_capacity(sorted_bundles.len());
-        for b in &sorted_bundles {
-            let pk = b.hot_pubkey_batch[idx];
-            if pk == [0u8; PK_LEN] || validate_public_key_curve(&pk).is_err() {
-                return Err(FedError::InvalidRequest(format!(
-                    "guardian {} has invalid SQIsign curve in hot_pubkey_batch[{idx}]",
-                    b.guardian_id
-                )));
-            }
-            pks.push(pk);
-        }
-        hot_batches.insert(idx as u32, pks);
-    }
-
+    let cold_batches =
+        transpose_tier_batches(&sorted_bundles, min_cold, "cold_pubkey_batch", |b| {
+            &b.cold_pubkey_batch
+        })?;
+    let hot_batches = transpose_tier_batches(&sorted_bundles, min_hot, "hot_pubkey_batch", |b| {
+        &b.hot_pubkey_batch
+    })?;
     Ok((cold_batches, hot_batches))
 }
 
@@ -1638,6 +1567,8 @@ pub fn build_single_guardian_setup(
     let mut sorted_bundles = bundles.to_vec();
     sorted_bundles.sort_by_key(|b| b.guardian_id);
 
+    // Validates every Cold & Hot SQIsign public key curve across 0..min_cold and 0..min_hot;
+    // `from_single_guardian_hot_seed` then validates & indexes every `MultisigDescriptor`.
     let (cold_batches, hot_batches) = transpose_pubkey_batches(&sorted_bundles)?;
 
     let descriptors: Vec<GuardianDescriptor> = sorted_bundles
@@ -1656,7 +1587,6 @@ pub fn build_single_guardian_setup(
         local_secret.guardian_id,
         *local_hot_seed,
     )?;
-    vault_keys.validate_all_pubkey_batches()?;
 
     Ok((descriptors, quorum, vault_keys))
 }

@@ -103,6 +103,9 @@ pub mod b64_bytes {
 pub mod b64_opt_bytes {
     use super::*;
 
+    #[derive(Deserialize)]
+    struct Helper(#[serde(with = "b64_bytes")] Vec<u8>);
+
     pub fn serialize<S: Serializer>(opt: &Option<Vec<u8>>, s: S) -> Result<S::Ok, S::Error> {
         match opt {
             Some(bytes) => s.serialize_some(&BASE64_STD.encode(bytes)),
@@ -111,54 +114,41 @@ pub mod b64_opt_bytes {
     }
 
     pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Vec<u8>>, D::Error> {
-        struct OptBytesOrB64Visitor;
+        Option::<Helper>::deserialize(d).map(|opt| opt.map(|h| h.0))
+    }
+}
 
-        impl<'de> Visitor<'de> for OptBytesOrB64Visitor {
-            type Value = Option<Vec<u8>>;
+fn bft_hasher(sub_tag: u8) -> blake3::Hasher {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(DOMAIN_BFT_MSG);
+    hasher.update(&[sub_tag]);
+    hasher
+}
 
-            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                f.write_str("null, a base64 string, or a legacy byte array")
-            }
+fn domain_hasher(domain: &[u8]) -> blake3::Hasher {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(domain);
+    hasher
+}
 
-            fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
-                Ok(None)
-            }
-
-            fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
-                Ok(None)
-            }
-
-            fn visit_some<D2: Deserializer<'de>>(self, d2: D2) -> Result<Self::Value, D2::Error> {
-                b64_bytes::deserialize(d2).map(Some)
-            }
-
-            fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
-                BASE64_STD
-                    .decode(v.trim())
-                    .map(Some)
-                    .map_err(|e| de::Error::custom(format!("invalid base64 bytes: {e}")))
-            }
-
-            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
-                let mut out = Vec::with_capacity(seq.size_hint().unwrap_or(0));
-                while let Some(b) = seq.next_element::<u8>()? {
-                    out.push(b);
-                }
-                Ok(Some(out))
-            }
+fn hash_opt_bytes(hasher: &mut blake3::Hasher, opt: Option<&[u8]>) {
+    match opt {
+        Some(bytes) => {
+            hasher.update(&[1]);
+            hasher.update(bytes);
         }
-
-        d.deserialize_option(OptBytesOrB64Visitor)
+        None => {
+            hasher.update(&[0]);
+        }
     }
 }
 
 /// Compute a canonical domain-separated BLAKE3 digest for a distributed BFT protocol message:
 /// `BLAKE3("scruple-ecash-bft-msg-v1" || u8(sub_tag) || payload_bytes)`.
 pub fn bft_msg_digest(sub_tag: u8, payload: &[u8]) -> Hash32 {
-    let mut buf = Vec::with_capacity(1 + payload.len());
-    buf.push(sub_tag);
-    buf.extend_from_slice(payload);
-    blake3_domain(DOMAIN_BFT_MSG, &buf)
+    let mut hasher = bft_hasher(sub_tag);
+    hasher.update(payload);
+    *hasher.finalize().as_bytes()
 }
 
 /// Compute the canonical digest for a guardian's signed clock sample in `BftAction::AdvanceClock`,
@@ -170,12 +160,12 @@ pub fn clock_sample_digest(
     guardian_id: u8,
     timestamp_unix: u64,
 ) -> Hash32 {
-    let mut buf = Vec::with_capacity(32 + 8 + 1 + 8);
-    buf.extend_from_slice(federation_id);
-    buf.extend_from_slice(&epoch_seq.to_le_bytes());
-    buf.push(guardian_id);
-    buf.extend_from_slice(&timestamp_unix.to_le_bytes());
-    bft_msg_digest(BFT_TAG_CLOCK_SAMPLE, &buf)
+    let mut hasher = bft_hasher(BFT_TAG_CLOCK_SAMPLE);
+    hasher.update(federation_id);
+    hasher.update(&epoch_seq.to_le_bytes());
+    hasher.update(&[guardian_id]);
+    hasher.update(&timestamp_unix.to_le_bytes());
+    *hasher.finalize().as_bytes()
 }
 
 /// Compute the chained epoch hash committing `(prev_epoch_hash, epoch_seq, proposal_hash, result_anchor_root)`.
@@ -186,13 +176,13 @@ pub fn compute_epoch_chain_hash(
     proposal_hash: &Hash32,
     result_anchor_root: &Hash32,
 ) -> Hash32 {
-    let mut buf = Vec::with_capacity(32 * 4 + 8);
-    buf.extend_from_slice(federation_id);
-    buf.extend_from_slice(prev_epoch_hash);
-    buf.extend_from_slice(&epoch_seq.to_le_bytes());
-    buf.extend_from_slice(proposal_hash);
-    buf.extend_from_slice(result_anchor_root);
-    bft_msg_digest(BFT_TAG_EPOCH_CHAIN, &buf)
+    let mut hasher = bft_hasher(BFT_TAG_EPOCH_CHAIN);
+    hasher.update(federation_id);
+    hasher.update(prev_epoch_hash);
+    hasher.update(&epoch_seq.to_le_bytes());
+    hasher.update(proposal_hash);
+    hasher.update(result_anchor_root);
+    *hasher.finalize().as_bytes()
 }
 
 /// Compute the deterministic genesis `last_epoch_hash` for `epoch_seq = 0`.
@@ -218,21 +208,19 @@ pub struct DepositObservation {
 
 impl DepositObservation {
     pub fn digest(&self) -> Hash32 {
-        let mut buf = Vec::with_capacity(
-            32 + 4 + self.quote_id.len() + 32 + 8 + 8 + 4 + self.credited_outpoints.len() * 36,
-        );
-        buf.extend_from_slice(&self.federation_id);
-        buf.extend_from_slice(&(self.quote_id.len() as u32).to_le_bytes());
-        buf.extend_from_slice(self.quote_id.as_bytes());
-        buf.extend_from_slice(&self.l1_txid);
-        buf.extend_from_slice(&self.confirmed_grains.to_le_bytes());
-        buf.extend_from_slice(&self.confirmations.to_le_bytes());
-        buf.extend_from_slice(&(self.credited_outpoints.len() as u32).to_le_bytes());
+        let mut hasher = bft_hasher(BFT_TAG_DEPOSIT_OBS);
+        hasher.update(&self.federation_id);
+        hasher.update(&(self.quote_id.len() as u32).to_le_bytes());
+        hasher.update(self.quote_id.as_bytes());
+        hasher.update(&self.l1_txid);
+        hasher.update(&self.confirmed_grains.to_le_bytes());
+        hasher.update(&self.confirmations.to_le_bytes());
+        hasher.update(&(self.credited_outpoints.len() as u32).to_le_bytes());
         for (txid, out_index) in &self.credited_outpoints {
-            buf.extend_from_slice(txid);
-            buf.extend_from_slice(&out_index.to_le_bytes());
+            hasher.update(txid);
+            hasher.update(&out_index.to_le_bytes());
         }
-        bft_msg_digest(BFT_TAG_DEPOSIT_OBS, &buf)
+        *hasher.finalize().as_bytes()
     }
 
     pub fn verify(&self, quorum: &GuardianQuorum) -> FedResult<()> {
@@ -255,20 +243,22 @@ pub struct FastConfReorgObservation {
 
 impl FastConfReorgObservation {
     pub fn digest(&self) -> Hash32 {
-        let mut buf = Vec::with_capacity(32 + 1 + 4 + self.quote_id.len() + 32 + 8);
-        buf.extend_from_slice(&self.federation_id);
-        buf.push(self.guardian_id);
-        buf.extend_from_slice(&(self.quote_id.len() as u32).to_le_bytes());
-        buf.extend_from_slice(self.quote_id.as_bytes());
-        buf.extend_from_slice(&self.missing_l1_txid);
-        buf.extend_from_slice(&self.amount_grains.to_le_bytes());
-        blake3_domain(DOMAIN_BFT_FAST_REORG, &buf)
+        let mut hasher = domain_hasher(DOMAIN_BFT_FAST_REORG);
+        hasher.update(&self.federation_id);
+        hasher.update(&[self.guardian_id]);
+        hasher.update(&(self.quote_id.len() as u32).to_le_bytes());
+        hasher.update(self.quote_id.as_bytes());
+        hasher.update(&self.missing_l1_txid);
+        hasher.update(&self.amount_grains.to_le_bytes());
+        *hasher.finalize().as_bytes()
     }
 
     pub fn verify(&self, quorum: &GuardianQuorum) -> FedResult<()> {
         quorum.verify_single_sig(self.guardian_id, &self.digest(), &self.sig)
     }
 }
+
+/// Signed L1 transaction confirmation observation produced independently by a guardian polling
 /// its OWN local Scruple full node (`>= M` distinct valid observations required to finalize or
 /// refund any melt batch!).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -284,19 +274,14 @@ pub struct TxConfirmObservation {
 
 impl TxConfirmObservation {
     pub fn digest(&self) -> Hash32 {
-        let mut buf = Vec::with_capacity(32 + 32 + 1 + 8 + 1 + 8);
-        buf.extend_from_slice(&self.federation_id);
-        buf.extend_from_slice(&self.l1_txid);
-        buf.push(u8::from(self.confirmed));
-        buf.extend_from_slice(&self.confirmations.to_le_bytes());
-        match self.block_height {
-            Some(h) => {
-                buf.push(1);
-                buf.extend_from_slice(&h.to_le_bytes());
-            }
-            None => buf.push(0),
-        }
-        bft_msg_digest(BFT_TAG_TX_CONFIRM_OBS, &buf)
+        let mut hasher = bft_hasher(BFT_TAG_TX_CONFIRM_OBS);
+        hasher.update(&self.federation_id);
+        hasher.update(&self.l1_txid);
+        hasher.update(&[u8::from(self.confirmed)]);
+        hasher.update(&self.confirmations.to_le_bytes());
+        let bh = self.block_height.map(u64::to_le_bytes);
+        hash_opt_bytes(&mut hasher, bh.as_ref().map(<[u8; 8]>::as_slice));
+        *hasher.finalize().as_bytes()
     }
 
     pub fn verify(&self, quorum: &GuardianQuorum) -> FedResult<()> {
@@ -349,19 +334,18 @@ pub struct MeltPartialSig {
 
 impl MeltPartialSig {
     pub fn digest(&self) -> Hash32 {
-        let mut buf =
-            Vec::with_capacity(32 + 4 + self.batch_id.len() + 32 + 1 + 4 + self.sigs.len() * 177);
-        buf.extend_from_slice(&self.federation_id);
-        buf.extend_from_slice(&(self.batch_id.len() as u32).to_le_bytes());
-        buf.extend_from_slice(self.batch_id.as_bytes());
-        buf.extend_from_slice(&self.l1_txid);
-        buf.push(self.guardian_id);
-        buf.extend_from_slice(&(self.sigs.len() as u32).to_le_bytes());
+        let mut hasher = bft_hasher(BFT_TAG_MELT_PARTIAL_SIG);
+        hasher.update(&self.federation_id);
+        hasher.update(&(self.batch_id.len() as u32).to_le_bytes());
+        hasher.update(self.batch_id.as_bytes());
+        hasher.update(&self.l1_txid);
+        hasher.update(&[self.guardian_id]);
+        hasher.update(&(self.sigs.len() as u32).to_le_bytes());
         for (idx, sig) in &self.sigs {
-            buf.push(*idx);
-            buf.extend_from_slice(sig);
+            hasher.update(&[*idx]);
+            hasher.update(sig);
         }
-        bft_msg_digest(BFT_TAG_MELT_PARTIAL_SIG, &buf)
+        *hasher.finalize().as_bytes()
     }
 
     pub fn verify_outer(&self, quorum: &GuardianQuorum) -> FedResult<()> {
@@ -417,10 +401,10 @@ pub struct GovernanceCert {
 
 impl GovernanceCert {
     pub fn payload_hash_enter_migrating(target_fed_id: &Hash32, deadline_unix: u64) -> Hash32 {
-        let mut buf = Vec::with_capacity(32 + 8);
-        buf.extend_from_slice(target_fed_id);
-        buf.extend_from_slice(&deadline_unix.to_le_bytes());
-        blake3_domain(DOMAIN_GOV_CERT, &buf)
+        let mut hasher = domain_hasher(DOMAIN_GOV_CERT);
+        hasher.update(target_fed_id);
+        hasher.update(&deadline_unix.to_le_bytes());
+        *hasher.finalize().as_bytes()
     }
 
     pub fn payload_hash_reset_circuit_breaker() -> Hash32 {
@@ -441,13 +425,41 @@ impl GovernanceCert {
 
     /// Canonical BLAKE3 digest committed by every [`GovernanceSig`] in `self.sigs`.
     pub fn digest(&self) -> Hash32 {
-        let mut buf = Vec::with_capacity(32 + 1 + 32 + 8 + 8);
-        buf.extend_from_slice(&self.federation_id);
-        buf.push(self.action_kind.tag());
-        buf.extend_from_slice(&self.payload_hash);
-        buf.extend_from_slice(&self.nonce.to_le_bytes());
-        buf.extend_from_slice(&self.max_epoch_seq.to_le_bytes());
-        blake3_domain(DOMAIN_GOV_CERT, &buf)
+        let mut hasher = domain_hasher(DOMAIN_GOV_CERT);
+        hasher.update(&self.federation_id);
+        hasher.update(&[self.action_kind.tag()]);
+        hasher.update(&self.payload_hash);
+        hasher.update(&self.nonce.to_le_bytes());
+        hasher.update(&self.max_epoch_seq.to_le_bytes());
+        *hasher.finalize().as_bytes()
+    }
+
+    fn sign_with<T>(
+        federation_id: Hash32,
+        action_kind: GovernanceActionKind,
+        payload_hash: Hash32,
+        nonce: u64,
+        max_epoch_seq: u64,
+        signers: &[T],
+        sign_fn: impl Fn(&T, &Hash32) -> FedResult<GuardianSignature>,
+    ) -> FedResult<Self> {
+        let mut cert = Self {
+            federation_id,
+            action_kind,
+            payload_hash,
+            nonce,
+            max_epoch_seq,
+            sigs: Vec::with_capacity(signers.len()),
+        };
+        let digest = cert.digest();
+        for s in signers {
+            let gs = sign_fn(s, &digest)?;
+            cert.sigs.push(GovernanceSig {
+                guardian_id: gs.guardian_id,
+                sig: gs.signature,
+            });
+        }
+        Ok(cert)
     }
 
     /// Sign a [`GovernanceCert`] using `>= M` guardian ML-DSA-65 keypairs (CLI / test helper).
@@ -459,23 +471,15 @@ impl GovernanceCert {
         max_epoch_seq: u64,
         keypairs: &[&GuardianBftKeypair],
     ) -> FedResult<Self> {
-        let mut cert = Self {
+        Self::sign_with(
             federation_id,
             action_kind,
             payload_hash,
             nonce,
             max_epoch_seq,
-            sigs: Vec::with_capacity(keypairs.len()),
-        };
-        let digest = cert.digest();
-        for kp in keypairs {
-            let gs = kp.sign(&digest)?;
-            cert.sigs.push(GovernanceSig {
-                guardian_id: gs.guardian_id,
-                sig: gs.signature,
-            });
-        }
-        Ok(cert)
+            keypairs,
+            |kp, d| kp.sign(d),
+        )
     }
 
     /// Sign a [`GovernanceCert`] using `>= M` single-key guardian [`GuardianQuorum`] instances
@@ -488,23 +492,15 @@ impl GovernanceCert {
         max_epoch_seq: u64,
         quorums: &[&GuardianQuorum],
     ) -> FedResult<Self> {
-        let mut cert = Self {
+        Self::sign_with(
             federation_id,
             action_kind,
             payload_hash,
             nonce,
             max_epoch_seq,
-            sigs: Vec::with_capacity(quorums.len()),
-        };
-        let digest = cert.digest();
-        for q in quorums {
-            let gs = q.sign_local_digest(&digest)?;
-            cert.sigs.push(GovernanceSig {
-                guardian_id: gs.guardian_id,
-                sig: gs.signature,
-            });
-        }
-        Ok(cert)
+            quorums,
+            |q, d| q.sign_local_digest(d),
+        )
     }
 
     /// Verify that `self` binds `(expected_fed_id, expected_kind, expected_payload_hash)`, has
@@ -753,29 +749,31 @@ impl BftProposal {
     pub fn digests(&self) -> (Hash32, Hash32) {
         let action_json =
             serde_json::to_vec(&self.action).expect("BftAction serialization is infallible");
-        let mut action_buf = Vec::with_capacity(32 + 8 + 32 + 8 + 4 + action_json.len());
-        action_buf.extend_from_slice(&self.federation_id);
-        action_buf.extend_from_slice(&self.epoch_seq.to_le_bytes());
-        action_buf.extend_from_slice(&self.prev_epoch_hash);
-        action_buf.extend_from_slice(&self.epoch_timestamp.to_le_bytes());
-        action_buf.extend_from_slice(&(action_json.len() as u32).to_le_bytes());
-        action_buf.extend_from_slice(&action_json);
-        let action_digest = bft_msg_digest(BFT_TAG_ACTION, &action_buf);
+        let mut action_hasher = bft_hasher(BFT_TAG_ACTION);
+        action_hasher.update(&self.federation_id);
+        action_hasher.update(&self.epoch_seq.to_le_bytes());
+        action_hasher.update(&self.prev_epoch_hash);
+        action_hasher.update(&self.epoch_timestamp.to_le_bytes());
+        action_hasher.update(&(action_json.len() as u32).to_le_bytes());
+        action_hasher.update(&action_json);
+        let action_digest = *action_hasher.finalize().as_bytes();
 
-        let mut env_buf = Vec::with_capacity(32 + 8 + 1 + 1 + 8 + 32 + 32);
-        env_buf.extend_from_slice(&action_digest);
-        env_buf.extend_from_slice(&self.view.to_le_bytes());
-        env_buf.push(self.proposer_id);
+        let mut env_hasher = bft_hasher(BFT_TAG_PROPOSAL);
+        env_hasher.update(&action_digest);
+        env_hasher.update(&self.view.to_le_bytes());
+        env_hasher.update(&[self.proposer_id]);
         match &self.high_qc {
             Some(qc) => {
-                env_buf.push(1);
-                env_buf.extend_from_slice(&qc.view.to_le_bytes());
-                env_buf.extend_from_slice(&qc.proposal_hash);
-                env_buf.extend_from_slice(&qc.action_digest);
+                env_hasher.update(&[1]);
+                env_hasher.update(&qc.view.to_le_bytes());
+                env_hasher.update(&qc.proposal_hash);
+                env_hasher.update(&qc.action_digest);
             }
-            None => env_buf.push(0),
+            None => {
+                env_hasher.update(&[0]);
+            }
         }
-        let envelope_digest = bft_msg_digest(BFT_TAG_PROPOSAL, &env_buf);
+        let envelope_digest = *env_hasher.finalize().as_bytes();
         (action_digest, envelope_digest)
     }
 
@@ -808,6 +806,167 @@ impl BftProposal {
     }
 }
 
+fn phase_vote_digest(
+    mut hasher: blake3::Hasher,
+    federation_id: &Hash32,
+    epoch_seq: u64,
+    view: u64,
+    proposal_hash: &Hash32,
+    action_digest: &Hash32,
+) -> Hash32 {
+    hasher.update(federation_id);
+    hasher.update(&epoch_seq.to_le_bytes());
+    hasher.update(&view.to_le_bytes());
+    hasher.update(proposal_hash);
+    hasher.update(action_digest);
+    *hasher.finalize().as_bytes()
+}
+
+trait PhaseVote {
+    fn matches_qc(
+        &self,
+        fed_id: &Hash32,
+        epoch_seq: u64,
+        view: u64,
+        proposal_hash: &Hash32,
+        action_digest: &Hash32,
+    ) -> bool;
+    fn voter_id(&self) -> u8;
+    fn sig(&self) -> &[u8];
+    fn vote_digest(&self) -> Hash32;
+}
+
+#[allow(clippy::too_many_arguments)]
+fn verify_phase_qc<V: PhaseVote>(
+    label: &str,
+    quorum: &GuardianQuorum,
+    fed_id: &Hash32,
+    epoch_seq: u64,
+    view: u64,
+    proposal_hash: &Hash32,
+    action_digest: &Hash32,
+    expected_fed_id: &Hash32,
+    expected_epoch_seq: u64,
+    expected_view: u64,
+    expected_proposal_hash: &Hash32,
+    expected_action_digest: &Hash32,
+    votes: &[V],
+) -> FedResult<()> {
+    if fed_id != expected_fed_id
+        || epoch_seq != expected_epoch_seq
+        || view != expected_view
+        || proposal_hash != expected_proposal_hash
+        || action_digest != expected_action_digest
+    {
+        return Err(FedError::Quorum(format!("{label} header mismatch")));
+    }
+    if votes.len() > quorum.guardians.len() {
+        return Err(FedError::Quorum(format!(
+            "{label} votes length {} exceeds guardian count {}",
+            votes.len(),
+            quorum.guardians.len()
+        )));
+    }
+    let mut cached_digest: Option<Hash32> = None;
+    let mut valid_voters = BTreeSet::new();
+    for v in votes {
+        if !v.matches_qc(fed_id, epoch_seq, view, proposal_hash, action_digest) {
+            continue;
+        }
+        let voter_id = v.voter_id();
+        if valid_voters.contains(&voter_id) {
+            continue;
+        }
+        let digest = *cached_digest.get_or_insert_with(|| v.vote_digest());
+        if quorum.verify_single_sig(voter_id, &digest, v.sig()).is_ok() {
+            valid_voters.insert(voter_id);
+        }
+    }
+    if valid_voters.len() < quorum.threshold as usize {
+        return Err(FedError::Quorum(format!(
+            "{label} has {} valid ML-DSA-65 votes, need >= {}",
+            valid_voters.len(),
+            quorum.threshold
+        )));
+    }
+    Ok(())
+}
+
+macro_rules! impl_phase_vote_and_qc {
+    ($vote:ty, $qc:ty, $label:literal, $hasher:expr) => {
+        impl $vote {
+            pub fn digest(&self) -> Hash32 {
+                phase_vote_digest(
+                    $hasher,
+                    &self.federation_id,
+                    self.epoch_seq,
+                    self.view,
+                    &self.proposal_hash,
+                    &self.action_digest,
+                )
+            }
+
+            pub fn verify(&self, quorum: &GuardianQuorum) -> FedResult<()> {
+                quorum.verify_single_sig(self.voter_id, &self.digest(), &self.sig)
+            }
+        }
+
+        impl PhaseVote for $vote {
+            fn matches_qc(
+                &self,
+                fed_id: &Hash32,
+                epoch_seq: u64,
+                view: u64,
+                proposal_hash: &Hash32,
+                action_digest: &Hash32,
+            ) -> bool {
+                &self.federation_id == fed_id
+                    && self.epoch_seq == epoch_seq
+                    && self.view == view
+                    && &self.proposal_hash == proposal_hash
+                    && &self.action_digest == action_digest
+            }
+            fn voter_id(&self) -> u8 {
+                self.voter_id
+            }
+            fn sig(&self) -> &[u8] {
+                &self.sig
+            }
+            fn vote_digest(&self) -> Hash32 {
+                self.digest()
+            }
+        }
+
+        impl $qc {
+            pub fn verify(
+                &self,
+                quorum: &GuardianQuorum,
+                expected_fed_id: &Hash32,
+                expected_epoch_seq: u64,
+                expected_view: u64,
+                expected_proposal_hash: &Hash32,
+                expected_action_digest: &Hash32,
+            ) -> FedResult<()> {
+                verify_phase_qc(
+                    $label,
+                    quorum,
+                    &self.federation_id,
+                    self.epoch_seq,
+                    self.view,
+                    &self.proposal_hash,
+                    &self.action_digest,
+                    expected_fed_id,
+                    expected_epoch_seq,
+                    expected_view,
+                    expected_proposal_hash,
+                    expected_action_digest,
+                    &self.votes,
+                )
+            }
+        }
+    };
+}
+
 /// Phase-1 Prepare vote cast by a single guardian after validating a [`BftProposal`] and
 /// persisting its anti-equivocation lock in `BFT_LOCK_TABLE`.
 ///
@@ -825,22 +984,6 @@ pub struct PrepareVote {
     pub sig: Vec<u8>,
 }
 
-impl PrepareVote {
-    pub fn digest(&self) -> Hash32 {
-        let mut buf = Vec::with_capacity(32 + 8 + 8 + 32 + 32);
-        buf.extend_from_slice(&self.federation_id);
-        buf.extend_from_slice(&self.epoch_seq.to_le_bytes());
-        buf.extend_from_slice(&self.view.to_le_bytes());
-        buf.extend_from_slice(&self.proposal_hash);
-        buf.extend_from_slice(&self.action_digest);
-        bft_msg_digest(BFT_TAG_PREPARE_VOTE, &buf)
-    }
-
-    pub fn verify(&self, quorum: &GuardianQuorum) -> FedResult<()> {
-        quorum.verify_single_sig(self.voter_id, &self.digest(), &self.sig)
-    }
-}
-
 /// Phase-1 Quorum Certificate (`>= M` distinct valid [`PrepareVote`]s for `(epoch_seq, view,
 /// proposal_hash, action_digest)`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -853,55 +996,12 @@ pub struct PrepareQc {
     pub votes: Vec<PrepareVote>,
 }
 
-impl PrepareQc {
-    pub fn verify(
-        &self,
-        quorum: &GuardianQuorum,
-        expected_fed_id: &Hash32,
-        expected_epoch_seq: u64,
-        expected_view: u64,
-        expected_proposal_hash: &Hash32,
-        expected_action_digest: &Hash32,
-    ) -> FedResult<()> {
-        if &self.federation_id != expected_fed_id
-            || self.epoch_seq != expected_epoch_seq
-            || self.view != expected_view
-            || &self.proposal_hash != expected_proposal_hash
-            || &self.action_digest != expected_action_digest
-        {
-            return Err(FedError::Quorum("PrepareQc header mismatch".into()));
-        }
-        if self.votes.len() > quorum.guardians.len() {
-            return Err(FedError::Quorum(format!(
-                "PrepareQc votes length {} exceeds guardian count {}",
-                self.votes.len(),
-                quorum.guardians.len()
-            )));
-        }
-        let mut valid_voters = BTreeSet::new();
-        for v in &self.votes {
-            if v.federation_id != self.federation_id
-                || v.epoch_seq != self.epoch_seq
-                || v.view != self.view
-                || v.proposal_hash != self.proposal_hash
-                || v.action_digest != self.action_digest
-            {
-                continue;
-            }
-            if !valid_voters.contains(&v.voter_id) && v.verify(quorum).is_ok() {
-                valid_voters.insert(v.voter_id);
-            }
-        }
-        if valid_voters.len() < quorum.threshold as usize {
-            return Err(FedError::Quorum(format!(
-                "PrepareQc has {} valid ML-DSA-65 votes, need >= {}",
-                valid_voters.len(),
-                quorum.threshold
-            )));
-        }
-        Ok(())
-    }
-}
+impl_phase_vote_and_qc!(
+    PrepareVote,
+    PrepareQc,
+    "PrepareQc",
+    bft_hasher(BFT_TAG_PREPARE_VOTE)
+);
 
 /// Phase-2 PreCommit request carrying an optional [`BftProposal`] (omitted when the target peer
 /// already received and cached the proposal in Phase 1) and its verified Phase-1 [`PrepareQc`]
@@ -928,22 +1028,6 @@ pub struct PreCommitVote {
     pub sig: Vec<u8>,
 }
 
-impl PreCommitVote {
-    pub fn digest(&self) -> Hash32 {
-        let mut buf = Vec::with_capacity(32 + 8 + 8 + 32 + 32);
-        buf.extend_from_slice(&self.federation_id);
-        buf.extend_from_slice(&self.epoch_seq.to_le_bytes());
-        buf.extend_from_slice(&self.view.to_le_bytes());
-        buf.extend_from_slice(&self.proposal_hash);
-        buf.extend_from_slice(&self.action_digest);
-        blake3_domain(DOMAIN_BFT_PRECOMMIT, &buf)
-    }
-
-    pub fn verify(&self, quorum: &GuardianQuorum) -> FedResult<()> {
-        quorum.verify_single_sig(self.voter_id, &self.digest(), &self.sig)
-    }
-}
-
 /// Phase-2 PreCommit Quorum Certificate (`>= M` distinct valid [`PreCommitVote`]s proving `>= M`
 /// guardians have durably locked on `PrepareQc` in `redb` before any state mutation in Phase 3, C1).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -956,55 +1040,12 @@ pub struct PreCommitQc {
     pub votes: Vec<PreCommitVote>,
 }
 
-impl PreCommitQc {
-    pub fn verify(
-        &self,
-        quorum: &GuardianQuorum,
-        expected_fed_id: &Hash32,
-        expected_epoch_seq: u64,
-        expected_view: u64,
-        expected_proposal_hash: &Hash32,
-        expected_action_digest: &Hash32,
-    ) -> FedResult<()> {
-        if &self.federation_id != expected_fed_id
-            || self.epoch_seq != expected_epoch_seq
-            || self.view != expected_view
-            || &self.proposal_hash != expected_proposal_hash
-            || &self.action_digest != expected_action_digest
-        {
-            return Err(FedError::Quorum("PreCommitQc header mismatch".into()));
-        }
-        if self.votes.len() > quorum.guardians.len() {
-            return Err(FedError::Quorum(format!(
-                "PreCommitQc votes length {} exceeds guardian count {}",
-                self.votes.len(),
-                quorum.guardians.len()
-            )));
-        }
-        let mut valid_voters = BTreeSet::new();
-        for v in &self.votes {
-            if v.federation_id != self.federation_id
-                || v.epoch_seq != self.epoch_seq
-                || v.view != self.view
-                || v.proposal_hash != self.proposal_hash
-                || v.action_digest != self.action_digest
-            {
-                continue;
-            }
-            if !valid_voters.contains(&v.voter_id) && v.verify(quorum).is_ok() {
-                valid_voters.insert(v.voter_id);
-            }
-        }
-        if valid_voters.len() < quorum.threshold as usize {
-            return Err(FedError::Quorum(format!(
-                "PreCommitQc has {} valid ML-DSA-65 votes, need >= {}",
-                valid_voters.len(),
-                quorum.threshold
-            )));
-        }
-        Ok(())
-    }
-}
+impl_phase_vote_and_qc!(
+    PreCommitVote,
+    PreCommitQc,
+    "PreCommitQc",
+    domain_hasher(DOMAIN_BFT_PRECOMMIT)
+);
 
 /// Per-quote ML-DSA-65 attestation signature attached to a [`CommitVote`] when an auto-split
 /// `ConfirmDeposit` creates more than one supplemental `PAID` quote in the same epoch.
@@ -1049,17 +1090,17 @@ pub struct CommitVote {
 
 impl CommitVote {
     pub fn commit_digest(&self) -> Hash32 {
-        let mut buf = Vec::with_capacity(32 + 8 + 8 + 32 + 8 + 4 + 4 + 32 + 8);
-        buf.extend_from_slice(&self.federation_id);
-        buf.extend_from_slice(&self.epoch_seq.to_le_bytes());
-        buf.extend_from_slice(&self.view.to_le_bytes());
-        buf.extend_from_slice(&self.proposal_hash);
-        buf.extend_from_slice(&self.result_epoch_id.to_le_bytes());
-        buf.extend_from_slice(&self.result_tree_id.to_le_bytes());
-        buf.extend_from_slice(&self.result_leaf_count.to_le_bytes());
-        buf.extend_from_slice(&self.result_anchor_root);
-        buf.extend_from_slice(&self.epoch_timestamp.to_le_bytes());
-        bft_msg_digest(BFT_TAG_COMMIT_VOTE, &buf)
+        let mut hasher = bft_hasher(BFT_TAG_COMMIT_VOTE);
+        hasher.update(&self.federation_id);
+        hasher.update(&self.epoch_seq.to_le_bytes());
+        hasher.update(&self.view.to_le_bytes());
+        hasher.update(&self.proposal_hash);
+        hasher.update(&self.result_epoch_id.to_le_bytes());
+        hasher.update(&self.result_tree_id.to_le_bytes());
+        hasher.update(&self.result_leaf_count.to_le_bytes());
+        hasher.update(&self.result_anchor_root);
+        hasher.update(&self.epoch_timestamp.to_le_bytes());
+        *hasher.finalize().as_bytes()
     }
 
     pub fn attestation(&self) -> EpochAttestation {
@@ -1075,9 +1116,11 @@ impl CommitVote {
 
     pub fn verify(&self, quorum: &GuardianQuorum) -> FedResult<()> {
         quorum.verify_single_sig(self.voter_id, &self.commit_digest(), &self.commit_sig)?;
-        let att_digest = self.attestation().digest();
-        quorum.verify_single_sig(self.voter_id, &att_digest, &self.attestation_sig)?;
-        Ok(())
+        quorum.verify_single_sig(
+            self.voter_id,
+            &self.attestation().digest(),
+            &self.attestation_sig,
+        )
     }
 }
 
@@ -1121,6 +1164,8 @@ impl CommitQc {
                 quorum.guardians.len()
             )));
         }
+        // Lazily compute shared `(commit_digest, att_digest)` once on the first matching vote.
+        let mut cached_digests: Option<(Hash32, Hash32)> = None;
         let mut seen = BTreeSet::new();
         let mut att_sigs = Vec::with_capacity(quorum.threshold as usize);
         for v in &self.votes {
@@ -1133,10 +1178,19 @@ impl CommitQc {
                 || v.result_leaf_count != self.result_leaf_count
                 || v.result_anchor_root != self.result_anchor_root
                 || v.epoch_timestamp != self.epoch_timestamp
+                || seen.contains(&v.voter_id)
             {
                 continue;
             }
-            if !seen.contains(&v.voter_id) && v.verify(quorum).is_ok() {
+            let (commit_digest, att_digest) = *cached_digests
+                .get_or_insert_with(|| (v.commit_digest(), v.attestation().digest()));
+            if quorum
+                .verify_single_sig(v.voter_id, &commit_digest, &v.commit_sig)
+                .is_ok()
+                && quorum
+                    .verify_single_sig(v.voter_id, &att_digest, &v.attestation_sig)
+                    .is_ok()
+            {
                 seen.insert(v.voter_id);
                 att_sigs.push(GuardianSignature {
                     guardian_id: v.voter_id,
@@ -1291,26 +1345,20 @@ pub struct ViewChangeMsg {
 
 impl ViewChangeMsg {
     pub fn digest(&self) -> Hash32 {
-        let mut buf = Vec::with_capacity(32 + 8 + 8 + 8 + 1 + 32 + 1 + 32);
-        buf.extend_from_slice(&self.federation_id);
-        buf.extend_from_slice(&self.epoch_seq.to_le_bytes());
-        buf.extend_from_slice(&self.new_view.to_le_bytes());
-        buf.extend_from_slice(&self.locked_view.to_le_bytes());
-        match &self.locked_proposal_hash {
-            Some(h) => {
-                buf.push(1);
-                buf.extend_from_slice(h);
-            }
-            None => buf.push(0),
-        }
-        match &self.locked_action_digest {
-            Some(ad) => {
-                buf.push(1);
-                buf.extend_from_slice(ad);
-            }
-            None => buf.push(0),
-        }
-        bft_msg_digest(BFT_TAG_VIEW_CHANGE, &buf)
+        let mut hasher = bft_hasher(BFT_TAG_VIEW_CHANGE);
+        hasher.update(&self.federation_id);
+        hasher.update(&self.epoch_seq.to_le_bytes());
+        hasher.update(&self.new_view.to_le_bytes());
+        hasher.update(&self.locked_view.to_le_bytes());
+        hash_opt_bytes(
+            &mut hasher,
+            self.locked_proposal_hash.as_ref().map(<[u8; 32]>::as_slice),
+        );
+        hash_opt_bytes(
+            &mut hasher,
+            self.locked_action_digest.as_ref().map(<[u8; 32]>::as_slice),
+        );
+        *hasher.finalize().as_bytes()
     }
 
     pub fn verify(&self, quorum: &GuardianQuorum) -> FedResult<()> {

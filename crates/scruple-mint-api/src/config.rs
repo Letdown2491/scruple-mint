@@ -8,6 +8,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use rand::rngs::OsRng;
 use rand::RngCore;
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
@@ -187,6 +188,122 @@ pub struct LoadedFederation<R: ScrupleL1Rpc> {
     pub peer_urls: BTreeMap<u8, String>,
 }
 
+fn read_json_file<T: DeserializeOwned>(path: &Path, context: &str) -> FedResult<T> {
+    let bytes =
+        fs::read(path).map_err(|e| FedError::Storage(format!("failed to read {context}: {e}")))?;
+    serde_json::from_slice(&bytes).map_err(|e| FedError::Storage(format!("invalid {context}: {e}")))
+}
+
+fn read_secret_json_file<T: DeserializeOwned>(path: &Path, context: &str) -> FedResult<T> {
+    let bytes = Zeroizing::new(
+        fs::read(path).map_err(|e| FedError::Storage(format!("failed to read {context}: {e}")))?,
+    );
+    serde_json::from_slice(&bytes).map_err(|e| FedError::Storage(e.to_string()))
+}
+
+fn encode_pubkey_batches(batches: BTreeMap<u32, Vec<[u8; PK_LEN]>>) -> BTreeMap<u32, Vec<String>> {
+    batches
+        .into_iter()
+        .map(|(idx, pks)| (idx, pks.into_iter().map(hex::encode).collect()))
+        .collect()
+}
+
+fn derive_primary_vault_addrs(vault_keys: &mut VaultKeyManager) -> FedResult<(String, String)> {
+    let cold = vault_keys
+        .derive_address(scruple_mint_fed::VaultTier::ColdReserve, 0)?
+        .address;
+    let hot = vault_keys
+        .derive_address(scruple_mint_fed::VaultTier::HotPayoutPool, 0)?
+        .address;
+    Ok((cold, hot))
+}
+
+impl FederationFileConfig {
+    fn from_federation_config(
+        fed_id: Hash32,
+        fed_cfg: &FederationConfig,
+        cold_pubkey_batches: BTreeMap<u32, Vec<String>>,
+        distributed: bool,
+        peer_urls: BTreeMap<u8, String>,
+        hot_pubkey_batches: BTreeMap<u32, Vec<String>>,
+    ) -> Self {
+        Self {
+            federation_id_hex: hex::encode(fed_id),
+            network: fed_cfg.network,
+            suite_id: fed_cfg.suite_id,
+            custody_mode: fed_cfg.custody_mode,
+            threshold: fed_cfg.threshold,
+            guardians: fed_cfg.guardians.clone(),
+            fees: fed_cfg.fees.clone(),
+            limits: fed_cfg.limits.clone(),
+            l1_policy: fed_cfg.l1_policy.clone(),
+            hot_signer_policy: fed_cfg.hot_signer_policy.clone(),
+            initial_epoch_timestamp: fed_cfg.initial_epoch_timestamp,
+            mint_quote_ttl_secs: Some(fed_cfg.mint_quote_ttl_secs),
+            melt_quote_ttl_secs: Some(fed_cfg.melt_quote_ttl_secs),
+            rbf_retry_interval_secs: Some(fed_cfg.rbf_retry_interval_secs),
+            rbf_fee_step_grains: Some(fed_cfg.rbf_fee_step_grains),
+            tree_sunset_secs: Some(fed_cfg.tree_sunset_secs),
+            max_tree_age_epochs: fed_cfg.max_tree_age_epochs,
+            max_clock_step_secs: Some(fed_cfg.max_clock_step_secs),
+            max_active_unpaid_mint_quotes: Some(fed_cfg.max_active_unpaid_mint_quotes),
+            max_active_unpaid_melt_quotes: Some(fed_cfg.max_active_unpaid_melt_quotes),
+            cold_pubkey_batches,
+            distributed,
+            peer_urls,
+            hot_pubkey_batches,
+        }
+    }
+
+    fn into_federation_config(
+        self,
+        policy_overrides: Option<PolicyOverrides>,
+    ) -> (FederationConfig, bool, BTreeMap<u8, String>) {
+        let mut fed_cfg = FederationConfig::default_for_network(
+            self.network,
+            self.threshold,
+            self.guardians,
+            self.initial_epoch_timestamp,
+        );
+        fed_cfg.suite_id = self.suite_id;
+        fed_cfg.custody_mode = self.custody_mode;
+        fed_cfg.fees = self.fees;
+        fed_cfg.limits = self.limits;
+        fed_cfg.l1_policy = self.l1_policy;
+        fed_cfg.hot_signer_policy = self.hot_signer_policy;
+        macro_rules! set_opt {
+            ($field:ident) => {
+                if let Some(v) = self.$field {
+                    fed_cfg.$field = v;
+                }
+            };
+        }
+        set_opt!(mint_quote_ttl_secs);
+        set_opt!(melt_quote_ttl_secs);
+        set_opt!(rbf_retry_interval_secs);
+        set_opt!(rbf_fee_step_grains);
+        set_opt!(tree_sunset_secs);
+        set_opt!(max_clock_step_secs);
+        set_opt!(max_active_unpaid_mint_quotes);
+        set_opt!(max_active_unpaid_melt_quotes);
+        if self.max_tree_age_epochs.is_some() {
+            fed_cfg.max_tree_age_epochs = self.max_tree_age_epochs;
+        }
+        if let Some(ov) = policy_overrides {
+            if let Some(cap) = ov.hot_pool_cap_grains {
+                fed_cfg.hot_signer_policy.hot_pool_cap_grains = cap;
+            }
+            if let Some(hourly) = ov.hot_hourly_rate_limit_grains {
+                fed_cfg.hot_signer_policy.hot_hourly_rate_limit_grains = hourly;
+            }
+            if let Some(daily) = ov.hot_daily_rate_limit_grains {
+                fed_cfg.hot_signer_policy.hot_daily_rate_limit_grains = daily;
+            }
+        }
+        (fed_cfg, self.distributed, self.peer_urls)
+    }
+}
+
 fn unix_now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -339,32 +456,14 @@ pub fn init_federation_dir(
         &descriptors,
     )?;
 
-    let file_cfg = FederationFileConfig {
-        federation_id_hex: hex::encode(fed_id),
-        network: fed_cfg.network,
-        suite_id: fed_cfg.suite_id,
-        custody_mode: fed_cfg.custody_mode,
-        threshold: fed_cfg.threshold,
-        guardians: fed_cfg.guardians.clone(),
-        fees: fed_cfg.fees.clone(),
-        limits: fed_cfg.limits.clone(),
-        l1_policy: fed_cfg.l1_policy.clone(),
-        hot_signer_policy: fed_cfg.hot_signer_policy.clone(),
-        initial_epoch_timestamp: now,
-        mint_quote_ttl_secs: Some(fed_cfg.mint_quote_ttl_secs),
-        melt_quote_ttl_secs: Some(fed_cfg.melt_quote_ttl_secs),
-        rbf_retry_interval_secs: Some(fed_cfg.rbf_retry_interval_secs),
-        rbf_fee_step_grains: Some(fed_cfg.rbf_fee_step_grains),
-        tree_sunset_secs: Some(fed_cfg.tree_sunset_secs),
-        max_tree_age_epochs: fed_cfg.max_tree_age_epochs,
-        max_clock_step_secs: Some(fed_cfg.max_clock_step_secs),
-        max_active_unpaid_mint_quotes: Some(fed_cfg.max_active_unpaid_mint_quotes),
-        max_active_unpaid_melt_quotes: Some(fed_cfg.max_active_unpaid_melt_quotes),
+    let file_cfg = FederationFileConfig::from_federation_config(
+        fed_id,
+        &fed_cfg,
         cold_pubkey_batches,
-        distributed: false,
-        peer_urls: BTreeMap::new(),
-        hot_pubkey_batches: BTreeMap::new(),
-    };
+        false,
+        BTreeMap::new(),
+        BTreeMap::new(),
+    );
 
     let keys_file = GuardianKeysFile {
         bft_keys,
@@ -378,20 +477,20 @@ pub fn init_federation_dir(
         cold_raw_batches,
         hot_seeds,
     )?;
-    let cold_addr = vault_keys
-        .derive_address(scruple_mint_fed::VaultTier::ColdReserve, 0)?
-        .address;
-    let hot_addr = vault_keys
-        .derive_address(scruple_mint_fed::VaultTier::HotPayoutPool, 0)?
-        .address;
+    let (cold_addr, hot_addr) = derive_primary_vault_addrs(&mut vault_keys)?;
 
     let cfg_json =
         serde_json::to_vec_pretty(&file_cfg).map_err(|e| FedError::Storage(e.to_string()))?;
-    let keys_json =
-        serde_json::to_vec_pretty(&keys_file).map_err(|e| FedError::Storage(e.to_string()))?;
+    let keys_json = Zeroizing::new(
+        serde_json::to_vec_pretty(&keys_file).map_err(|e| FedError::Storage(e.to_string()))?,
+    );
 
     write_file_atomic(&data_dir.join(FEDERATION_CONFIG_FILE), &cfg_json, false)?;
-    write_file_atomic(&data_dir.join(GUARDIAN_KEYS_FILE), &keys_json, true)?;
+    write_file_atomic(
+        &data_dir.join(GUARDIAN_KEYS_FILE),
+        keys_json.as_slice(),
+        true,
+    )?;
 
     // Initialize the `redb` database eagerly so `status` / `serve` can open it immediately.
     let _storage = FedStorage::open(data_dir.join(STATE_DB_FILE))?;
@@ -480,14 +579,13 @@ pub fn assemble_federation_dir(
         )));
     }
     let key_path = data_dir.join(LOCAL_GUARDIAN_KEY_FILE);
-    let secret_bytes = Zeroizing::new(fs::read(&key_path).map_err(|e| {
-        FedError::Storage(format!(
-            "failed to read {} (run `scruple-mint init-guardian` first): {e}",
+    let local_secret: LocalGuardianSecretFile = read_secret_json_file(
+        &key_path,
+        &format!(
+            "{} (run `scruple-mint init-guardian` first)",
             key_path.display()
-        ))
-    })?);
-    let local_secret: LocalGuardianSecretFile =
-        serde_json::from_slice(&secret_bytes).map_err(|e| FedError::Storage(e.to_string()))?;
+        ),
+    )?;
 
     let n = u8::try_from(public_files.len())
         .map_err(|_| FedError::InvalidRequest("too many guardian public files".into()))?;
@@ -496,18 +594,8 @@ pub fn assemble_federation_dir(
     let mut bundles: Vec<GuardianPublicBundle> = Vec::with_capacity(public_files.len());
     let mut seen_ids = BTreeSet::new();
     for path in public_files {
-        let bytes = fs::read(path).map_err(|e| {
-            FedError::Storage(format!(
-                "failed to read guardian public bundle {}: {e}",
-                path.display()
-            ))
-        })?;
-        let bundle: GuardianPublicBundle = serde_json::from_slice(&bytes).map_err(|e| {
-            FedError::Storage(format!(
-                "invalid guardian public bundle {}: {e}",
-                path.display()
-            ))
-        })?;
+        let bundle: GuardianPublicBundle =
+            read_json_file(path, &format!("guardian public bundle {}", path.display()))?;
         if !seen_ids.insert(bundle.guardian_id) {
             return Err(FedError::InvalidRequest(format!(
                 "duplicate guardian_id {} in public bundle files",
@@ -555,14 +643,8 @@ pub fn assemble_federation_dir(
 
     // H6: Use shared `transpose_pubkey_batches` (curve-validates EVERY pre-derived Cold & Hot pubkey!).
     let (raw_cold_batches, raw_hot_batches) = transpose_pubkey_batches(&bundles)?;
-    let cold_pubkey_batches: BTreeMap<u32, Vec<String>> = raw_cold_batches
-        .into_iter()
-        .map(|(idx, pks)| (idx, pks.into_iter().map(hex::encode).collect()))
-        .collect();
-    let hot_pubkey_batches: BTreeMap<u32, Vec<String>> = raw_hot_batches
-        .into_iter()
-        .map(|(idx, pks)| (idx, pks.into_iter().map(hex::encode).collect()))
-        .collect();
+    let cold_pubkey_batches = encode_pubkey_batches(raw_cold_batches);
+    let hot_pubkey_batches = encode_pubkey_batches(raw_hot_batches);
     let peer_urls: BTreeMap<u8, String> = bundles
         .iter()
         .map(|b| (b.guardian_id, b.peer_url.trim_end_matches('/').to_string()))
@@ -583,39 +665,16 @@ pub fn assemble_federation_dir(
     fed_cfg.hot_signer_policy.hot_hourly_rate_limit_grains = params.hot_hourly_rate_limit_grains;
     fed_cfg.hot_signer_policy.hot_daily_rate_limit_grains = params.hot_daily_rate_limit_grains;
 
-    let file_cfg = FederationFileConfig {
-        federation_id_hex: hex::encode(fed_id),
-        network: fed_cfg.network,
-        suite_id: fed_cfg.suite_id,
-        custody_mode: fed_cfg.custody_mode,
-        threshold: fed_cfg.threshold,
-        guardians: fed_cfg.guardians.clone(),
-        fees: fed_cfg.fees.clone(),
-        limits: fed_cfg.limits.clone(),
-        l1_policy: fed_cfg.l1_policy.clone(),
-        hot_signer_policy: fed_cfg.hot_signer_policy.clone(),
-        initial_epoch_timestamp: initial_ts,
-        mint_quote_ttl_secs: Some(fed_cfg.mint_quote_ttl_secs),
-        melt_quote_ttl_secs: Some(fed_cfg.melt_quote_ttl_secs),
-        rbf_retry_interval_secs: Some(fed_cfg.rbf_retry_interval_secs),
-        rbf_fee_step_grains: Some(fed_cfg.rbf_fee_step_grains),
-        tree_sunset_secs: Some(fed_cfg.tree_sunset_secs),
-        max_tree_age_epochs: fed_cfg.max_tree_age_epochs,
-        max_clock_step_secs: Some(fed_cfg.max_clock_step_secs),
-        max_active_unpaid_mint_quotes: Some(fed_cfg.max_active_unpaid_mint_quotes),
-        max_active_unpaid_melt_quotes: Some(fed_cfg.max_active_unpaid_melt_quotes),
+    let file_cfg = FederationFileConfig::from_federation_config(
+        fed_id,
+        &fed_cfg,
         cold_pubkey_batches,
-        distributed: true,
-        peer_urls: peer_urls.clone(),
+        true,
+        peer_urls.clone(),
         hot_pubkey_batches,
-    };
+    );
 
-    let cold_addr = vault_keys
-        .derive_address(scruple_mint_fed::VaultTier::ColdReserve, 0)?
-        .address;
-    let hot_addr = vault_keys
-        .derive_address(scruple_mint_fed::VaultTier::HotPayoutPool, 0)?
-        .address;
+    let (cold_addr, hot_addr) = derive_primary_vault_addrs(&mut vault_keys)?;
 
     let cfg_json =
         serde_json::to_vec_pretty(&file_cfg).map_err(|e| FedError::Storage(e.to_string()))?;
@@ -665,14 +724,14 @@ pub fn load_federation_auto<R: ScrupleL1Rpc>(
     expected_network: Option<Network>,
     policy_overrides: Option<PolicyOverrides>,
 ) -> FedResult<LoadedFederation<R>> {
-    let cfg_bytes = fs::read(data_dir.join(FEDERATION_CONFIG_FILE)).map_err(|e| {
-        FedError::Storage(format!(
-            "failed to read {} (run `scruple-mint init-federation` or `assemble-federation` first): {e}",
-            data_dir.join(FEDERATION_CONFIG_FILE).display()
-        ))
-    })?;
-    let file_cfg: FederationFileConfig =
-        serde_json::from_slice(&cfg_bytes).map_err(|e| FedError::Storage(e.to_string()))?;
+    let cfg_path = data_dir.join(FEDERATION_CONFIG_FILE);
+    let file_cfg: FederationFileConfig = read_json_file(
+        &cfg_path,
+        &format!(
+            "{} (run `scruple-mint init-federation` or `assemble-federation` first)",
+            cfg_path.display()
+        ),
+    )?;
 
     if let Some(net) = expected_network {
         if file_cfg.network != net {
@@ -692,11 +751,8 @@ pub fn load_federation_auto<R: ScrupleL1Rpc>(
 
     let (quorum, vault_keys) = if file_cfg.distributed {
         let key_path = data_dir.join(LOCAL_GUARDIAN_KEY_FILE);
-        let secret_bytes = Zeroizing::new(fs::read(&key_path).map_err(|e| {
-            FedError::Storage(format!("failed to read {}: {e}", key_path.display()))
-        })?);
         let local_secret: LocalGuardianSecretFile =
-            serde_json::from_slice(&secret_bytes).map_err(|e| FedError::Storage(e.to_string()))?;
+            read_secret_json_file(&key_path, &key_path.display().to_string())?;
         let local_bft_kp = local_secret.decode_mldsa65_keypair()?;
         let quorum = GuardianQuorum::new_single_local(
             file_cfg.threshold,
@@ -717,17 +773,18 @@ pub fn load_federation_auto<R: ScrupleL1Rpc>(
         vault_keys.validate_all_pubkey_batches()?;
         (quorum, vault_keys)
     } else {
-        let keys_bytes = fs::read(data_dir.join(GUARDIAN_KEYS_FILE))
-            .map_err(|e| FedError::Storage(format!("failed to read guardian keys: {e}")))?;
         let keys_file: GuardianKeysFile =
-            serde_json::from_slice(&keys_bytes).map_err(|e| FedError::Storage(e.to_string()))?;
+            read_secret_json_file(&data_dir.join(GUARDIAN_KEYS_FILE), "guardian keys")?;
 
         let mut local_signers = Vec::with_capacity(keys_file.bft_keys.len());
         for bk in &keys_file.bft_keys {
-            let seed_bytes = hex::decode(&bk.mldsa65_seed_hex)
-                .map_err(|e| FedError::Storage(format!("invalid BFT key hex: {e}")))?;
+            let seed_bytes = Zeroizing::new(
+                hex::decode(&bk.mldsa65_seed_hex)
+                    .map_err(|e| FedError::Storage(format!("invalid BFT key hex: {e}")))?,
+            );
             let kp = if seed_bytes.len() == 32 {
-                let seed: Hash32 = seed_bytes.try_into().unwrap();
+                let mut seed = Zeroizing::new([0u8; 32]);
+                seed.copy_from_slice(&seed_bytes);
                 GuardianBftKeypair::from_seed(bk.guardian_id, &seed)
             } else {
                 let pk_bytes = hex::decode(&bk.mldsa65_pk_hex)
@@ -741,9 +798,12 @@ pub fn load_federation_auto<R: ScrupleL1Rpc>(
 
         let mut hot_seeds = Vec::with_capacity(keys_file.hot_master_seeds_hex.len());
         for h in &keys_file.hot_master_seeds_hex {
-            let raw = hex::decode(h)
-                .map_err(|e| FedError::Storage(format!("invalid hot seed hex: {e}")))?;
+            let raw = Zeroizing::new(
+                hex::decode(h)
+                    .map_err(|e| FedError::Storage(format!("invalid hot seed hex: {e}")))?,
+            );
             let seed: [u8; 64] = raw
+                .as_slice()
                 .try_into()
                 .map_err(|_| FedError::Storage("hot master seed must be 64 bytes".into()))?;
             hot_seeds.push(seed);
@@ -759,57 +819,7 @@ pub fn load_federation_auto<R: ScrupleL1Rpc>(
         (quorum, vault_keys)
     };
 
-    let mut fed_cfg = FederationConfig::default_for_network(
-        file_cfg.network,
-        file_cfg.threshold,
-        file_cfg.guardians,
-        file_cfg.initial_epoch_timestamp,
-    );
-    fed_cfg.suite_id = file_cfg.suite_id;
-    fed_cfg.custody_mode = file_cfg.custody_mode;
-    fed_cfg.fees = file_cfg.fees;
-    fed_cfg.limits = file_cfg.limits;
-    fed_cfg.l1_policy = file_cfg.l1_policy;
-    fed_cfg.hot_signer_policy = file_cfg.hot_signer_policy;
-    if let Some(v) = file_cfg.mint_quote_ttl_secs {
-        fed_cfg.mint_quote_ttl_secs = v;
-    }
-    if let Some(v) = file_cfg.melt_quote_ttl_secs {
-        fed_cfg.melt_quote_ttl_secs = v;
-    }
-    if let Some(v) = file_cfg.rbf_retry_interval_secs {
-        fed_cfg.rbf_retry_interval_secs = v;
-    }
-    if let Some(v) = file_cfg.rbf_fee_step_grains {
-        fed_cfg.rbf_fee_step_grains = v;
-    }
-    if let Some(v) = file_cfg.tree_sunset_secs {
-        fed_cfg.tree_sunset_secs = v;
-    }
-    if file_cfg.max_tree_age_epochs.is_some() {
-        fed_cfg.max_tree_age_epochs = file_cfg.max_tree_age_epochs;
-    }
-    if let Some(v) = file_cfg.max_clock_step_secs {
-        fed_cfg.max_clock_step_secs = v;
-    }
-    if let Some(v) = file_cfg.max_active_unpaid_mint_quotes {
-        fed_cfg.max_active_unpaid_mint_quotes = v;
-    }
-    if let Some(v) = file_cfg.max_active_unpaid_melt_quotes {
-        fed_cfg.max_active_unpaid_melt_quotes = v;
-    }
-
-    if let Some(ov) = policy_overrides {
-        if let Some(cap) = ov.hot_pool_cap_grains {
-            fed_cfg.hot_signer_policy.hot_pool_cap_grains = cap;
-        }
-        if let Some(hourly) = ov.hot_hourly_rate_limit_grains {
-            fed_cfg.hot_signer_policy.hot_hourly_rate_limit_grains = hourly;
-        }
-        if let Some(daily) = ov.hot_daily_rate_limit_grains {
-            fed_cfg.hot_signer_policy.hot_daily_rate_limit_grains = daily;
-        }
-    }
+    let (fed_cfg, distributed, peer_urls) = file_cfg.into_federation_config(policy_overrides);
 
     let storage = FedStorage::open(data_dir.join(STATE_DB_FILE))?;
     let engine = FederationEngine::new(
@@ -823,8 +833,8 @@ pub fn load_federation_auto<R: ScrupleL1Rpc>(
 
     Ok(LoadedFederation {
         engine,
-        distributed: file_cfg.distributed,
-        peer_urls: file_cfg.peer_urls,
+        distributed,
+        peer_urls,
     })
 }
 

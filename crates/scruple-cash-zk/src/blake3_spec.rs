@@ -168,11 +168,10 @@ pub const MNODE_PREFIX_WORDS: [u32; 5] = [
 /// Low 16 bits of word 5 for `mleaf` and `mnode`: `b"v1"` (`0x3176`).
 pub const V1_LO16: u32 = u16::from_le_bytes(*b"v1") as u32;
 
-/// Compute the 13 public-constant words `m[0..13]` and the low 24 bits of `m[13]`
-/// for block 0 of `cm` (`"scruple-ecash-cm-v1" || fed_id || u32_le(tree_id)`).
-pub fn cm_b0_public_prefix(fed_id: &Hash32, tree_id: u32) -> ([u32; 13], u32) {
+fn b0_public_prefix_19(domain: &[u8], fed_id: &Hash32, tree_id: u32) -> ([u32; 13], u32) {
+    debug_assert_eq!(domain.len(), 19);
     let mut buf = [0u8; 56];
-    buf[0..19].copy_from_slice(DOMAIN_COMMITMENT);
+    buf[0..19].copy_from_slice(domain);
     buf[19..51].copy_from_slice(fed_id);
     buf[51..55].copy_from_slice(&tree_id.to_le_bytes());
     let mut words = [0u32; 13];
@@ -184,18 +183,15 @@ pub fn cm_b0_public_prefix(fed_id: &Hash32, tree_id: u32) -> ([u32; 13], u32) {
 }
 
 /// Compute the 13 public-constant words `m[0..13]` and the low 24 bits of `m[13]`
+/// for block 0 of `cm` (`"scruple-ecash-cm-v1" || fed_id || u32_le(tree_id)`).
+pub fn cm_b0_public_prefix(fed_id: &Hash32, tree_id: u32) -> ([u32; 13], u32) {
+    b0_public_prefix_19(DOMAIN_COMMITMENT, fed_id, tree_id)
+}
+
+/// Compute the 13 public-constant words `m[0..13]` and the low 24 bits of `m[13]`
 /// for block 0 of `nf` (`"scruple-ecash-nf-v1" || fed_id || u32_le(in_tree_id)`).
 pub fn nf_b0_public_prefix(fed_id: &Hash32, in_tree_id: u32) -> ([u32; 13], u32) {
-    let mut buf = [0u8; 56];
-    buf[0..19].copy_from_slice(DOMAIN_NULLIFIER);
-    buf[19..51].copy_from_slice(fed_id);
-    buf[51..55].copy_from_slice(&in_tree_id.to_le_bytes());
-    let mut words = [0u32; 13];
-    for (dst, chunk) in words.iter_mut().zip(buf.as_chunks::<4>().0.iter()) {
-        *dst = u32::from_le_bytes(*chunk);
-    }
-    let w13_lo24 = u32::from_le_bytes([buf[52], buf[53], buf[54], 0]);
-    (words, w13_lo24)
+    b0_public_prefix_19(DOMAIN_NULLIFIER, fed_id, in_tree_id)
 }
 
 /// Reference single-block BLAKE3 compression (`counter = 0`), used to verify trace generation.

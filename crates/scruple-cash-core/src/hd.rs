@@ -74,26 +74,26 @@ pub fn derive_note_secret(
     Zeroizing::new(*hasher.finalize().as_bytes())
 }
 
+fn derive_hint_subhash(subtag: u8, secret: &Hash32) -> blake3::Hash {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(DOMAIN_HINT);
+    hasher.update(&[subtag]);
+    hasher.update(secret);
+    hasher.finalize()
+}
+
 /// Derive the 32-byte ChaCha20-Poly1305 recovery hint encryption key (kept strictly secret):
 ///
 /// `hint_key_i = BLAKE3("scruple-ecash-hint-v1" || 0x01 || secret_i)`
 pub fn derive_hint_key(secret: &Hash32) -> Zeroizing<Hash32> {
-    let mut hasher = blake3::Hasher::new();
-    hasher.update(DOMAIN_HINT);
-    hasher.update(&[HINT_SUBTAG_KEY]);
-    hasher.update(secret);
-    Zeroizing::new(*hasher.finalize().as_bytes())
+    Zeroizing::new(*derive_hint_subhash(HINT_SUBTAG_KEY, secret).as_bytes())
 }
 
 /// Derive the 16-byte unlinkable recovery hint lookup tag (leaks zero key bits):
 ///
 /// `hint_tag_i = BLAKE3("scruple-ecash-hint-v1" || 0x02 || secret_i)[0..16]`
 pub fn derive_hint_tag(secret: &Hash32) -> HintTag {
-    let mut hasher = blake3::Hasher::new();
-    hasher.update(DOMAIN_HINT);
-    hasher.update(&[HINT_SUBTAG_TAG]);
-    hasher.update(secret);
-    let digest = hasher.finalize();
+    let digest = derive_hint_subhash(HINT_SUBTAG_TAG, secret);
     let mut tag = [0u8; 16];
     tag.copy_from_slice(&digest.as_bytes()[..16]);
     tag
@@ -104,11 +104,7 @@ pub fn derive_hint_tag(secret: &Hash32) -> HintTag {
 ///
 /// `hint_nonce_legacy = BLAKE3("scruple-ecash-hint-v1" || 0x03 || secret_i)[0..12]`
 pub fn derive_hint_nonce(secret: &Hash32) -> [u8; HINT_NONCE_LEN] {
-    let mut hasher = blake3::Hasher::new();
-    hasher.update(DOMAIN_HINT);
-    hasher.update(&[HINT_SUBTAG_NONCE]);
-    hasher.update(secret);
-    let digest = hasher.finalize();
+    let digest = derive_hint_subhash(HINT_SUBTAG_NONCE, secret);
     let mut nonce = [0u8; HINT_NONCE_LEN];
     nonce.copy_from_slice(&digest.as_bytes()[..HINT_NONCE_LEN]);
     nonce

@@ -33,10 +33,10 @@ use scruple_mint_fed::{
 };
 
 use crate::bft_driver::DistributedBftDriver;
-use crate::error::{codes, ApiError, ApiJson};
+use crate::error::{codes, spawn_blocking_api, spawn_blocking_join, ApiError, ApiJson};
 use crate::home::{render_home_page, DEFAULT_EXPLORER_BASE_URL};
 use crate::peer_router::build_peer_router;
-use crate::rate_limit::{IpRateLimiter, RateLimitClass, RateLimitConfig};
+use crate::rate_limit::{IpRateLimiter, QuoteCapReservation, RateLimitClass, RateLimitConfig};
 
 /// Default hard HTTP JSON request body cap (`256 KiB`, comfortably above a `64 KiB` base64 STARK).
 pub const DEFAULT_MAX_BODY_BYTES: usize = 256 * 1024;
@@ -55,40 +55,35 @@ impl IpCidr {
         if trimmed.is_empty() {
             return Err("empty CIDR entry".into());
         }
-        if let Some((ip_str, prefix_str)) = trimmed.split_once('/') {
-            let network: IpAddr = ip_str
-                .trim()
-                .parse()
-                .map_err(|e| format!("invalid IP {ip_str:?} in CIDR {trimmed:?}: {e}"))?;
-            let max_bits = match network {
-                IpAddr::V4(_) => 32u8,
-                IpAddr::V6(_) => 128u8,
-            };
-            let prefix_len: u8 = prefix_str.trim().parse().map_err(|e| {
-                format!("invalid prefix length {prefix_str:?} in CIDR {trimmed:?}: {e}")
-            })?;
-            if prefix_len > max_bits {
-                return Err(format!(
-                    "CIDR prefix length {prefix_len} exceeds {max_bits} in {trimmed:?}"
-                ));
+        let (ip_str, prefix_opt) = match trimmed.split_once('/') {
+            Some((ip, p)) => (ip.trim(), Some(p.trim())),
+            None => (trimmed, None),
+        };
+        let network: IpAddr = ip_str
+            .parse()
+            .map_err(|e| format!("invalid IP {ip_str:?} in CIDR {trimmed:?}: {e}"))?;
+        let max_bits = match network {
+            IpAddr::V4(_) => 32u8,
+            IpAddr::V6(_) => 128u8,
+        };
+        let prefix_len = match prefix_opt {
+            Some(prefix_str) => {
+                let len: u8 = prefix_str.parse().map_err(|e| {
+                    format!("invalid prefix length {prefix_str:?} in CIDR {trimmed:?}: {e}")
+                })?;
+                if len > max_bits {
+                    return Err(format!(
+                        "CIDR prefix length {len} exceeds {max_bits} in {trimmed:?}"
+                    ));
+                }
+                len
             }
-            Ok(Self {
-                network,
-                prefix_len,
-            })
-        } else {
-            let network: IpAddr = trimmed
-                .parse()
-                .map_err(|e| format!("invalid IP {trimmed:?}: {e}"))?;
-            let prefix_len = match network {
-                IpAddr::V4(_) => 32,
-                IpAddr::V6(_) => 128,
-            };
-            Ok(Self {
-                network,
-                prefix_len,
-            })
-        }
+            None => max_bits,
+        };
+        Ok(Self {
+            network,
+            prefix_len,
+        })
     }
 
     pub fn loopback_defaults() -> Vec<Self> {
@@ -173,6 +168,17 @@ impl Default for ApiConfig {
     }
 }
 
+/// How forwarded client IPs are extracted when `trust_forwarded_for` is enabled.
+///
+/// Using an explicit enum guarantees that a configured `Some(_)` header name which fails
+/// `HeaderName` validation fails closed to `direct_ip` rather than falling through to
+/// `X-Forwarded-For`.
+#[derive(Debug, Clone)]
+enum ClientIpHeaderMode {
+    Xff,
+    Custom(Option<HeaderName>),
+}
+
 /// Shared Axum router state holding the federation engine, optional v0.2 distributed BFT driver,
 /// off-lock STARK verifier, per-IP rate limiter, and gateway configuration.
 pub struct ApiState<R: ScrupleL1Rpc, V: StarkVerifier> {
@@ -181,6 +187,9 @@ pub struct ApiState<R: ScrupleL1Rpc, V: StarkVerifier> {
     pub pre_verifier: Arc<V>,
     pub rate_limiter: Arc<IpRateLimiter>,
     pub config: ApiConfig,
+    /// Pre-parsed client IP header mode derived once from `config.client_ip_header` to avoid
+    /// per-request lowercase `String` allocation on every rate-limited HTTP call.
+    client_ip_header_mode: ClientIpHeaderMode,
 }
 
 impl<R: ScrupleL1Rpc, V: StarkVerifier> Clone for ApiState<R, V> {
@@ -191,6 +200,7 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> Clone for ApiState<R, V> {
             pre_verifier: Arc::clone(&self.pre_verifier),
             rate_limiter: Arc::clone(&self.rate_limiter),
             config: self.config.clone(),
+            client_ip_header_mode: self.client_ip_header_mode.clone(),
         }
     }
 }
@@ -208,12 +218,20 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> ApiState<R, V> {
         config: ApiConfig,
     ) -> Self {
         let rate_limiter = Arc::new(IpRateLimiter::new(config.rate_limit.clone()));
+        let client_ip_header_mode = match config.client_ip_header.as_deref() {
+            None => ClientIpHeaderMode::Xff,
+            Some(raw) => {
+                let normalized = raw.trim().to_ascii_lowercase();
+                ClientIpHeaderMode::Custom(HeaderName::from_bytes(normalized.as_bytes()).ok())
+            }
+        };
         Self {
             engine,
             bft_driver: None,
             pre_verifier,
             rate_limiter,
             config,
+            client_ip_header_mode,
         }
     }
 
@@ -330,7 +348,12 @@ impl<S: Send + Sync> FromRequestParts<S> for MaybePeerAddr {
     }
 }
 
-fn extract_client_ip(peer_addr: MaybePeerAddr, headers: &HeaderMap, config: &ApiConfig) -> IpAddr {
+fn extract_client_ip(
+    peer_addr: MaybePeerAddr,
+    headers: &HeaderMap,
+    config: &ApiConfig,
+    client_ip_header_mode: &ClientIpHeaderMode,
+) -> IpAddr {
     let direct_ip = peer_addr
         .0
         .map(|s| s.ip())
@@ -346,20 +369,18 @@ fn extract_client_ip(peer_addr: MaybePeerAddr, headers: &HeaderMap, config: &Api
     {
         return direct_ip;
     }
-    if let Some(ref hdr_name) = config.client_ip_header {
-        let name = hdr_name.trim().to_ascii_lowercase();
-        if !name.is_empty() {
-            if let Some(ip) = headers
-                .get_all(name.as_str())
+    match client_ip_header_mode {
+        ClientIpHeaderMode::Custom(Some(hdr_name)) => {
+            return headers
+                .get_all(hdr_name)
                 .iter()
                 .filter_map(|v| v.to_str().ok())
                 .rev()
                 .find_map(|s| s.trim().parse::<IpAddr>().ok())
-            {
-                return ip;
-            }
-            return direct_ip;
+                .unwrap_or(direct_ip);
         }
+        ClientIpHeaderMode::Custom(None) => return direct_ip,
+        ClientIpHeaderMode::Xff => {}
     }
     // M1A + #2: Aggregate ALL `X-Forwarded-For` header values in arrival order (`get_all`, NEVER
     // `get`, which reads only the first attacker-controlled header when a proxy appends a second!)
@@ -386,7 +407,12 @@ fn enforce_rate_limit<R: ScrupleL1Rpc, V: StarkVerifier>(
     headers: &HeaderMap,
     class: RateLimitClass,
 ) -> Result<IpAddr, ApiError> {
-    let ip = extract_client_ip(peer_addr, headers, &state.config);
+    let ip = extract_client_ip(
+        peer_addr,
+        headers,
+        &state.config,
+        &state.client_ip_header_mode,
+    );
     state
         .rate_limiter
         .check_and_consume(ip, class)
@@ -396,6 +422,156 @@ fn enforce_rate_limit<R: ScrupleL1Rpc, V: StarkVerifier>(
             ))
         })?;
     Ok(ip)
+}
+
+fn validate_swap_melt_shape(
+    nullifiers: &[[u8; 32]],
+    out_commitments: &[[u8; 32]],
+    in_lock_hashes: &[[u8; 32]],
+) -> Result<(), ApiError> {
+    if nullifiers.len() < MIN_SWAP_INPUTS || nullifiers.len() > MAX_SWAP_INPUTS {
+        return Err(ApiError::bad_request(
+            codes::INVALID_REQUEST,
+            format!(
+                "nullifier count {} out of range {MIN_SWAP_INPUTS}..={MAX_SWAP_INPUTS}",
+                nullifiers.len()
+            ),
+        ));
+    }
+    if out_commitments.len() > MAX_SWAP_OUTPUTS {
+        return Err(ApiError::bad_request(
+            codes::INVALID_REQUEST,
+            format!(
+                "out_commitments count {} exceeds max {MAX_SWAP_OUTPUTS}",
+                out_commitments.len()
+            ),
+        ));
+    }
+    if in_lock_hashes.len() != nullifiers.len() {
+        return Err(ApiError::bad_request(
+            codes::INVALID_REQUEST,
+            "in_lock_hashes length must equal nullifiers length",
+        ));
+    }
+    Ok(())
+}
+
+async fn pre_verify_stark<R, V>(
+    state: &ApiState<R, V>,
+    statement: SwapMeltStatement,
+    proof_bytes: Vec<u8>,
+) -> Result<(), ApiError>
+where
+    R: ScrupleL1Rpc + 'static,
+    V: StarkVerifier + 'static,
+{
+    let verifier = Arc::clone(&state.pre_verifier);
+    tokio::task::spawn_blocking(move || verifier.verify_swap_melt(&statement, &proof_bytes))
+        .await
+        .map_err(|e| ApiError::internal(format!("STARK pre-verify join error: {e}")))??;
+    Ok(())
+}
+
+enum PreValidateOutcome<T, C> {
+    Ready(T),
+    Cached(C),
+}
+
+type PreValidateFn<R, V, Req, T> = fn(&FederationEngine<R, V>, &Req) -> Result<T, FedError>;
+type CacheLookupFn<R, V, Req, C> = fn(&FederationEngine<R, V>, &Req) -> Result<Option<C>, FedError>;
+
+/// M1B: Cheap local DB pre-validation with debounced lazy peer sync fallback on potentially stale
+/// local replica errors, sharing an `Arc<Req>` so 85 KB STARK requests are never cloned.
+async fn prevalidate_with_lazy_sync<R, V, Req, T, C>(
+    state: &ApiState<R, V>,
+    req: &Arc<Req>,
+    pre_validate: PreValidateFn<R, V, Req, T>,
+    lookup_cache: CacheLookupFn<R, V, Req, C>,
+    should_retry: fn(&FedError) -> bool,
+) -> Result<PreValidateOutcome<T, C>, ApiError>
+where
+    R: ScrupleL1Rpc + 'static,
+    V: StarkVerifier + 'static,
+    Req: Send + Sync + 'static,
+    T: Send + 'static,
+    C: Send + 'static,
+{
+    let eng_pre = Arc::clone(&state.engine);
+    let req_pre = Arc::clone(req);
+    match spawn_blocking_join(move || pre_validate(&eng_pre, &req_pre)).await? {
+        Ok(val) => Ok(PreValidateOutcome::Ready(val)),
+        Err(err) => {
+            if let Some(driver) = &state.bft_driver {
+                if should_retry(&err) && driver.maybe_lazy_sync(Duration::from_secs(1)).await > 0 {
+                    let eng_re = Arc::clone(&state.engine);
+                    let req_re = Arc::clone(req);
+                    if let Some(cached) =
+                        spawn_blocking_api(move || lookup_cache(&eng_re, &req_re)).await?
+                    {
+                        return Ok(PreValidateOutcome::Cached(cached));
+                    }
+                    let eng_re2 = Arc::clone(&state.engine);
+                    let req_re2 = Arc::clone(req);
+                    let val = spawn_blocking_api(move || pre_validate(&eng_re2, &req_re2)).await?;
+                    return Ok(PreValidateOutcome::Ready(val));
+                }
+            }
+            Err(err.into())
+        }
+    }
+}
+
+async fn reserve_quote_cap<R, V>(
+    state: &ApiState<R, V>,
+    client_ip: IpAddr,
+    is_mint: bool,
+) -> Result<Option<QuoteCapReservation>, ApiError>
+where
+    R: ScrupleL1Rpc + 'static,
+    V: StarkVerifier + 'static,
+{
+    let cap_cfg = if is_mint {
+        state.config.rate_limit.max_active_unpaid_mint_quotes_per_ip
+    } else {
+        state.config.rate_limit.max_active_unpaid_melt_quotes_per_ip
+    };
+    if cap_cfg == 0 {
+        return Ok(None);
+    }
+    let eng_chk = Arc::clone(&state.engine);
+    let rl_chk = Arc::clone(&state.rate_limiter);
+    let res = spawn_blocking_join(move || {
+        let now_ts = eng_chk.info().map(|i| i.epoch_timestamp).unwrap_or(0);
+        if is_mint {
+            rl_chk.reserve_mint_quote_slot(client_ip, |qid| match eng_chk.get_mint_quote(qid) {
+                Ok(q) => {
+                    matches!(
+                        q.state,
+                        scruple_cash_core::MintQuoteState::Unpaid
+                            | scruple_cash_core::MintQuoteState::SeenMempool
+                    ) && q.confirmations == 0
+                        && now_ts <= q.expiry_unix
+                }
+                Err(_) => false,
+            })
+        } else {
+            rl_chk.reserve_melt_quote_slot(client_ip, |qid| match eng_chk.get_melt_quote(qid) {
+                Ok(q) => q.state == scruple_cash_core::MeltState::Unpaid && now_ts <= q.expiry_unix,
+                Err(_) => false,
+            })
+        }
+    })
+    .await?;
+    res.map_err(|cap| {
+        let (kind, verb) = if is_mint {
+            ("mint", "pay")
+        } else {
+            ("melt", "submit")
+        };
+        ApiError::rate_limited(format!(
+            "per-IP active unpaid {kind} quote limit reached ({cap}/{cap}) for {client_ip}; {verb} or wait for existing quotes to expire"
+        ))
+    })
 }
 
 fn decode_and_cap_stark_proof(b64: &str, max_bytes: usize) -> Result<Vec<u8>, ApiError> {
@@ -440,13 +616,12 @@ where
     V: StarkVerifier + 'static,
 {
     let engine = Arc::clone(&state.engine);
-    let (info, reserves) = tokio::task::spawn_blocking(move || {
+    let (info, reserves) = spawn_blocking_api(move || {
         let info = engine.info()?;
         let reserves = engine.reserves_snapshot()?;
-        Ok::<_, scruple_mint_fed::FedError>((info, reserves))
+        Ok((info, reserves))
     })
-    .await
-    .map_err(|e| ApiError::internal(format!("worker join error: {e}")))??;
+    .await?;
 
     let html = render_home_page(&info, &reserves, &state.config.explorer_base_url);
     let mut headers = HeaderMap::new();
@@ -479,10 +654,7 @@ where
     V: StarkVerifier + 'static,
 {
     let engine = Arc::clone(&state.engine);
-    let info = tokio::task::spawn_blocking(move || engine.info())
-        .await
-        .map_err(|e| ApiError::internal(format!("worker join error: {e}")))??;
-    Ok(Json(info))
+    Ok(Json(spawn_blocking_api(move || engine.info()).await?))
 }
 
 async fn handle_reserves<R, V>(
@@ -493,10 +665,9 @@ where
     V: StarkVerifier + 'static,
 {
     let engine = Arc::clone(&state.engine);
-    let reserves = tokio::task::spawn_blocking(move || engine.reserves_snapshot())
-        .await
-        .map_err(|e| ApiError::internal(format!("worker join error: {e}")))??;
-    Ok(Json(reserves))
+    Ok(Json(
+        spawn_blocking_api(move || engine.reserves_snapshot()).await?,
+    ))
 }
 
 async fn handle_merkle_root<R, V>(
@@ -508,14 +679,10 @@ where
     V: StarkVerifier + 'static,
 {
     let engine = Arc::clone(&state.engine);
-    let mut resp = tokio::task::spawn_blocking(move || engine.merkle_root(tree_id))
-        .await
-        .map_err(|e| ApiError::internal(format!("worker join error: {e}")))??;
+    let mut resp = spawn_blocking_api(move || engine.merkle_root(tree_id)).await?;
 
-    // On a freshly bootstrapped v0.2 distributed cluster before Epoch 1 commits, `merkle_root`
-    // only has 1 local signature. Lazily trigger distributed BFT clock bootstrap (`AdvanceClock`)
-    // so wallets calling `GET /v1/merkle/root/{tree_id}` immediately receive full `$M$-of-$N$`
-    // ML-DSA-65 attestations + synchronized median Unix timestamp.
+    // Lazily trigger distributed BFT clock bootstrap (`AdvanceClock`) on freshly bootstrapped
+    // clusters before Epoch 1 commits so wallets immediately receive `$M$-of-$N$` attestations.
     if let Some(driver) = &state.bft_driver {
         let threshold = usize::from(state.engine.quorum().threshold);
         if resp.epoch_id == 0
@@ -523,9 +690,7 @@ where
             && driver.tick_distributed_clock().await.is_ok()
         {
             let eng2 = Arc::clone(&state.engine);
-            if let Ok(Ok(refreshed)) =
-                tokio::task::spawn_blocking(move || eng2.merkle_root(tree_id)).await
-            {
+            if let Ok(refreshed) = spawn_blocking_api(move || eng2.merkle_root(tree_id)).await {
                 resp = refreshed;
             }
         }
@@ -543,10 +708,9 @@ where
     V: StarkVerifier + 'static,
 {
     let engine = Arc::clone(&state.engine);
-    let resp = tokio::task::spawn_blocking(move || engine.merkle_path(tree_id, leaf_index))
-        .await
-        .map_err(|e| ApiError::internal(format!("worker join error: {e}")))??;
-    Ok(Json(resp))
+    Ok(Json(
+        spawn_blocking_api(move || engine.merkle_path(tree_id, leaf_index)).await?,
+    ))
 }
 
 async fn handle_merkle_subtree<R, V>(
@@ -558,10 +722,9 @@ where
     V: StarkVerifier + 'static,
 {
     let engine = Arc::clone(&state.engine);
-    let resp = tokio::task::spawn_blocking(move || engine.merkle_subtree(tree_id, bucket_index))
-        .await
-        .map_err(|e| ApiError::internal(format!("worker join error: {e}")))??;
-    Ok(Json(resp))
+    Ok(Json(
+        spawn_blocking_api(move || engine.merkle_subtree(tree_id, bucket_index)).await?,
+    ))
 }
 
 async fn handle_create_mint_quote<R, V>(
@@ -575,39 +738,10 @@ where
     V: StarkVerifier + 'static,
 {
     let client_ip = enforce_rate_limit(&state, connect_info, &headers, RateLimitClass::Quote)?;
-    let cap_reservation = if state.config.rate_limit.max_active_unpaid_mint_quotes_per_ip > 0 {
-        let eng_chk = Arc::clone(&state.engine);
-        let rl_chk = Arc::clone(&state.rate_limiter);
-        let res = tokio::task::spawn_blocking(move || {
-            let now_ts = eng_chk.info().map(|i| i.epoch_timestamp).unwrap_or(0);
-            rl_chk.reserve_mint_quote_slot(client_ip, |qid| match eng_chk.get_mint_quote(qid) {
-                Ok(q) => {
-                    matches!(
-                        q.state,
-                        scruple_cash_core::MintQuoteState::Unpaid
-                            | scruple_cash_core::MintQuoteState::SeenMempool
-                    ) && q.confirmations == 0
-                        && now_ts <= q.expiry_unix
-                }
-                Err(_) => false,
-            })
-        })
-        .await
-        .map_err(|e| ApiError::internal(format!("worker join error: {e}")))?;
-        match res {
-            Ok(guard) => guard,
-            Err(cap) => {
-                return Err(ApiError::rate_limited(format!(
-                    "per-IP active unpaid mint quote limit reached ({cap}/{cap}) for {client_ip}; pay or wait for existing quotes to expire"
-                )));
-            }
-        }
-    } else {
-        None
-    };
+    let cap_reservation = reserve_quote_cap(&state, client_ip, true).await?;
     let quote = if let Some(driver) = &state.bft_driver {
-        let outcome = driver.execute_create_mint_quote(&req).await?;
-        let BftActionOutcome::MintQuote(quote) = outcome else {
+        let BftActionOutcome::MintQuote(quote) = driver.execute_create_mint_quote(&req).await?
+        else {
             return Err(ApiError::internal(
                 "unexpected BFT outcome for CreateMintQuote",
             ));
@@ -615,9 +749,7 @@ where
         quote
     } else {
         let engine = Arc::clone(&state.engine);
-        tokio::task::spawn_blocking(move || engine.create_mint_quote(req))
-            .await
-            .map_err(|e| ApiError::internal(format!("worker join error: {e}")))??
+        spawn_blocking_api(move || engine.create_mint_quote(req)).await?
     };
     if let Some(guard) = cap_reservation {
         guard.commit(quote.quote_id.clone());
@@ -634,10 +766,9 @@ where
     V: StarkVerifier + 'static,
 {
     let engine = Arc::clone(&state.engine);
-    let quote = tokio::task::spawn_blocking(move || engine.get_mint_quote(&quote_id))
-        .await
-        .map_err(|e| ApiError::internal(format!("worker join error: {e}")))??;
-    Ok(Json(quote))
+    Ok(Json(
+        spawn_blocking_api(move || engine.get_mint_quote(&quote_id)).await?,
+    ))
 }
 
 async fn handle_mint<R, V>(
@@ -651,57 +782,42 @@ where
     V: StarkVerifier + 'static,
 {
     enforce_rate_limit(&state, connect_info, &headers, RateLimitClass::Mint)?;
+    let req = Arc::new(req);
+
     // H4: Fast-path idempotency check BEFORE proposing a new BFT epoch!
-    let engine_cache = Arc::clone(&state.engine);
-    let req_for_cache = req.clone();
+    let eng_cache = Arc::clone(&state.engine);
+    let req_cache = Arc::clone(&req);
     if let Some(cached) =
-        tokio::task::spawn_blocking(move || engine_cache.cached_mint_response(&req_for_cache))
-            .await
-            .map_err(|e| ApiError::internal(format!("worker join error: {e}")))??
+        spawn_blocking_api(move || eng_cache.cached_mint_response(&req_cache)).await?
     {
         return Ok(Json(cached));
     }
+
     if let Some(driver) = &state.bft_driver {
-        // M1B: Cheap local DB pre-validation BEFORE forwarding to leader / taking commit_lock!
-        let eng_pre = Arc::clone(&state.engine);
-        let req_pre = req.clone();
-        let pre_res = tokio::task::spawn_blocking(move || eng_pre.pre_validate_mint(&req_pre))
-            .await
-            .map_err(|e| ApiError::internal(format!("worker join error: {e}")))?;
-        if let Err(err) = pre_res {
-            if matches!(err, FedError::NotFound(_) | FedError::QuoteNotPaid(_))
-                && driver.maybe_lazy_sync(Duration::from_secs(1)).await > 0
-            {
-                let eng_re = Arc::clone(&state.engine);
-                let req_re = req.clone();
-                if let Some(cached) =
-                    tokio::task::spawn_blocking(move || eng_re.cached_mint_response(&req_re))
-                        .await
-                        .map_err(|e| ApiError::internal(format!("worker join error: {e}")))??
-                {
-                    return Ok(Json(cached));
-                }
-                let eng_re2 = Arc::clone(&state.engine);
-                let req_re2 = req.clone();
-                tokio::task::spawn_blocking(move || eng_re2.pre_validate_mint(&req_re2))
-                    .await
-                    .map_err(|e| ApiError::internal(format!("worker join error: {e}")))??;
-            } else {
-                return Err(err.into());
-            }
+        if let PreValidateOutcome::Cached(cached) = prevalidate_with_lazy_sync(
+            &state,
+            &req,
+            FederationEngine::pre_validate_mint,
+            FederationEngine::cached_mint_response,
+            |err| matches!(err, FedError::NotFound(_) | FedError::QuoteNotPaid(_)),
+        )
+        .await?
+        {
+            return Ok(Json(cached));
         }
 
-        let outcome = driver.execute_action(BftAction::Mint { req }).await?;
-        let BftActionOutcome::MintResponse(resp) = outcome else {
+        let req = Arc::try_unwrap(req).unwrap_or_else(|a| (*a).clone());
+        let BftActionOutcome::MintResponse(resp) =
+            driver.execute_action(BftAction::Mint { req }).await?
+        else {
             return Err(ApiError::internal("unexpected BFT outcome for Mint"));
         };
         return Ok(Json(resp));
     }
+
     let engine = Arc::clone(&state.engine);
-    let resp = tokio::task::spawn_blocking(move || engine.mint(req))
-        .await
-        .map_err(|e| ApiError::internal(format!("worker join error: {e}")))??;
-    Ok(Json(resp))
+    let req = Arc::try_unwrap(req).unwrap_or_else(|a| (*a).clone());
+    Ok(Json(spawn_blocking_api(move || engine.mint(req)).await?))
 }
 
 async fn handle_swap<R, V>(
@@ -717,39 +833,14 @@ where
     enforce_rate_limit(&state, connect_info, &headers, RateLimitClass::SwapOrMelt)?;
 
     // 1. Early size-cap & structural rejection BEFORE off-lock STARK verification or engine entry.
-    if req.nullifiers.len() < MIN_SWAP_INPUTS || req.nullifiers.len() > MAX_SWAP_INPUTS {
-        return Err(ApiError::bad_request(
-            codes::INVALID_REQUEST,
-            format!(
-                "nullifier count {} out of range {MIN_SWAP_INPUTS}..={MAX_SWAP_INPUTS}",
-                req.nullifiers.len()
-            ),
-        ));
-    }
-    if req.out_commitments.len() > MAX_SWAP_OUTPUTS {
-        return Err(ApiError::bad_request(
-            codes::INVALID_REQUEST,
-            format!(
-                "out_commitments count {} exceeds max {MAX_SWAP_OUTPUTS}",
-                req.out_commitments.len()
-            ),
-        ));
-    }
-    if req.in_lock_hashes.len() != req.nullifiers.len() {
-        return Err(ApiError::bad_request(
-            codes::INVALID_REQUEST,
-            "in_lock_hashes length must equal nullifiers length",
-        ));
-    }
+    validate_swap_melt_shape(&req.nullifiers, &req.out_commitments, &req.in_lock_hashes)?;
+    let req = Arc::new(req);
 
-    // Fast-path idempotency check BEFORE running expensive off-lock STARK verification
-    // (prevents retry DoS amplification and returns cached receipt immediately on identical retry).
-    let engine_cache = Arc::clone(&state.engine);
-    let req_for_cache = req.clone();
+    // Fast-path idempotency check BEFORE running expensive off-lock STARK verification.
+    let eng_cache = Arc::clone(&state.engine);
+    let req_cache = Arc::clone(&req);
     if let Some(cached) =
-        tokio::task::spawn_blocking(move || engine_cache.cached_swap_response(&req_for_cache))
-            .await
-            .map_err(|e| ApiError::internal(format!("worker join error: {e}")))??
+        spawn_blocking_api(move || eng_cache.cached_swap_response(&req_cache)).await?
     {
         return Ok(Json(cached));
     }
@@ -764,38 +855,17 @@ where
         ));
     }
 
-    // M1B: Cheap local DB pre-validation (tree active/not pruned, anchor root valid, nullifiers
-    // unspent) BEFORE running expensive off-lock STARK verification or BFT forwarding!
-    let eng_pre = Arc::clone(&state.engine);
-    let req_pre = req.clone();
-    let pre_res = tokio::task::spawn_blocking(move || eng_pre.pre_validate_swap(&req_pre))
-        .await
-        .map_err(|e| ApiError::internal(format!("worker join error: {e}")))?;
-    if let Err(err) = pre_res {
-        if let Some(driver) = &state.bft_driver {
-            if matches!(err, FedError::NotFound(_) | FedError::InvalidAnchorRoot(_))
-                && driver.maybe_lazy_sync(Duration::from_secs(1)).await > 0
-            {
-                let eng_re = Arc::clone(&state.engine);
-                let req_re = req.clone();
-                if let Some(cached) =
-                    tokio::task::spawn_blocking(move || eng_re.cached_swap_response(&req_re))
-                        .await
-                        .map_err(|e| ApiError::internal(format!("worker join error: {e}")))??
-                {
-                    return Ok(Json(cached));
-                }
-                let eng_re2 = Arc::clone(&state.engine);
-                let req_re2 = req.clone();
-                tokio::task::spawn_blocking(move || eng_re2.pre_validate_swap(&req_re2))
-                    .await
-                    .map_err(|e| ApiError::internal(format!("worker join error: {e}")))??;
-            } else {
-                return Err(err.into());
-            }
-        } else {
-            return Err(err.into());
-        }
+    // M1B: Cheap local DB pre-validation BEFORE off-lock STARK verification or BFT forwarding.
+    if let PreValidateOutcome::Cached(cached) = prevalidate_with_lazy_sync(
+        &state,
+        &req,
+        FederationEngine::pre_validate_swap,
+        FederationEngine::cached_swap_response,
+        |err| matches!(err, FedError::NotFound(_) | FedError::InvalidAnchorRoot(_)),
+    )
+    .await?
+    {
+        return Ok(Json(cached));
     }
 
     // 2. Parallel off-lock STARK pre-verification on blocking worker pool BEFORE calling `engine.swap`.
@@ -811,24 +881,20 @@ where
         fee: req.fee,
         bind_digest: req.bind_digest,
     };
-    let verifier = Arc::clone(&state.pre_verifier);
-    tokio::task::spawn_blocking(move || verifier.verify_swap_melt(&statement, &proof_bytes))
-        .await
-        .map_err(|e| ApiError::internal(format!("STARK pre-verify join error: {e}")))??;
+    pre_verify_stark(&state, statement, proof_bytes).await?;
 
     // 3. Submit pre-verified request into BFT FederationEngine (or v0.2 DistributedBftDriver).
+    let req = Arc::try_unwrap(req).unwrap_or_else(|a| (*a).clone());
     if let Some(driver) = &state.bft_driver {
-        let outcome = driver.execute_action(BftAction::Swap { req }).await?;
-        let BftActionOutcome::SwapResponse(resp) = outcome else {
+        let BftActionOutcome::SwapResponse(resp) =
+            driver.execute_action(BftAction::Swap { req }).await?
+        else {
             return Err(ApiError::internal("unexpected BFT outcome for Swap"));
         };
         return Ok(Json(resp));
     }
     let engine = Arc::clone(&state.engine);
-    let resp = tokio::task::spawn_blocking(move || engine.swap(req))
-        .await
-        .map_err(|e| ApiError::internal(format!("worker join error: {e}")))??;
-    Ok(Json(resp))
+    Ok(Json(spawn_blocking_api(move || engine.swap(req)).await?))
 }
 
 async fn handle_create_melt_quote<R, V>(
@@ -842,32 +908,10 @@ where
     V: StarkVerifier + 'static,
 {
     let client_ip = enforce_rate_limit(&state, connect_info, &headers, RateLimitClass::Quote)?;
-    let cap_reservation = if state.config.rate_limit.max_active_unpaid_melt_quotes_per_ip > 0 {
-        let eng_chk = Arc::clone(&state.engine);
-        let rl_chk = Arc::clone(&state.rate_limiter);
-        let res = tokio::task::spawn_blocking(move || {
-            let now_ts = eng_chk.info().map(|i| i.epoch_timestamp).unwrap_or(0);
-            rl_chk.reserve_melt_quote_slot(client_ip, |qid| match eng_chk.get_melt_quote(qid) {
-                Ok(q) => q.state == scruple_cash_core::MeltState::Unpaid && now_ts <= q.expiry_unix,
-                Err(_) => false,
-            })
-        })
-        .await
-        .map_err(|e| ApiError::internal(format!("worker join error: {e}")))?;
-        match res {
-            Ok(guard) => guard,
-            Err(cap) => {
-                return Err(ApiError::rate_limited(format!(
-                    "per-IP active unpaid melt quote limit reached ({cap}/{cap}) for {client_ip}; submit or wait for existing quotes to expire"
-                )));
-            }
-        }
-    } else {
-        None
-    };
+    let cap_reservation = reserve_quote_cap(&state, client_ip, false).await?;
     let quote = if let Some(driver) = &state.bft_driver {
-        let outcome = driver.execute_create_melt_quote(req).await?;
-        let BftActionOutcome::MeltQuote(quote) = outcome else {
+        let BftActionOutcome::MeltQuote(quote) = driver.execute_create_melt_quote(req).await?
+        else {
             return Err(ApiError::internal(
                 "unexpected BFT outcome for CreateMeltQuote",
             ));
@@ -875,9 +919,7 @@ where
         quote
     } else {
         let engine = Arc::clone(&state.engine);
-        tokio::task::spawn_blocking(move || engine.create_melt_quote(req))
-            .await
-            .map_err(|e| ApiError::internal(format!("worker join error: {e}")))??
+        spawn_blocking_api(move || engine.create_melt_quote(req)).await?
     };
     if let Some(guard) = cap_reservation {
         guard.commit(quote.quote_id.clone());
@@ -894,10 +936,9 @@ where
     V: StarkVerifier + 'static,
 {
     let engine = Arc::clone(&state.engine);
-    let quote = tokio::task::spawn_blocking(move || engine.get_melt_quote(&quote_id))
-        .await
-        .map_err(|e| ApiError::internal(format!("worker join error: {e}")))??;
-    Ok(Json(quote))
+    Ok(Json(
+        spawn_blocking_api(move || engine.get_melt_quote(&quote_id)).await?,
+    ))
 }
 
 async fn handle_melt<R, V>(
@@ -913,38 +954,14 @@ where
     enforce_rate_limit(&state, connect_info, &headers, RateLimitClass::SwapOrMelt)?;
 
     // 1. Early size-cap & structural check before touching engine state.
-    if req.nullifiers.len() < MIN_SWAP_INPUTS || req.nullifiers.len() > MAX_SWAP_INPUTS {
-        return Err(ApiError::bad_request(
-            codes::INVALID_REQUEST,
-            format!(
-                "nullifier count {} out of range {MIN_SWAP_INPUTS}..={MAX_SWAP_INPUTS}",
-                req.nullifiers.len()
-            ),
-        ));
-    }
-    if req.out_commitments.len() > MAX_SWAP_OUTPUTS {
-        return Err(ApiError::bad_request(
-            codes::INVALID_REQUEST,
-            format!(
-                "out_commitments count {} exceeds max {MAX_SWAP_OUTPUTS}",
-                req.out_commitments.len()
-            ),
-        ));
-    }
-    if req.in_lock_hashes.len() != req.nullifiers.len() {
-        return Err(ApiError::bad_request(
-            codes::INVALID_REQUEST,
-            "in_lock_hashes length must equal nullifiers length",
-        ));
-    }
+    validate_swap_melt_shape(&req.nullifiers, &req.out_commitments, &req.in_lock_hashes)?;
+    let req = Arc::new(req);
 
     // H4: Fast-path idempotency check BEFORE off-lock STARK pre-verify or proposing a BFT epoch!
-    let engine_cache = Arc::clone(&state.engine);
-    let req_for_cache = req.clone();
+    let eng_cache = Arc::clone(&state.engine);
+    let req_cache = Arc::clone(&req);
     if let Some(cached) =
-        tokio::task::spawn_blocking(move || engine_cache.cached_melt_response(&req_for_cache))
-            .await
-            .map_err(|e| ApiError::internal(format!("worker join error: {e}")))??
+        spawn_blocking_api(move || eng_cache.cached_melt_response(&req_cache)).await?
     {
         return Ok(Json(cached));
     }
@@ -953,41 +970,17 @@ where
         decode_and_cap_stark_proof(&req.stark_proof_b64, state.config.max_stark_proof_bytes)?;
 
     // 2. M1B: Cheap local DB pre-validation BEFORE STARK verification and BEFORE BFT forwarding!
-    //    NEVER forward missing or `!= Unpaid` melt quotes, expired quotes, invalid roots, or
-    //    spent/pending nullifiers to STARK verification or the BFT leader!
-    let eng_pre = Arc::clone(&state.engine);
-    let req_pre = req.clone();
-    let pre_res = tokio::task::spawn_blocking(move || eng_pre.pre_validate_melt(&req_pre))
-        .await
-        .map_err(|e| ApiError::internal(format!("worker join error: {e}")))?;
-    let quote = match pre_res {
-        Ok(q) => q,
-        Err(err) => {
-            if let Some(driver) = &state.bft_driver {
-                if matches!(err, FedError::NotFound(_) | FedError::InvalidAnchorRoot(_))
-                    && driver.maybe_lazy_sync(Duration::from_secs(1)).await > 0
-                {
-                    let eng_re = Arc::clone(&state.engine);
-                    let req_re = req.clone();
-                    if let Some(cached) =
-                        tokio::task::spawn_blocking(move || eng_re.cached_melt_response(&req_re))
-                            .await
-                            .map_err(|e| ApiError::internal(format!("worker join error: {e}")))??
-                    {
-                        return Ok(Json(cached));
-                    }
-                    let eng_re2 = Arc::clone(&state.engine);
-                    let req_re2 = req.clone();
-                    tokio::task::spawn_blocking(move || eng_re2.pre_validate_melt(&req_re2))
-                        .await
-                        .map_err(|e| ApiError::internal(format!("worker join error: {e}")))??
-                } else {
-                    return Err(err.into());
-                }
-            } else {
-                return Err(err.into());
-            }
-        }
+    let quote = match prevalidate_with_lazy_sync(
+        &state,
+        &req,
+        FederationEngine::pre_validate_melt,
+        FederationEngine::cached_melt_response,
+        |err| matches!(err, FedError::NotFound(_) | FedError::InvalidAnchorRoot(_)),
+    )
+    .await?
+    {
+        PreValidateOutcome::Ready(q) => q,
+        PreValidateOutcome::Cached(cached) => return Ok(Json(cached)),
     };
 
     let (addr_ver, addr_hash) = parse_bech32m_for_network(&quote.address, state.engine.network())
@@ -1030,24 +1023,20 @@ where
         fee: req.fee,
         bind_digest: req.bind_digest,
     };
-    let verifier = Arc::clone(&state.pre_verifier);
-    tokio::task::spawn_blocking(move || verifier.verify_swap_melt(&statement, &proof_bytes))
-        .await
-        .map_err(|e| ApiError::internal(format!("STARK pre-verify join error: {e}")))??;
+    pre_verify_stark(&state, statement, proof_bytes).await?;
 
     // 3. Commit via BFT FederationEngine (or v0.2 DistributedBftDriver).
+    let req = Arc::try_unwrap(req).unwrap_or_else(|a| (*a).clone());
     if let Some(driver) = &state.bft_driver {
-        let outcome = driver.execute_action(BftAction::Melt { req }).await?;
-        let BftActionOutcome::MeltResponse(resp) = outcome else {
+        let BftActionOutcome::MeltResponse(resp) =
+            driver.execute_action(BftAction::Melt { req }).await?
+        else {
             return Err(ApiError::internal("unexpected BFT outcome for Melt"));
         };
         return Ok(Json(resp));
     }
     let engine = Arc::clone(&state.engine);
-    let resp = tokio::task::spawn_blocking(move || engine.melt(req))
-        .await
-        .map_err(|e| ApiError::internal(format!("worker join error: {e}")))??;
-    Ok(Json(resp))
+    Ok(Json(spawn_blocking_api(move || engine.melt(req)).await?))
 }
 
 async fn handle_checkstate<R, V>(
@@ -1067,10 +1056,9 @@ where
         RateLimitClass::RestoreOrCheck,
     )?;
     let engine = Arc::clone(&state.engine);
-    let resp = tokio::task::spawn_blocking(move || engine.check_state(req))
-        .await
-        .map_err(|e| ApiError::internal(format!("worker join error: {e}")))??;
-    Ok(Json(resp))
+    Ok(Json(
+        spawn_blocking_api(move || engine.check_state(req)).await?,
+    ))
 }
 
 async fn handle_restore<R, V>(
@@ -1090,8 +1078,5 @@ where
         RateLimitClass::RestoreOrCheck,
     )?;
     let engine = Arc::clone(&state.engine);
-    let resp = tokio::task::spawn_blocking(move || engine.restore(req))
-        .await
-        .map_err(|e| ApiError::internal(format!("worker join error: {e}")))??;
-    Ok(Json(resp))
+    Ok(Json(spawn_blocking_api(move || engine.restore(req)).await?))
 }

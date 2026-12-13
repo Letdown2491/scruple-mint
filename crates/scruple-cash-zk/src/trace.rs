@@ -59,14 +59,21 @@ struct SlotConfig {
     pin_v_hi: Option<[u32; 8]>,
 }
 
-fn set_bits(trace: &mut TraceTable<BaseElement>, base_col: usize, row: usize, val: u32) {
-    for b in 0..32 {
-        let bit = if ((val >> b) & 1) == 1 {
-            BaseElement::ONE
-        } else {
-            BaseElement::ZERO
-        };
-        trace.set(base_col + b, row, bit);
+#[inline]
+fn fill_nz(slice: &mut [BaseElement], val: u64) {
+    if val != 0 {
+        slice.fill(BaseElement::new(val));
+    }
+}
+
+#[inline]
+fn set_bits(cols: &mut [Vec<BaseElement>], base_col: usize, row: usize, val: u32) {
+    // Columns are strictly zero-initialized and each bit cell is written at most once.
+    let mut bits = val;
+    while bits != 0 {
+        let b = bits.trailing_zeros() as usize;
+        cols[base_col + b][row] = BaseElement::ONE;
+        bits &= bits - 1;
     }
 }
 
@@ -500,9 +507,9 @@ pub fn build_swap_melt_trace(
         });
     }
 
-    // Populate a strictly zero-initialized Winterfell TraceTable row-by-row.
-    // (`TraceTable::new` allocates uninitialized memory; `TraceTable::init` avoids UB.)
-    let mut trace = TraceTable::init(vec![vec![BaseElement::ZERO; trace_len]; NUM_COLS]);
+    // Populate strictly zero-initialized column buffers directly using contiguous slice fills
+    // for slot-constant columns before wrapping in `TraceTable::init`.
+    let mut cols = vec![vec![BaseElement::ZERO; trace_len]; NUM_COLS];
     let mut in_sum_lo: u32 = 0;
     let mut in_sum_hi: u64 = 0;
     let mut out_sum_lo: u32 = 0;
@@ -510,9 +517,81 @@ pub fn build_swap_melt_trace(
     let (bias_lo, out_init_lo_add, out_init_hi_add) =
         sum_init_deltas(public_inputs.melt_amount, public_inputs.fee);
     let final_bind_acc = expected_bind_acc(&public_inputs.bind_digest);
+    cols[COL_BIND_ACC][1..].fill(final_bind_acc);
+
+    // Precompute (merkle_lvl - 27).inv() for lvl in 0..27 once instead of per slot.
+    let inv_lvl_m27: [BaseElement; 27] =
+        std::array::from_fn(|lvl| (BaseElement::new(lvl as u64) - BaseElement::new(27)).inv());
 
     for (slot_idx, sc) in slots.iter().enumerate() {
         let base_row = slot_idx * SLOT_LEN;
+        let end_row = base_row + SLOT_LEN;
+
+        // Fill all slot-constant columns once via contiguous slice fills (skipping zeros).
+        for (i, &mi) in sc.m.iter().enumerate() {
+            fill_nz(&mut cols[COL_M + i][base_row..end_row], u64::from(mi));
+        }
+        for (w, (&aw, &bw)) in sc.reg_a.iter().zip(sc.reg_b.iter()).enumerate() {
+            fill_nz(&mut cols[COL_A + w][base_row..end_row], u64::from(aw));
+            fill_nz(&mut cols[COL_B + w][base_row..end_row], u64::from(bw));
+        }
+        fill_nz(
+            &mut cols[COL_AMT_LO][base_row..end_row],
+            u64::from(sc.amt_lo),
+        );
+        fill_nz(
+            &mut cols[COL_AMT_HI][base_row..end_row],
+            u64::from(sc.amt_hi),
+        );
+        fill_nz(
+            &mut cols[COL_DIR_BIT][base_row..end_row],
+            u64::from(sc.dir_bit),
+        );
+        let s_col = match sc.kind {
+            SlotKind::NoteId => Some(COL_S_NOTEID),
+            SlotKind::Cm0 => Some(COL_S_CM0),
+            SlotKind::Cm1 => Some(COL_S_CM1),
+            SlotKind::Nf0 => Some(COL_S_NF0),
+            SlotKind::Nf1 => Some(COL_S_NF1),
+            SlotKind::Mleaf => Some(COL_S_MLEAF),
+            SlotKind::Mnode0 => Some(COL_S_MNODE0),
+            SlotKind::Mnode1 => Some(COL_S_MNODE1),
+            SlotKind::Out0 => Some(COL_S_OUT0),
+            SlotKind::Out1 => Some(COL_S_OUT1),
+            SlotKind::Idle => None,
+        };
+        if let Some(col) = s_col {
+            cols[col][base_row..end_row].fill(BaseElement::ONE);
+        }
+        fill_nz(
+            &mut cols[COL_MERKLE_LVL][base_row..end_row],
+            u64::from(sc.merkle_lvl),
+        );
+        fill_nz(
+            &mut cols[COL_NOTE_REM][base_row..end_row],
+            u64::from(sc.note_rem),
+        );
+        fill_nz(
+            &mut cols[COL_OUT_REM][base_row..end_row],
+            u64::from(sc.out_rem),
+        );
+        if sc.is_slot0 {
+            cols[COL_IS_SLOT0][base_row..end_row].fill(BaseElement::ONE);
+        }
+
+        // Sums are constant across steps 0..=234, updated at step 234, and constant across 235..256.
+        let sum_split = base_row + 235;
+        fill_nz(
+            &mut cols[COL_IN_SUM_LO][base_row..sum_split],
+            u64::from(in_sum_lo),
+        );
+        fill_nz(&mut cols[COL_IN_SUM_HI][base_row..sum_split], in_sum_hi);
+        fill_nz(
+            &mut cols[COL_OUT_SUM_LO][base_row..sum_split],
+            u64::from(out_sum_lo),
+        );
+        fill_nz(&mut cols[COL_OUT_SUM_HI][base_row..sum_split], out_sum_hi);
+
         let mut v = [
             sc.cv_in[0],
             sc.cv_in[1],
@@ -532,193 +611,168 @@ pub fn build_swap_melt_trace(
             sc.flags,
         ];
 
-        for step in 0..SLOT_LEN {
+        // Steps 0..224: BLAKE3 quarter-G rounds
+        for step in 0..224 {
             let row = base_row + step;
-
-            // Write current v[0..16], m[0..16], reg_a, reg_b
-            for (i, (&vi, &mi)) in v.iter().zip(sc.m.iter()).enumerate() {
-                trace.set(COL_V + i, row, BaseElement::new(u64::from(vi)));
-                trace.set(COL_M + i, row, BaseElement::new(u64::from(mi)));
+            for (i, &vi) in v.iter().enumerate() {
+                if vi != 0 {
+                    cols[COL_V + i][row] = BaseElement::new(u64::from(vi));
+                }
             }
-            for (w, (&aw, &bw)) in sc.reg_a.iter().zip(sc.reg_b.iter()).enumerate() {
-                trace.set(COL_A + w, row, BaseElement::new(u64::from(aw)));
-                trace.set(COL_B + w, row, BaseElement::new(u64::from(bw)));
+            let q = quarter_g_step(step);
+            let msg = q.msg_idx.map_or(0u64, |idx| u64::from(sc.m[idx]));
+            let sum = u64::from(v[q.x]) + u64::from(v[q.y]) + msg;
+            let a_new = sum as u32;
+            let carry = sum >> 32;
+            let vz_old = v[q.z];
+            let z_new = (vz_old ^ a_new).rotate_right(q.rot);
+
+            set_bits(&mut cols, COL_BITS_A, row, a_new);
+            set_bits(&mut cols, COL_BITS_Z, row, vz_old);
+            if carry != 0 {
+                cols[COL_AUX][row] = BaseElement::new(carry);
             }
 
-            // Write sums & scalars
-            trace.set(COL_IN_SUM_LO, row, BaseElement::new(u64::from(in_sum_lo)));
-            trace.set(COL_IN_SUM_HI, row, BaseElement::new(in_sum_hi));
-            trace.set(COL_OUT_SUM_LO, row, BaseElement::new(u64::from(out_sum_lo)));
-            trace.set(COL_OUT_SUM_HI, row, BaseElement::new(out_sum_hi));
-            trace.set(COL_AMT_LO, row, BaseElement::new(u64::from(sc.amt_lo)));
-            trace.set(COL_AMT_HI, row, BaseElement::new(u64::from(sc.amt_hi)));
-            trace.set(COL_DIR_BIT, row, BaseElement::new(u64::from(sc.dir_bit)));
-            trace.set(
-                COL_BIND_ACC,
-                row,
-                if row == 0 {
-                    BaseElement::ZERO
-                } else {
-                    final_bind_acc
-                },
-            );
+            v[q.x] = a_new;
+            v[q.z] = z_new;
+        }
 
-            // Write FSM columns
-            let s_col = match sc.kind {
-                SlotKind::NoteId => Some(COL_S_NOTEID),
-                SlotKind::Cm0 => Some(COL_S_CM0),
-                SlotKind::Cm1 => Some(COL_S_CM1),
-                SlotKind::Nf0 => Some(COL_S_NF0),
-                SlotKind::Nf1 => Some(COL_S_NF1),
-                SlotKind::Mleaf => Some(COL_S_MLEAF),
-                SlotKind::Mnode0 => Some(COL_S_MNODE0),
-                SlotKind::Mnode1 => Some(COL_S_MNODE1),
-                SlotKind::Out0 => Some(COL_S_OUT0),
-                SlotKind::Out1 => Some(COL_S_OUT1),
-                SlotKind::Idle => None,
-            };
-            if let Some(col) = s_col {
-                trace.set(col, row, BaseElement::ONE);
+        // Steps 224..232: BLAKE3 finalization XORs
+        for k in 0..8 {
+            let step = 224 + k;
+            let row = base_row + step;
+            for (i, &vi) in v.iter().enumerate() {
+                if vi != 0 {
+                    cols[COL_V + i][row] = BaseElement::new(u64::from(vi));
+                }
             }
-            trace.set(
-                COL_MERKLE_LVL,
-                row,
-                BaseElement::new(u64::from(sc.merkle_lvl)),
-            );
-            trace.set(COL_NOTE_REM, row, BaseElement::new(u64::from(sc.note_rem)));
-            trace.set(COL_OUT_REM, row, BaseElement::new(u64::from(sc.out_rem)));
-            trace.set(
-                COL_IS_SLOT0,
-                row,
-                if sc.is_slot0 {
-                    BaseElement::ONE
-                } else {
-                    BaseElement::ZERO
-                },
-            );
-
-            // Step-specific witness bits & state updates
-            if step < 224 {
-                let q = quarter_g_step(step);
-                let msg = q.msg_idx.map_or(0u64, |idx| u64::from(sc.m[idx]));
-                let sum = u64::from(v[q.x]) + u64::from(v[q.y]) + msg;
-                let a_new = sum as u32;
-                let carry = sum >> 32;
-                let vz_old = v[q.z];
-                let z_new = (vz_old ^ a_new).rotate_right(q.rot);
-
-                set_bits(&mut trace, COL_BITS_A, row, a_new);
-                set_bits(&mut trace, COL_BITS_Z, row, vz_old);
-                trace.set(COL_AUX, row, BaseElement::new(carry));
-
-                v[q.x] = a_new;
-                v[q.z] = z_new;
-            } else if step < 232 {
-                let k = step - 224;
-                let lo = v[k];
-                let hi = v[k + 8];
-                set_bits(&mut trace, COL_BITS_A, row, lo);
-                set_bits(&mut trace, COL_BITS_Z, row, hi);
-                v[k] = lo ^ hi;
-                // On step 231 -> 232, populate v[8..16] with pinned in_lock_hashes if applicable
-                if step == 231 {
-                    if let Some(pin) = sc.pin_v_hi {
-                        v[8..16].copy_from_slice(&pin);
-                    }
-                }
-            } else if step == 233 {
-                if matches!(sc.kind, SlotKind::Cm0 | SlotKind::Out0) {
-                    set_bits(&mut trace, COL_BITS_A, row, sc.amt_lo);
-                    set_bits(&mut trace, COL_BITS_Z, row, sc.amt_hi);
-                    let full_amt = BaseElement::new(u64::from(sc.amt_lo))
-                        + BaseElement::new(1u64 << 32) * BaseElement::new(u64::from(sc.amt_hi));
-                    trace.set(COL_AUX, row, full_amt.inv());
-                }
-            } else if step == 234 {
-                if sc.is_slot0 {
-                    in_sum_lo += bias_lo;
-                    in_sum_hi += 2;
-                    out_sum_lo += out_init_lo_add;
-                    out_sum_hi += out_init_hi_add;
-                } else {
-                    match sc.kind {
-                        SlotKind::Cm0 => {
-                            let s = u64::from(in_sum_lo) + u64::from(sc.amt_lo);
-                            let next_lo = s as u32;
-                            let carry = s >> 32;
-                            set_bits(&mut trace, COL_BITS_A, row, next_lo);
-                            trace.set(COL_AUX, row, BaseElement::new(carry));
-                            in_sum_lo = next_lo;
-                            in_sum_hi += u64::from(sc.amt_hi) + carry;
-                        }
-                        SlotKind::Out0 => {
-                            let s = u64::from(out_sum_lo) + u64::from(sc.amt_lo);
-                            let next_lo = s as u32;
-                            let carry = s >> 32;
-                            set_bits(&mut trace, COL_BITS_A, row, next_lo);
-                            trace.set(COL_AUX, row, BaseElement::new(carry));
-                            out_sum_lo = next_lo;
-                            out_sum_hi += u64::from(sc.amt_hi) + carry;
-                        }
-                        _ => {}
-                    }
-                }
-            } else if (235..=250).contains(&step) {
-                let k = step - 235;
-                let (src_a, src_z) =
-                    pack_sources_for_slot(sc, k, &v, cm_in_w13, cm_out_w13, nf_w13);
-                if let Some((a, z)) = src_a.zip(src_z) {
-                    set_bits(&mut trace, COL_BITS_A, row, a);
-                    set_bits(&mut trace, COL_BITS_Z, row, z);
-                }
-            } else if step == 254 || step == 255 {
-                // out_rem bits (for both 254 & 255)
-                let b3 = sc.out_rem & 1;
-                let b4 = (sc.out_rem >> 1) & 1;
-                let b5 = (sc.out_rem >> 2) & 1;
-                let no_out_lo = (1 - b3) * (1 - b4);
-                let no_out = no_out_lo * (1 - b5);
-                trace.set(COL_BITS_A + 3, row, BaseElement::new(u64::from(b3)));
-                trace.set(COL_BITS_A + 4, row, BaseElement::new(u64::from(b4)));
-                trace.set(COL_BITS_A + 5, row, BaseElement::new(u64::from(b5)));
-                trace.set(COL_BITS_Z + 1, row, BaseElement::new(u64::from(no_out_lo)));
-                trace.set(COL_BITS_Z + 2, row, BaseElement::new(u64::from(no_out)));
-
-                if step == 255 {
-                    let is_lvl27 = if sc.merkle_lvl == 27 { 1u32 } else { 0u32 };
-                    let aux_val = if sc.merkle_lvl == 27 {
-                        BaseElement::ZERO
-                    } else {
-                        (BaseElement::new(u64::from(sc.merkle_lvl)) - BaseElement::new(27)).inv()
-                    };
-                    let b1 = sc.note_rem & 1;
-                    let b2 = (sc.note_rem >> 1) & 1;
-                    let no_in = (1 - b1) * (1 - b2);
-                    let s_mnode1 = if sc.kind == SlotKind::Mnode1 {
-                        1u32
-                    } else {
-                        0u32
-                    };
-                    let exit_mnode = s_mnode1 * is_lvl27;
-                    let exit_to_out = exit_mnode * no_in;
-
-                    trace.set(COL_BITS_A, row, BaseElement::new(u64::from(is_lvl27)));
-                    trace.set(COL_BITS_A + 1, row, BaseElement::new(u64::from(b1)));
-                    trace.set(COL_BITS_A + 2, row, BaseElement::new(u64::from(b2)));
-                    trace.set(COL_BITS_Z, row, BaseElement::new(u64::from(no_in)));
-                    trace.set(COL_BITS_Z + 3, row, BaseElement::new(u64::from(exit_mnode)));
-                    trace.set(
-                        COL_BITS_Z + 4,
-                        row,
-                        BaseElement::new(u64::from(exit_to_out)),
-                    );
-                    trace.set(COL_AUX, row, aux_val);
+            let lo = v[k];
+            let hi = v[k + 8];
+            set_bits(&mut cols, COL_BITS_A, row, lo);
+            set_bits(&mut cols, COL_BITS_Z, row, hi);
+            v[k] = lo ^ hi;
+            // On step 231 -> 232, populate v[8..16] with pinned in_lock_hashes if applicable
+            if step == 231 {
+                if let Some(pin) = sc.pin_v_hi {
+                    v[8..16].copy_from_slice(&pin);
                 }
             }
         }
+
+        // Steps 232..256: v[0..16] is constant for the remainder of the slot
+        for (i, &vi) in v.iter().enumerate() {
+            fill_nz(&mut cols[COL_V + i][base_row + 232..end_row], u64::from(vi));
+        }
+
+        // Step 233: strict 62-bit non-zero amount checks
+        if matches!(sc.kind, SlotKind::Cm0 | SlotKind::Out0) {
+            let row = base_row + 233;
+            set_bits(&mut cols, COL_BITS_A, row, sc.amt_lo);
+            set_bits(&mut cols, COL_BITS_Z, row, sc.amt_hi);
+            let full_amt = BaseElement::new(u64::from(sc.amt_lo))
+                + BaseElement::new(1u64 << 32) * BaseElement::new(u64::from(sc.amt_hi));
+            cols[COL_AUX][row] = full_amt.inv();
+        }
+
+        // Step 234: exact 64-bit limb sum accumulation
+        {
+            let row = base_row + 234;
+            if sc.is_slot0 {
+                in_sum_lo += bias_lo;
+                in_sum_hi += 2;
+                out_sum_lo += out_init_lo_add;
+                out_sum_hi += out_init_hi_add;
+            } else {
+                match sc.kind {
+                    SlotKind::Cm0 => {
+                        let s = u64::from(in_sum_lo) + u64::from(sc.amt_lo);
+                        let next_lo = s as u32;
+                        let carry = s >> 32;
+                        set_bits(&mut cols, COL_BITS_A, row, next_lo);
+                        if carry != 0 {
+                            cols[COL_AUX][row] = BaseElement::new(carry);
+                        }
+                        in_sum_lo = next_lo;
+                        in_sum_hi += u64::from(sc.amt_hi) + carry;
+                    }
+                    SlotKind::Out0 => {
+                        let s = u64::from(out_sum_lo) + u64::from(sc.amt_lo);
+                        let next_lo = s as u32;
+                        let carry = s >> 32;
+                        set_bits(&mut cols, COL_BITS_A, row, next_lo);
+                        if carry != 0 {
+                            cols[COL_AUX][row] = BaseElement::new(carry);
+                        }
+                        out_sum_lo = next_lo;
+                        out_sum_hi += u64::from(sc.amt_hi) + carry;
+                    }
+                    _ => {}
+                }
+            }
+            fill_nz(
+                &mut cols[COL_IN_SUM_LO][sum_split..end_row],
+                u64::from(in_sum_lo),
+            );
+            fill_nz(&mut cols[COL_IN_SUM_HI][sum_split..end_row], in_sum_hi);
+            fill_nz(
+                &mut cols[COL_OUT_SUM_LO][sum_split..end_row],
+                u64::from(out_sum_lo),
+            );
+            fill_nz(&mut cols[COL_OUT_SUM_HI][sum_split..end_row], out_sum_hi);
+        }
+
+        // Steps 235..=250: message block m[k] bit packing witnesses
+        for k in 0..16 {
+            if let Some((a, z)) = pack_sources_for_slot(sc, k, &v, cm_in_w13, cm_out_w13, nf_w13) {
+                let row = base_row + 235 + k;
+                set_bits(&mut cols, COL_BITS_A, row, a);
+                set_bits(&mut cols, COL_BITS_Z, row, z);
+            }
+        }
+
+        // Steps 254 & 255: FSM helper bit gadgets
+        let b3 = sc.out_rem & 1;
+        let b4 = (sc.out_rem >> 1) & 1;
+        let b5 = (sc.out_rem >> 2) & 1;
+        let no_out_lo = (1 - b3) * (1 - b4);
+        let no_out = no_out_lo * (1 - b5);
+        for row in [base_row + 254, base_row + 255] {
+            cols[COL_BITS_A + 3][row] = BaseElement::new(u64::from(b3));
+            cols[COL_BITS_A + 4][row] = BaseElement::new(u64::from(b4));
+            cols[COL_BITS_A + 5][row] = BaseElement::new(u64::from(b5));
+            cols[COL_BITS_Z + 1][row] = BaseElement::new(u64::from(no_out_lo));
+            cols[COL_BITS_Z + 2][row] = BaseElement::new(u64::from(no_out));
+        }
+        {
+            let row = base_row + 255;
+            let is_lvl27 = if sc.merkle_lvl == 27 { 1u32 } else { 0u32 };
+            let aux_val = if sc.merkle_lvl == 27 {
+                BaseElement::ZERO
+            } else {
+                inv_lvl_m27[sc.merkle_lvl as usize]
+            };
+            let b1 = sc.note_rem & 1;
+            let b2 = (sc.note_rem >> 1) & 1;
+            let no_in = (1 - b1) * (1 - b2);
+            let s_mnode1 = if sc.kind == SlotKind::Mnode1 {
+                1u32
+            } else {
+                0u32
+            };
+            let exit_mnode = s_mnode1 * is_lvl27;
+            let exit_to_out = exit_mnode * no_in;
+
+            cols[COL_BITS_A][row] = BaseElement::new(u64::from(is_lvl27));
+            cols[COL_BITS_A + 1][row] = BaseElement::new(u64::from(b1));
+            cols[COL_BITS_A + 2][row] = BaseElement::new(u64::from(b2));
+            cols[COL_BITS_Z][row] = BaseElement::new(u64::from(no_in));
+            cols[COL_BITS_Z + 3][row] = BaseElement::new(u64::from(exit_mnode));
+            cols[COL_BITS_Z + 4][row] = BaseElement::new(u64::from(exit_to_out));
+            cols[COL_AUX][row] = aux_val;
+        }
     }
 
-    Ok(trace)
+    Ok(TraceTable::init(cols))
 }
 
 fn pack_sources_for_slot(
@@ -728,13 +782,13 @@ fn pack_sources_for_slot(
     cm_in_w13: u32,
     cm_out_w13: u32,
     nf_w13: u32,
-) -> (Option<u32>, Option<u32>) {
+) -> Option<(u32, u32)> {
     let (left, right) = if sc.dir_bit == 0 {
         (sc.reg_a, sc.reg_b)
     } else {
         (sc.reg_b, sc.reg_a)
     };
-    let pair = match sc.kind {
+    match sc.kind {
         SlotKind::NoteId => match k {
             5 => Some((NOTE_ID_WORD5_LO24 << 8, sc.reg_a[0])),
             6..=12 => Some((sc.reg_a[k - 6], sc.reg_a[k - 5])),
@@ -800,9 +854,5 @@ fn pack_sources_for_slot(
             _ => unreachable!(),
         },
         SlotKind::Idle => None,
-    };
-    match pair {
-        Some((a, z)) => (Some(a), Some(z)),
-        None => (None, None),
     }
 }

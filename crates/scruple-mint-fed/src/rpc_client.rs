@@ -2,6 +2,7 @@
 //! bit-for-bit, plus a full in-memory `MockScrupleL1Rpc` simulator supporting deposits, block mining,
 //! mempool eviction, L1 reorgs, FSS-RBF `bump_tx`, and `dsproofs` double-spend injection.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{Read, Write};
@@ -10,6 +11,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
 use scruple_cash_core::{blake3_domain, Hash32, Network, DUST_FLOOR, MAX_STANDARD_TX_OUTPUTS};
@@ -17,11 +19,10 @@ use scruple_cash_core::{blake3_domain, Hash32, Network, DUST_FLOOR, MAX_STANDARD
 use crate::error::{FedError, FedResult};
 use crate::l1_tx::{rbf_shrink_sighash, OutPoint, Output, Transaction, TxBump, Utxo};
 
-#[derive(Debug, Serialize, Deserialize)]
-struct RpcRequest {
-    method: String,
-    #[serde(default)]
-    params: serde_json::Value,
+#[derive(Debug, Serialize)]
+struct RpcRequest<'a> {
+    method: &'a str,
+    params: &'a serde_json::Value,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -341,6 +342,15 @@ impl HttpScrupleL1Rpc {
         }
     }
 
+    fn call_typed<T: DeserializeOwned>(
+        &self,
+        method: &str,
+        params: serde_json::Value,
+    ) -> FedResult<T> {
+        let val = self.call(method, params)?;
+        serde_json::from_value(val).map_err(|e| FedError::Rpc(format!("decode {method}: {e}")))
+    }
+
     fn call_once(
         &self,
         method: &str,
@@ -382,25 +392,25 @@ impl HttpScrupleL1Rpc {
             .set_write_timeout(Some(Duration::from_secs(10)))
             .map_err(|e| (None, FedError::Rpc(e.to_string())))?;
 
-        let req = RpcRequest {
-            method: method.to_string(),
-            params: params.clone(),
-        };
-        let body = serde_json::to_string(&req).map_err(|e| (None, FedError::Rpc(e.to_string())))?;
-        let auth_line = match cookie {
-            Some(c) => format!("X-Scruple-Cookie: {}\r\n", c.trim()),
-            None => String::new(),
-        };
-        let http = format!(
-            "POST / HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\n{auth_line}Content-Length: {}\r\nConnection: close\r\n\r\n{}",
-            body.len(),
-            body
-        );
-        stream
-            .write_all(http.as_bytes())
+        let body = serde_json::to_vec(&RpcRequest { method, params })
             .map_err(|e| (None, FedError::Rpc(e.to_string())))?;
+        let mut req_buf = Vec::with_capacity(192 + body.len());
+        let _ = write!(
+            req_buf,
+            "POST / HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\n"
+        );
+        if let Some(c) = cookie {
+            let _ = write!(req_buf, "X-Scruple-Cookie: {}\r\n", c.trim());
+        }
+        let _ = write!(
+            req_buf,
+            "Content-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        );
+        req_buf.extend_from_slice(&body);
         stream
-            .flush()
+            .write_all(&req_buf)
+            .and_then(|()| stream.flush())
             .map_err(|e| (None, FedError::Rpc(e.to_string())))?;
 
         let mut raw_bytes = Vec::new();
@@ -436,20 +446,20 @@ impl HttpScrupleL1Rpc {
                 .unwrap_or(false)
         });
 
-        let decoded_body = if is_chunked {
-            decode_chunked_body(raw_body).map_err(|e| (Some(status_code), e))?
+        let decoded_body: Cow<'_, [u8]> = if is_chunked {
+            Cow::Owned(decode_chunked_body(raw_body).map_err(|e| (Some(status_code), e))?)
         } else {
-            raw_body.to_vec()
+            Cow::Borrowed(raw_body)
         };
 
         if !(200..=299).contains(&status_code) {
             let preview = String::from_utf8_lossy(&decoded_body);
             let trimmed = preview.trim();
-            let snippet = if trimmed.len() > 256 {
-                &trimmed[..256]
-            } else {
-                trimmed
-            };
+            let snippet = trimmed
+                .char_indices()
+                .nth(256)
+                .map(|(idx, _)| &trimmed[..idx])
+                .unwrap_or(trimmed);
             return Err((
                 Some(status_code),
                 FedError::Rpc(format!("HTTP {status_code} ({status_line}): {snippet}")),
@@ -510,8 +520,7 @@ fn decode_chunked_body(mut input: &[u8]) -> FedResult<Vec<u8>> {
 
 impl ScrupleL1Rpc for HttpScrupleL1Rpc {
     fn info(&self) -> FedResult<ChainInfo> {
-        let val = self.call("info", serde_json::json!({}))?;
-        serde_json::from_value(val).map_err(|e| FedError::Rpc(format!("decode info: {e}")))
+        self.call_typed("info", serde_json::json!({}))
     }
 
     fn utxos(&self, addr_hashes: &[Hash32]) -> FedResult<Vec<SpendableUtxo>> {
@@ -519,8 +528,7 @@ impl ScrupleL1Rpc for HttpScrupleL1Rpc {
             return Ok(Vec::new());
         }
         let hexes: Vec<String> = addr_hashes.iter().map(hex::encode).collect();
-        let val = self.call("utxos", serde_json::json!({ "addr_hashes": hexes }))?;
-        serde_json::from_value(val).map_err(|e| FedError::Rpc(format!("decode utxos: {e}")))
+        self.call_typed("utxos", serde_json::json!({ "addr_hashes": hexes }))
     }
 
     fn address_history(
@@ -534,7 +542,7 @@ impl ScrupleL1Rpc for HttpScrupleL1Rpc {
             return Ok(Vec::new());
         }
         let hexes: Vec<String> = addr_hashes.iter().map(hex::encode).collect();
-        let val = self.call(
+        self.call_typed(
             "address_history",
             serde_json::json!({
                 "addr_hashes": hexes,
@@ -542,23 +550,16 @@ impl ScrupleL1Rpc for HttpScrupleL1Rpc {
                 "limit": limit,
                 "offset": offset,
             }),
-        )?;
-        serde_json::from_value(val)
-            .map_err(|e| FedError::Rpc(format!("decode address_history: {e}")))
+        )
     }
 
     fn mempool(&self) -> FedResult<MempoolInfo> {
-        let val = self.call("mempool", serde_json::json!({}))?;
-        serde_json::from_value(val).map_err(|e| FedError::Rpc(format!("decode mempool: {e}")))
+        self.call_typed("mempool", serde_json::json!({}))
     }
 
     fn get_tx(&self, txid: &Hash32) -> FedResult<Option<TxInfo>> {
-        match self.call("get_tx", serde_json::json!({ "txid": hex::encode(txid) })) {
-            Ok(val) => {
-                let info: TxInfo = serde_json::from_value(val)
-                    .map_err(|e| FedError::Rpc(format!("decode get_tx: {e}")))?;
-                Ok(Some(info))
-            }
+        match self.call_typed("get_tx", serde_json::json!({ "txid": hex::encode(txid) })) {
+            Ok(info) => Ok(Some(info)),
             Err(FedError::Rpc(msg))
                 if msg.contains("not found") || msg.contains("transaction not found") =>
             {
@@ -569,29 +570,26 @@ impl ScrupleL1Rpc for HttpScrupleL1Rpc {
     }
 
     fn dsproofs(&self) -> FedResult<Vec<DsProofEntry>> {
-        let val = self.call("dsproofs", serde_json::json!({}))?;
-        serde_json::from_value(val).map_err(|e| FedError::Rpc(format!("decode dsproofs: {e}")))
+        self.call_typed("dsproofs", serde_json::json!({}))
     }
 
     fn submit_tx(&self, tx: &Transaction, fast_fluff: bool) -> FedResult<SubmitTxResult> {
-        let val = self.call(
+        self.call_typed(
             "submit_tx",
             serde_json::json!({
                 "tx_hex": hex::encode(tx.to_bytes()),
                 "fast_fluff": fast_fluff,
             }),
-        )?;
-        serde_json::from_value(val).map_err(|e| FedError::Rpc(format!("decode submit_tx: {e}")))
+        )
     }
 
     fn bump_tx(&self, bump: &TxBump) -> FedResult<BumpTxResult> {
-        let val = self.call(
+        self.call_typed(
             "bump_tx",
             serde_json::json!({
                 "bump_hex": hex::encode(bump.to_bytes()),
             }),
-        )?;
-        serde_json::from_value(val).map_err(|e| FedError::Rpc(format!("decode bump_tx: {e}")))
+        )
     }
 }
 
@@ -717,8 +715,7 @@ impl MockChainState {
             )));
         }
 
-        let spent_utxos: Vec<Utxo> = spent.iter().map(|(_, u)| u.clone()).collect();
-        let sh = tx.sighash(&spent_utxos)?;
+        let sh = tx.sighash_iter(spent.iter().map(|(_, u)| u))?;
         let mut auth_addrs = Vec::with_capacity(tx.auth.len());
         for a in &tx.auth {
             a.validate_structure()?;
@@ -739,6 +736,51 @@ impl MockChainState {
         Ok((total_in - total_out, spent))
     }
 
+    fn insert_tx_utxos(
+        utxos: &mut BTreeMap<OutPoint, Utxo>,
+        height: u64,
+        tx_index: u32,
+        tx: &Transaction,
+        txid: Hash32,
+        is_coinbase: bool,
+    ) {
+        for (out_idx, out) in tx.outputs.iter().enumerate() {
+            utxos.insert(
+                OutPoint {
+                    height,
+                    tx_index,
+                    out_index: out_idx as u32,
+                },
+                Utxo {
+                    txid,
+                    output: out.clone(),
+                    is_coinbase,
+                },
+            );
+        }
+    }
+
+    fn push_mock_block(&mut self, txs: Vec<MockConfirmedTx>, is_reorg: bool) -> u64 {
+        let h = self.height() + 1;
+        let ts = self.next_timestamp;
+        self.next_timestamp += 300;
+        let hash = if is_reorg {
+            let mut seed = [0u8; 16];
+            seed[..8].copy_from_slice(&h.to_le_bytes());
+            seed[8..].copy_from_slice(&ts.to_le_bytes());
+            blake3_domain(b"mock-reorg-block", &seed)
+        } else {
+            blake3_domain(b"mock-block", &h.to_le_bytes())
+        };
+        self.blocks.push(MockBlock {
+            height: h,
+            hash,
+            timestamp: ts,
+            txs,
+        });
+        h
+    }
+
     fn rebuild_utxos_from_blocks(&mut self) {
         self.utxos.clear();
         for blk in &self.blocks {
@@ -746,24 +788,79 @@ impl MockChainState {
                 for (op, _) in &ctx.spent_utxos {
                     self.utxos.remove(op);
                 }
-                let txid = ctx.tx.txid();
-                for (out_idx, out) in ctx.tx.outputs.iter().enumerate() {
-                    self.utxos.insert(
-                        OutPoint {
-                            height: blk.height,
-                            tx_index: ctx.tx_index,
-                            out_index: out_idx as u32,
-                        },
-                        Utxo {
-                            txid,
-                            output: out.clone(),
-                            is_coinbase: ctx.tx.is_coinbase(),
-                        },
-                    );
-                }
+                Self::insert_tx_utxos(
+                    &mut self.utxos,
+                    blk.height,
+                    ctx.tx_index,
+                    &ctx.tx,
+                    ctx.tx.txid(),
+                    ctx.tx.is_coinbase(),
+                );
             }
         }
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_history_entry(
+    addr_set: &BTreeSet<Hash32>,
+    txid: Hash32,
+    tx: &Transaction,
+    fee: u64,
+    spent_utxos: &[(OutPoint, Utxo)],
+    block_height: Option<u64>,
+    timestamp: Option<u64>,
+    confirmations: u64,
+    coinbase: bool,
+) -> Option<AddressHistoryEntry> {
+    let mut wallet_outputs = Vec::new();
+    let mut external_outputs = Vec::new();
+    let mut net: i64 = 0;
+    for (idx, out) in tx.outputs.iter().enumerate() {
+        let ho = HistoryOutput {
+            out_index: idx as u32,
+            addr_hash: hex::encode(out.addr_hash),
+            amount: out.amount,
+        };
+        if addr_set.contains(&out.addr_hash) {
+            net += out.amount as i64;
+            wallet_outputs.push(ho);
+        } else {
+            external_outputs.push(ho);
+        }
+    }
+    let mut wallet_inputs = Vec::new();
+    for (op, u) in spent_utxos {
+        if addr_set.contains(&u.output.addr_hash) {
+            net -= u.output.amount as i64;
+            wallet_inputs.push(HistoryInput {
+                outpoint: *op,
+                addr_hash: hex::encode(u.output.addr_hash),
+                amount: u.output.amount,
+            });
+        }
+    }
+    if wallet_outputs.is_empty() && wallet_inputs.is_empty() {
+        return None;
+    }
+    Some(AddressHistoryEntry {
+        txid: hex::encode(txid),
+        direction: if net >= 0 {
+            "receive".into()
+        } else {
+            "send".into()
+        },
+        amount: net,
+        fee,
+        block_height,
+        timestamp,
+        confirmations,
+        coinbase,
+        wallet_outputs,
+        wallet_inputs,
+        external_outputs,
+        raw_hex: hex::encode(tx.to_bytes()),
+    })
 }
 
 /// Thread-safe in-memory Scruple L1 node simulator for deterministic testing.
@@ -783,16 +880,7 @@ impl MockScrupleL1Rpc {
     pub fn mine_empty_blocks(&self, count: u64) {
         let mut st = self.state.lock().unwrap();
         for _ in 0..count {
-            let h = st.height() + 1;
-            let ts = st.next_timestamp;
-            st.next_timestamp += 300;
-            let hash = blake3_domain(b"mock-block", &h.to_le_bytes());
-            st.blocks.push(MockBlock {
-                height: h,
-                hash,
-                timestamp: ts,
-                txs: Vec::new(),
-            });
+            st.push_mock_block(Vec::new(), false);
         }
     }
 
@@ -800,8 +888,6 @@ impl MockScrupleL1Rpc {
     pub fn mine_mempool_block(&self) -> u64 {
         let mut st = self.state.lock().unwrap();
         let h = st.height() + 1;
-        let ts = st.next_timestamp;
-        st.next_timestamp += 300;
         let entries: Vec<MockMempoolEntry> = st.mempool.values().cloned().collect();
         let mut confirmed = Vec::new();
         let mut tx_index = 1u32;
@@ -814,20 +900,7 @@ impl MockScrupleL1Rpc {
                 st.utxos.remove(op);
             }
             let txid = entry.tx.txid();
-            for (out_idx, out) in entry.tx.outputs.iter().enumerate() {
-                st.utxos.insert(
-                    OutPoint {
-                        height: h,
-                        tx_index,
-                        out_index: out_idx as u32,
-                    },
-                    Utxo {
-                        txid,
-                        output: out.clone(),
-                        is_coinbase: false,
-                    },
-                );
-            }
+            MockChainState::insert_tx_utxos(&mut st.utxos, h, tx_index, &entry.tx, txid, false);
             confirmed.push(MockConfirmedTx {
                 tx: entry.tx,
                 tx_index,
@@ -839,22 +912,13 @@ impl MockScrupleL1Rpc {
         for c in &confirmed {
             st.mempool.remove(&c.tx.txid());
         }
-        let hash = blake3_domain(b"mock-block", &h.to_le_bytes());
-        st.blocks.push(MockBlock {
-            height: h,
-            hash,
-            timestamp: ts,
-            txs: confirmed,
-        });
-        h
+        st.push_mock_block(confirmed, false)
     }
 
     /// Inject a confirmed funding/deposit transaction paying `outputs` and return `(txid, height)`.
     pub fn credit_confirmed_outputs(&self, outputs: Vec<Output>) -> (Hash32, u64) {
         let mut st = self.state.lock().unwrap();
         let h = st.height() + 1;
-        let ts = st.next_timestamp;
-        st.next_timestamp += 300;
         let mut sorted = outputs;
         sorted.sort();
         let tx = Transaction {
@@ -864,32 +928,16 @@ impl MockScrupleL1Rpc {
             auth: Vec::new(),
         };
         let txid = tx.txid();
-        for (out_idx, out) in tx.outputs.iter().enumerate() {
-            st.utxos.insert(
-                OutPoint {
-                    height: h,
-                    tx_index: 0,
-                    out_index: out_idx as u32,
-                },
-                Utxo {
-                    txid,
-                    output: out.clone(),
-                    is_coinbase: false,
-                },
-            );
-        }
-        let hash = blake3_domain(b"mock-block", &h.to_le_bytes());
-        st.blocks.push(MockBlock {
-            height: h,
-            hash,
-            timestamp: ts,
-            txs: vec![MockConfirmedTx {
+        MockChainState::insert_tx_utxos(&mut st.utxos, h, 0, &tx, txid, false);
+        st.push_mock_block(
+            vec![MockConfirmedTx {
                 tx,
                 tx_index: 0,
                 fee: 0,
                 spent_utxos: Vec::new(),
             }],
-        });
+            false,
+        );
         (txid, h)
     }
 
@@ -934,19 +982,7 @@ impl MockScrupleL1Rpc {
         st.blocks.truncate(keep);
         st.rebuild_utxos_from_blocks();
         for _ in 0..replacement_empty_blocks {
-            let h = st.height() + 1;
-            let ts = st.next_timestamp;
-            st.next_timestamp += 300;
-            let mut seed = Vec::with_capacity(16);
-            seed.extend_from_slice(&h.to_le_bytes());
-            seed.extend_from_slice(&ts.to_le_bytes());
-            let hash = blake3_domain(b"mock-reorg-block", &seed);
-            st.blocks.push(MockBlock {
-                height: h,
-                hash,
-                timestamp: ts,
-                txs: Vec::new(),
-            });
+            st.push_mock_block(Vec::new(), true);
         }
     }
 
@@ -1029,53 +1065,19 @@ impl ScrupleL1Rpc for MockScrupleL1Rpc {
         let mut entries = Vec::new();
 
         if include_mempool {
-            for (txid, e) in &st.mempool {
-                let mut wallet_outputs = Vec::new();
-                let mut external_outputs = Vec::new();
-                let mut net: i64 = 0;
-                for (idx, out) in e.tx.outputs.iter().enumerate() {
-                    let ho = HistoryOutput {
-                        out_index: idx as u32,
-                        addr_hash: hex::encode(out.addr_hash),
-                        amount: out.amount,
-                    };
-                    if set.contains(&out.addr_hash) {
-                        net += out.amount as i64;
-                        wallet_outputs.push(ho);
-                    } else {
-                        external_outputs.push(ho);
-                    }
-                }
-                let mut wallet_inputs = Vec::new();
-                for (op, u) in &e.spent_utxos {
-                    if set.contains(&u.output.addr_hash) {
-                        net -= u.output.amount as i64;
-                        wallet_inputs.push(HistoryInput {
-                            outpoint: *op,
-                            addr_hash: hex::encode(u.output.addr_hash),
-                            amount: u.output.amount,
-                        });
-                    }
-                }
-                if !wallet_outputs.is_empty() || !wallet_inputs.is_empty() {
-                    entries.push(AddressHistoryEntry {
-                        txid: hex::encode(txid),
-                        direction: if net >= 0 {
-                            "receive".into()
-                        } else {
-                            "send".into()
-                        },
-                        amount: net,
-                        fee: e.fee,
-                        block_height: None,
-                        timestamp: None,
-                        confirmations: 0,
-                        coinbase: false,
-                        wallet_outputs,
-                        wallet_inputs,
-                        external_outputs,
-                        raw_hex: hex::encode(e.tx.to_bytes()),
-                    });
+            for (&txid, e) in &st.mempool {
+                if let Some(entry) = build_history_entry(
+                    &set,
+                    txid,
+                    &e.tx,
+                    e.fee,
+                    &e.spent_utxos,
+                    None,
+                    None,
+                    0,
+                    false,
+                ) {
+                    entries.push(entry);
                 }
             }
         }
@@ -1083,52 +1085,18 @@ impl ScrupleL1Rpc for MockScrupleL1Rpc {
         for blk in st.blocks.iter().rev() {
             let confs = tip_height.saturating_sub(blk.height) + 1;
             for ctx in &blk.txs {
-                let mut wallet_outputs = Vec::new();
-                let mut external_outputs = Vec::new();
-                let mut net: i64 = 0;
-                for (idx, out) in ctx.tx.outputs.iter().enumerate() {
-                    let ho = HistoryOutput {
-                        out_index: idx as u32,
-                        addr_hash: hex::encode(out.addr_hash),
-                        amount: out.amount,
-                    };
-                    if set.contains(&out.addr_hash) {
-                        net += out.amount as i64;
-                        wallet_outputs.push(ho);
-                    } else {
-                        external_outputs.push(ho);
-                    }
-                }
-                let mut wallet_inputs = Vec::new();
-                for (op, u) in &ctx.spent_utxos {
-                    if set.contains(&u.output.addr_hash) {
-                        net -= u.output.amount as i64;
-                        wallet_inputs.push(HistoryInput {
-                            outpoint: *op,
-                            addr_hash: hex::encode(u.output.addr_hash),
-                            amount: u.output.amount,
-                        });
-                    }
-                }
-                if !wallet_outputs.is_empty() || !wallet_inputs.is_empty() {
-                    entries.push(AddressHistoryEntry {
-                        txid: hex::encode(ctx.tx.txid()),
-                        direction: if net >= 0 {
-                            "receive".into()
-                        } else {
-                            "send".into()
-                        },
-                        amount: net,
-                        fee: ctx.fee,
-                        block_height: Some(blk.height),
-                        timestamp: Some(blk.timestamp),
-                        confirmations: confs,
-                        coinbase: ctx.tx.is_coinbase(),
-                        wallet_outputs,
-                        wallet_inputs,
-                        external_outputs,
-                        raw_hex: hex::encode(ctx.tx.to_bytes()),
-                    });
+                if let Some(entry) = build_history_entry(
+                    &set,
+                    ctx.tx.txid(),
+                    &ctx.tx,
+                    ctx.fee,
+                    &ctx.spent_utxos,
+                    Some(blk.height),
+                    Some(blk.timestamp),
+                    confs,
+                    ctx.tx.is_coinbase(),
+                ) {
+                    entries.push(entry);
                 }
             }
         }

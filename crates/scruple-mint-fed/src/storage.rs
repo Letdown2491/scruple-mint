@@ -5,10 +5,14 @@
 //! idempotency caches, recovery hints, and Hot/Cold vault UTXOs.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::ops::Range;
 use std::path::Path;
 
 use redb::backends::InMemoryBackend;
-use redb::{Database, ReadableTable, ReadableTableMetadata, TableDefinition, WriteTransaction};
+use redb::{
+    Database, Key, ReadableTable, ReadableTableMetadata, TableDefinition, Value, WriteTransaction,
+};
+use serde::de::{DeserializeOwned, IgnoredAny};
 use serde::{Deserialize, Serialize};
 
 use scruple_cash_core::serde_hex::hex32;
@@ -556,6 +560,72 @@ pub struct PrunedTreeSnapshot {
     pub guardian_sigs: Vec<GuardianSignature>,
 }
 
+trait StorageErr<T> {
+    fn db_err(self) -> FedResult<T>;
+}
+
+impl<T, E: std::fmt::Display> StorageErr<T> for Result<T, E> {
+    fn db_err(self) -> FedResult<T> {
+        self.map_err(|e| FedError::Storage(e.to_string()))
+    }
+}
+
+fn encode_json<T: Serialize>(val: &T, label: &str) -> FedResult<Vec<u8>> {
+    serde_json::to_vec(val).map_err(|e| FedError::Storage(format!("encode {label}: {e}")))
+}
+
+fn decode_json<T: DeserializeOwned>(bytes: &[u8], label: &str) -> FedResult<T> {
+    serde_json::from_slice(bytes).map_err(|e| FedError::Storage(format!("decode {label}: {e}")))
+}
+
+// Lightweight partial-deserialization probes for scan/prune/backfill paths so we skip decoding
+// multi-KB ML-DSA-65 signature vectors and unrelated fields on every scanned row.
+#[derive(Deserialize)]
+struct DepositAddrHashProbe {
+    addr_hash: Hash32,
+}
+
+#[derive(Deserialize)]
+struct DepositExpiryProbe {
+    quote_id: String,
+    state: MintQuoteState,
+    expiry_unix: u64,
+}
+
+#[derive(Deserialize)]
+struct MeltExpiryProbe {
+    quote_id: String,
+    state: MeltState,
+    expiry_unix: u64,
+}
+
+#[derive(Deserialize)]
+struct MeltTreeProbe {
+    state: MeltState,
+    out_tree_id: Option<u32>,
+}
+
+#[derive(Deserialize)]
+struct TreeStateProbe {
+    state: TreeState,
+}
+
+#[derive(Deserialize)]
+struct EpochPruneProbe {
+    tree_id: u32,
+    guardian_sigs: Vec<IgnoredAny>,
+}
+
+#[derive(Deserialize)]
+struct ProposalTsProbe {
+    epoch_timestamp: u64,
+}
+
+#[derive(Deserialize)]
+struct BftLogTsProbe {
+    proposal: ProposalTsProbe,
+}
+
 /// ACID `redb`-backed federation storage handle.
 pub struct FedStorage {
     db: Database,
@@ -570,7 +640,7 @@ impl std::fmt::Debug for FedStorage {
 impl FedStorage {
     /// Open or create a persistent on-disk `redb` database at `path`.
     pub fn open(path: impl AsRef<Path>) -> FedResult<Self> {
-        let db = Database::create(path).map_err(|e| FedError::Storage(e.to_string()))?;
+        let db = Database::create(path).db_err()?;
         let store = Self { db };
         store.ensure_tables()?;
         Ok(store)
@@ -580,260 +650,306 @@ impl FedStorage {
     pub fn in_memory() -> FedResult<Self> {
         let db = Database::builder()
             .create_with_backend(InMemoryBackend::new())
-            .map_err(|e| FedError::Storage(e.to_string()))?;
+            .db_err()?;
         let store = Self { db };
         store.ensure_tables()?;
         Ok(store)
     }
 
+    fn backfill_expiry_index<T: DeserializeOwned>(
+        wtx: &WriteTransaction,
+        src_def: TableDefinition<'_, &'static str, &'static [u8]>,
+        idx_def: TableDefinition<'_, (u64, &'static str), ()>,
+        label: &str,
+        extract: impl Fn(T) -> Option<(u64, String)>,
+    ) -> FedResult<()> {
+        let entries: Vec<(u64, String)> = {
+            let tbl = wtx.open_table(src_def).db_err()?;
+            let mut out = Vec::new();
+            for item in tbl.iter().db_err()? {
+                let (_, val) = item.db_err()?;
+                if let Some(entry) = extract(decode_json(val.value(), label)?) {
+                    out.push(entry);
+                }
+            }
+            out
+        };
+        let mut idx = wtx.open_table(idx_def).db_err()?;
+        for (exp, qid) in &entries {
+            idx.insert((*exp, qid.as_str()), ()).db_err()?;
+        }
+        Ok(())
+    }
+
     fn ensure_tables(&self) -> FedResult<()> {
-        let wtx = self
-            .db
-            .begin_write()
-            .map_err(|e| FedError::Storage(e.to_string()))?;
+        let wtx = self.db.begin_write().db_err()?;
         {
-            let _ = wtx
-                .open_table(EPOCHS_TABLE)
-                .map_err(|e| FedError::Storage(e.to_string()))?;
-            let _ = wtx
-                .open_table(FED_DEPOSITS_TABLE)
-                .map_err(|e| FedError::Storage(e.to_string()))?;
-            let _ = wtx
-                .open_table(UNPAID_DEPOSIT_EXPIRY_TABLE)
-                .map_err(|e| FedError::Storage(e.to_string()))?;
-            let _ = wtx
-                .open_table(MERKLE_TREES_TABLE)
-                .map_err(|e| FedError::Storage(e.to_string()))?;
-            let _ = wtx
-                .open_table(MERKLE_TREE_META_TABLE)
-                .map_err(|e| FedError::Storage(e.to_string()))?;
-            let _ = wtx
-                .open_table(SPENT_NULLIFIERS_TABLE)
-                .map_err(|e| FedError::Storage(e.to_string()))?;
-            let _ = wtx
-                .open_table(PENDING_NULLIFIERS_TABLE)
-                .map_err(|e| FedError::Storage(e.to_string()))?;
-            let _ = wtx
-                .open_table(MELTS_TABLE)
-                .map_err(|e| FedError::Storage(e.to_string()))?;
-            let _ = wtx
-                .open_table(UNPAID_MELT_EXPIRY_TABLE)
-                .map_err(|e| FedError::Storage(e.to_string()))?;
-            let _ = wtx
-                .open_table(SWAP_IDEMPOTENCY_TABLE)
-                .map_err(|e| FedError::Storage(e.to_string()))?;
-            let _ = wtx
-                .open_table(SWAP_IDEMPOTENCY_EXPIRY_TABLE)
-                .map_err(|e| FedError::Storage(e.to_string()))?;
-            let _ = wtx
-                .open_table(MELT_IDEMPOTENCY_TABLE)
-                .map_err(|e| FedError::Storage(e.to_string()))?;
-            let _ = wtx
-                .open_table(RECOVERY_HINTS_TABLE)
-                .map_err(|e| FedError::Storage(e.to_string()))?;
-            let _ = wtx
-                .open_table(VAULT_UTXOS_TABLE)
-                .map_err(|e| FedError::Storage(e.to_string()))?;
-            let _ = wtx
-                .open_table(FED_META_TABLE)
-                .map_err(|e| FedError::Storage(e.to_string()))?;
-            let _ = wtx
-                .open_table(BFT_LOG_TABLE)
-                .map_err(|e| FedError::Storage(e.to_string()))?;
-            let _ = wtx
-                .open_table(BFT_LOCK_TABLE)
-                .map_err(|e| FedError::Storage(e.to_string()))?;
-            let _ = wtx
-                .open_table(CREDITED_DEPOSIT_OUTPOINTS_TABLE)
-                .map_err(|e| FedError::Storage(e.to_string()))?;
-            let _ = wtx
-                .open_table(USED_GOV_CERTS_TABLE)
-                .map_err(|e| FedError::Storage(e.to_string()))?;
+            wtx.open_table(EPOCHS_TABLE).db_err()?;
+            wtx.open_table(FED_DEPOSITS_TABLE).db_err()?;
+            wtx.open_table(UNPAID_DEPOSIT_EXPIRY_TABLE).db_err()?;
+            wtx.open_table(MERKLE_TREES_TABLE).db_err()?;
+            wtx.open_table(MERKLE_TREE_META_TABLE).db_err()?;
+            wtx.open_table(SPENT_NULLIFIERS_TABLE).db_err()?;
+            wtx.open_table(PENDING_NULLIFIERS_TABLE).db_err()?;
+            wtx.open_table(MELTS_TABLE).db_err()?;
+            wtx.open_table(UNPAID_MELT_EXPIRY_TABLE).db_err()?;
+            wtx.open_table(SWAP_IDEMPOTENCY_TABLE).db_err()?;
+            wtx.open_table(SWAP_IDEMPOTENCY_EXPIRY_TABLE).db_err()?;
+            wtx.open_table(MELT_IDEMPOTENCY_TABLE).db_err()?;
+            wtx.open_table(RECOVERY_HINTS_TABLE).db_err()?;
+            wtx.open_table(VAULT_UTXOS_TABLE).db_err()?;
+            wtx.open_table(FED_META_TABLE).db_err()?;
+            wtx.open_table(BFT_LOG_TABLE).db_err()?;
+            wtx.open_table(BFT_LOCK_TABLE).db_err()?;
+            wtx.open_table(CREDITED_DEPOSIT_OUTPOINTS_TABLE).db_err()?;
+            wtx.open_table(USED_GOV_CERTS_TABLE).db_err()?;
+
             // One-time backfill of unpaid quote expiry secondary indexes for existing databases.
-            let needs_expiry_backfill = {
-                let meta = wtx
-                    .open_table(FED_META_TABLE)
-                    .map_err(|e| FedError::Storage(e.to_string()))?;
-                let missing = meta
-                    .get(META_KEY_UNPAID_EXPIRY_IDX_V1)
-                    .map_err(|e| FedError::Storage(e.to_string()))?
-                    .is_none();
-                missing
-            };
+            let needs_expiry_backfill = wtx
+                .open_table(FED_META_TABLE)
+                .db_err()?
+                .get(META_KEY_UNPAID_EXPIRY_IDX_V1)
+                .db_err()?
+                .is_none();
             if needs_expiry_backfill {
-                let dep_entries: Vec<(u64, String)> = {
-                    let tbl = wtx
-                        .open_table(FED_DEPOSITS_TABLE)
-                        .map_err(|e| FedError::Storage(e.to_string()))?;
-                    let mut out = Vec::new();
-                    for item in tbl.iter().map_err(|e| FedError::Storage(e.to_string()))? {
-                        let (_, val) = item.map_err(|e| FedError::Storage(e.to_string()))?;
-                        let q: StoredDepositQuote = serde_json::from_slice(val.value())
-                            .map_err(|e| FedError::Storage(format!("decode deposit quote: {e}")))?;
-                        if matches!(
+                Self::backfill_expiry_index(
+                    &wtx,
+                    FED_DEPOSITS_TABLE,
+                    UNPAID_DEPOSIT_EXPIRY_TABLE,
+                    "deposit quote",
+                    |q: DepositExpiryProbe| {
+                        matches!(
                             q.state,
                             MintQuoteState::Unpaid | MintQuoteState::SeenMempool
-                        ) {
-                            out.push((q.expiry_unix, q.quote_id));
-                        }
-                    }
-                    out
-                };
-                {
-                    let mut idx = wtx
-                        .open_table(UNPAID_DEPOSIT_EXPIRY_TABLE)
-                        .map_err(|e| FedError::Storage(e.to_string()))?;
-                    for (exp, qid) in &dep_entries {
-                        idx.insert((*exp, qid.as_str()), ())
-                            .map_err(|e| FedError::Storage(e.to_string()))?;
-                    }
-                }
-                let melt_entries: Vec<(u64, String)> = {
-                    let tbl = wtx
-                        .open_table(MELTS_TABLE)
-                        .map_err(|e| FedError::Storage(e.to_string()))?;
-                    let mut out = Vec::new();
-                    for item in tbl.iter().map_err(|e| FedError::Storage(e.to_string()))? {
-                        let (_, val) = item.map_err(|e| FedError::Storage(e.to_string()))?;
-                        let m: StoredMeltRecord = serde_json::from_slice(val.value())
-                            .map_err(|e| FedError::Storage(format!("decode melt record: {e}")))?;
-                        if m.state == MeltState::Unpaid {
-                            out.push((m.expiry_unix, m.quote_id));
-                        }
-                    }
-                    out
-                };
-                {
-                    let mut idx = wtx
-                        .open_table(UNPAID_MELT_EXPIRY_TABLE)
-                        .map_err(|e| FedError::Storage(e.to_string()))?;
-                    for (exp, qid) in &melt_entries {
-                        idx.insert((*exp, qid.as_str()), ())
-                            .map_err(|e| FedError::Storage(e.to_string()))?;
-                    }
-                }
-                let mut meta = wtx
-                    .open_table(FED_META_TABLE)
-                    .map_err(|e| FedError::Storage(e.to_string()))?;
-                meta.insert(META_KEY_UNPAID_EXPIRY_IDX_V1, b"1".as_slice())
-                    .map_err(|e| FedError::Storage(e.to_string()))?;
+                        )
+                        .then_some((q.expiry_unix, q.quote_id))
+                    },
+                )?;
+                Self::backfill_expiry_index(
+                    &wtx,
+                    MELTS_TABLE,
+                    UNPAID_MELT_EXPIRY_TABLE,
+                    "melt record",
+                    |m: MeltExpiryProbe| {
+                        (m.state == MeltState::Unpaid).then_some((m.expiry_unix, m.quote_id))
+                    },
+                )?;
+                wtx.open_table(FED_META_TABLE)
+                    .db_err()?
+                    .insert(META_KEY_UNPAID_EXPIRY_IDX_V1, b"1".as_slice())
+                    .db_err()?;
             }
         }
-        wtx.commit().map_err(|e| FedError::Storage(e.to_string()))?;
+        wtx.commit().db_err()?;
         Ok(())
     }
 
     pub fn begin_write(&self) -> FedResult<WriteTransaction> {
-        self.db
-            .begin_write()
-            .map_err(|e| FedError::Storage(e.to_string()))
+        self.db.begin_write().db_err()
     }
 
     /// Compact the underlying `redb` database file in place to return freed pages to the OS.
     pub fn compact(&mut self) -> FedResult<bool> {
-        self.db
-            .compact()
-            .map_err(|e| FedError::Storage(e.to_string()))
+        self.db.compact().db_err()
+    }
+
+    // --- Generic `redb` JSON/table helpers ---
+
+    fn table_len<K: Key + 'static, V: Value + 'static>(
+        &self,
+        def: TableDefinition<'_, K, V>,
+    ) -> FedResult<usize> {
+        let rtx = self.db.begin_read().db_err()?;
+        let tbl = rtx.open_table(def).db_err()?;
+        Ok(tbl.len().db_err()? as usize)
+    }
+
+    fn get_json_from_table<K, T, Tbl>(
+        tbl: &Tbl,
+        key: K::SelfType<'_>,
+        label: &str,
+    ) -> FedResult<Option<T>>
+    where
+        K: Key + 'static,
+        Tbl: ReadableTable<K, &'static [u8]>,
+        T: DeserializeOwned,
+    {
+        let Some(guard) = tbl.get(key).db_err()? else {
+            return Ok(None);
+        };
+        decode_json(guard.value(), label).map(Some)
+    }
+
+    fn get_json<K, T>(
+        &self,
+        def: TableDefinition<'_, K, &'static [u8]>,
+        key: K::SelfType<'_>,
+        label: &str,
+    ) -> FedResult<Option<T>>
+    where
+        K: Key + 'static,
+        T: DeserializeOwned,
+    {
+        let rtx = self.db.begin_read().db_err()?;
+        let tbl = rtx.open_table(def).db_err()?;
+        Self::get_json_from_table(&tbl, key, label)
+    }
+
+    fn get_json_in_wtx<K, T>(
+        wtx: &WriteTransaction,
+        def: TableDefinition<'_, K, &'static [u8]>,
+        key: K::SelfType<'_>,
+        label: &str,
+    ) -> FedResult<Option<T>>
+    where
+        K: Key + 'static,
+        T: DeserializeOwned,
+    {
+        let tbl = wtx.open_table(def).db_err()?;
+        Self::get_json_from_table(&tbl, key, label)
+    }
+
+    fn put_json_in_wtx<K, T>(
+        wtx: &WriteTransaction,
+        def: TableDefinition<'_, K, &'static [u8]>,
+        key: K::SelfType<'_>,
+        val: &T,
+        label: &str,
+    ) -> FedResult<()>
+    where
+        K: Key + 'static,
+        T: Serialize,
+    {
+        let bytes = encode_json(val, label)?;
+        let mut tbl = wtx.open_table(def).db_err()?;
+        tbl.insert(key, bytes.as_slice()).db_err()?;
+        Ok(())
+    }
+
+    fn list_json<K, T>(
+        &self,
+        def: TableDefinition<'_, K, &'static [u8]>,
+        label: &str,
+    ) -> FedResult<Vec<T>>
+    where
+        K: Key + 'static,
+        T: DeserializeOwned,
+    {
+        let rtx = self.db.begin_read().db_err()?;
+        let tbl = rtx.open_table(def).db_err()?;
+        let mut out = Vec::new();
+        for item in tbl.iter().db_err()? {
+            let (_, val) = item.db_err()?;
+            out.push(decode_json(val.value(), label)?);
+        }
+        Ok(out)
+    }
+
+    fn list_json_str_range<T: DeserializeOwned>(
+        &self,
+        def: TableDefinition<'_, &'static str, &'static [u8]>,
+        range: Range<&str>,
+        label: &str,
+    ) -> FedResult<Vec<T>> {
+        let rtx = self.db.begin_read().db_err()?;
+        let tbl = rtx.open_table(def).db_err()?;
+        let mut out = Vec::new();
+        for item in tbl.range(range).db_err()? {
+            let (_, val) = item.db_err()?;
+            out.push(decode_json(val.value(), label)?);
+        }
+        Ok(out)
+    }
+
+    fn count_expiry_index_from(
+        &self,
+        def: TableDefinition<'_, (u64, &'static str), ()>,
+        now_unix: u64,
+    ) -> FedResult<usize> {
+        let rtx = self.db.begin_read().db_err()?;
+        let idx = rtx.open_table(def).db_err()?;
+        let mut count = 0usize;
+        for item in idx.range((now_unix, "")..).db_err()? {
+            let _ = item.db_err()?;
+            count += 1;
+        }
+        Ok(count)
+    }
+
+    fn expire_unpaid_quotes_in_wtx<T>(
+        wtx: &WriteTransaction,
+        idx_def: TableDefinition<'_, (u64, &'static str), ()>,
+        now_unix: u64,
+        load: impl Fn(&WriteTransaction, &str) -> FedResult<Option<T>>,
+        should_expire: impl Fn(&T) -> bool,
+        mark_expired: impl Fn(&mut T),
+        write: impl Fn(&WriteTransaction, &T) -> FedResult<()>,
+    ) -> FedResult<usize> {
+        if now_unix == 0 {
+            return Ok(0);
+        }
+        let expired_keys: Vec<(u64, String)> = {
+            let idx = wtx.open_table(idx_def).db_err()?;
+            let mut out = Vec::new();
+            for item in idx.range(..(now_unix, "")).db_err()? {
+                let (k, _) = item.db_err()?;
+                let (exp, qid) = k.value();
+                out.push((exp, qid.to_string()));
+            }
+            out
+        };
+        let mut count = 0usize;
+        for (exp, qid) in expired_keys {
+            if let Some(mut rec) = load(wtx, &qid)? {
+                if should_expire(&rec) {
+                    mark_expired(&mut rec);
+                    write(wtx, &rec)?;
+                    count += 1;
+                    continue;
+                }
+            }
+            // Remove any stale index entry whose primary record is already non-unpaid or absent.
+            wtx.open_table(idx_def)
+                .db_err()?
+                .remove((exp, qid.as_str()))
+                .db_err()?;
+        }
+        Ok(count)
     }
 
     /// Count currently stored rows in `EPOCHS_TABLE`.
     pub fn epoch_count(&self) -> FedResult<usize> {
-        let rtx = self
-            .db
-            .begin_read()
-            .map_err(|e| FedError::Storage(e.to_string()))?;
-        let tbl = rtx
-            .open_table(EPOCHS_TABLE)
-            .map_err(|e| FedError::Storage(e.to_string()))?;
-        Ok(tbl.len().map_err(|e| FedError::Storage(e.to_string()))? as usize)
+        self.table_len(EPOCHS_TABLE)
     }
 
     /// Count currently stored rows in `BFT_LOG_TABLE`.
     pub fn bft_log_count(&self) -> FedResult<usize> {
-        let rtx = self
-            .db
-            .begin_read()
-            .map_err(|e| FedError::Storage(e.to_string()))?;
-        let tbl = rtx
-            .open_table(BFT_LOG_TABLE)
-            .map_err(|e| FedError::Storage(e.to_string()))?;
-        Ok(tbl.len().map_err(|e| FedError::Storage(e.to_string()))? as usize)
+        self.table_len(BFT_LOG_TABLE)
     }
 
     /// Count currently stored rows in `SWAP_IDEMPOTENCY_TABLE`.
     pub fn swap_idempotency_count(&self) -> FedResult<usize> {
-        let rtx = self
-            .db
-            .begin_read()
-            .map_err(|e| FedError::Storage(e.to_string()))?;
-        let tbl = rtx
-            .open_table(SWAP_IDEMPOTENCY_TABLE)
-            .map_err(|e| FedError::Storage(e.to_string()))?;
-        Ok(tbl.len().map_err(|e| FedError::Storage(e.to_string()))? as usize)
+        self.table_len(SWAP_IDEMPOTENCY_TABLE)
     }
 
     // --- Federation metadata ---
 
     pub fn load_fed_state(&self) -> FedResult<Option<StoredFederationState>> {
-        let rtx = self
-            .db
-            .begin_read()
-            .map_err(|e| FedError::Storage(e.to_string()))?;
-        let tbl = rtx
-            .open_table(FED_META_TABLE)
-            .map_err(|e| FedError::Storage(e.to_string()))?;
-        let Some(guard) = tbl
-            .get(META_KEY_STATE)
-            .map_err(|e| FedError::Storage(e.to_string()))?
-        else {
-            return Ok(None);
-        };
-        let st = serde_json::from_slice(guard.value())
-            .map_err(|e| FedError::Storage(format!("decode fed state: {e}")))?;
-        Ok(Some(st))
+        self.get_json(FED_META_TABLE, META_KEY_STATE, "fed state")
     }
 
     pub fn write_fed_state(wtx: &WriteTransaction, state: &StoredFederationState) -> FedResult<()> {
-        let bytes = serde_json::to_vec(state)
-            .map_err(|e| FedError::Storage(format!("encode fed state: {e}")))?;
-        let mut tbl = wtx
-            .open_table(FED_META_TABLE)
-            .map_err(|e| FedError::Storage(e.to_string()))?;
-        tbl.insert(META_KEY_STATE, bytes.as_slice())
-            .map_err(|e| FedError::Storage(e.to_string()))?;
-        Ok(())
+        Self::put_json_in_wtx(wtx, FED_META_TABLE, META_KEY_STATE, state, "fed state")
     }
 
     // --- Epochs ---
 
     pub fn write_epoch(wtx: &WriteTransaction, epoch: &StoredEpochHeader) -> FedResult<()> {
-        let bytes = serde_json::to_vec(epoch)
-            .map_err(|e| FedError::Storage(format!("encode epoch: {e}")))?;
-        let mut tbl = wtx
-            .open_table(EPOCHS_TABLE)
-            .map_err(|e| FedError::Storage(e.to_string()))?;
-        tbl.insert(epoch.epoch_id, bytes.as_slice())
-            .map_err(|e| FedError::Storage(e.to_string()))?;
-        Ok(())
+        Self::put_json_in_wtx(wtx, EPOCHS_TABLE, epoch.epoch_id, epoch, "epoch")
     }
 
     pub fn load_epoch(&self, epoch_id: u64) -> FedResult<Option<StoredEpochHeader>> {
-        let rtx = self
-            .db
-            .begin_read()
-            .map_err(|e| FedError::Storage(e.to_string()))?;
-        let tbl = rtx
-            .open_table(EPOCHS_TABLE)
-            .map_err(|e| FedError::Storage(e.to_string()))?;
-        let Some(guard) = tbl
-            .get(epoch_id)
-            .map_err(|e| FedError::Storage(e.to_string()))?
-        else {
-            return Ok(None);
-        };
-        let hdr = serde_json::from_slice(guard.value())
-            .map_err(|e| FedError::Storage(format!("decode epoch: {e}")))?;
-        Ok(Some(hdr))
+        self.get_json(EPOCHS_TABLE, epoch_id, "epoch")
     }
 
     /// Find the highest-epoch `StoredEpochHeader` matching `(tree_id, anchor_root)` with at least
@@ -845,22 +961,12 @@ impl FedStorage {
         anchor_root: &Hash32,
         min_sigs: usize,
     ) -> FedResult<Option<StoredEpochHeader>> {
-        let rtx = self
-            .db
-            .begin_read()
-            .map_err(|e| FedError::Storage(e.to_string()))?;
-        let tbl = rtx
-            .open_table(EPOCHS_TABLE)
-            .map_err(|e| FedError::Storage(e.to_string()))?;
+        let rtx = self.db.begin_read().db_err()?;
+        let tbl = rtx.open_table(EPOCHS_TABLE).db_err()?;
         // Reverse-iterate from the highest epoch_id so the first match is immediately optimal.
-        for item in tbl
-            .iter()
-            .map_err(|e| FedError::Storage(e.to_string()))?
-            .rev()
-        {
-            let (_, val) = item.map_err(|e| FedError::Storage(e.to_string()))?;
-            let hdr: StoredEpochHeader = serde_json::from_slice(val.value())
-                .map_err(|e| FedError::Storage(format!("decode epoch: {e}")))?;
+        for item in tbl.iter().db_err()?.rev() {
+            let (_, val) = item.db_err()?;
+            let hdr: StoredEpochHeader = decode_json(val.value(), "epoch")?;
             if hdr.tree_id == tree_id
                 && &hdr.anchor_root == anchor_root
                 && hdr.guardian_sigs.len() >= min_sigs
@@ -896,17 +1002,11 @@ impl FedStorage {
         // Identify all non-pruned trees whose latest quorum epoch header must remain queryable.
         let mut live_trees = BTreeSet::new();
         {
-            let tree_tbl = wtx
-                .open_table(MERKLE_TREE_META_TABLE)
-                .map_err(|e| FedError::Storage(e.to_string()))?;
-            for item in tree_tbl
-                .iter()
-                .map_err(|e| FedError::Storage(e.to_string()))?
-            {
-                let (k, val) = item.map_err(|e| FedError::Storage(e.to_string()))?;
-                let meta: StoredTreeMeta = serde_json::from_slice(val.value())
-                    .map_err(|e| FedError::Storage(format!("decode tree meta: {e}")))?;
-                if meta.state != TreeState::Pruned {
+            let tree_tbl = wtx.open_table(MERKLE_TREE_META_TABLE).db_err()?;
+            for item in tree_tbl.iter().db_err()? {
+                let (k, val) = item.db_err()?;
+                let probe: TreeStateProbe = decode_json(val.value(), "tree meta")?;
+                if probe.state != TreeState::Pruned {
                     live_trees.insert(k.value());
                 }
             }
@@ -924,24 +1024,17 @@ impl FedStorage {
             .max(max_delete);
 
         {
-            let tbl = wtx
-                .open_table(EPOCHS_TABLE)
-                .map_err(|e| FedError::Storage(e.to_string()))?;
-            let total_rows = tbl.len().map_err(|e| FedError::Storage(e.to_string()))?;
+            let tbl = wtx.open_table(EPOCHS_TABLE).db_err()?;
+            let total_rows = tbl.len().db_err()?;
             if total_rows <= keep_tail.saturating_add(live_trees.len().max(1) as u64) {
                 return Ok(0);
             }
             let mut scanned = 0usize;
-            for item in tbl
-                .iter()
-                .map_err(|e| FedError::Storage(e.to_string()))?
-                .rev()
-            {
-                let (k, val) = item.map_err(|e| FedError::Storage(e.to_string()))?;
+            for item in tbl.iter().db_err()?.rev() {
+                let (k, val) = item.db_err()?;
                 scanned = scanned.saturating_add(1);
                 let eid = k.value();
-                let hdr: StoredEpochHeader = serde_json::from_slice(val.value())
-                    .map_err(|e| FedError::Storage(format!("decode epoch: {e}")))?;
+                let hdr: EpochPruneProbe = decode_json(val.value(), "epoch")?;
                 if live_trees.contains(&hdr.tree_id) {
                     best_any_for_tree.entry(hdr.tree_id).or_insert(eid);
                     if hdr.guardian_sigs.len() >= min_quorum_sigs {
@@ -977,12 +1070,9 @@ impl FedStorage {
             return Ok(0);
         }
 
-        let mut tbl = wtx
-            .open_table(EPOCHS_TABLE)
-            .map_err(|e| FedError::Storage(e.to_string()))?;
+        let mut tbl = wtx.open_table(EPOCHS_TABLE).db_err()?;
         for eid in &to_remove {
-            tbl.remove(*eid)
-                .map_err(|e| FedError::Storage(e.to_string()))?;
+            tbl.remove(*eid).db_err()?;
         }
         Ok(to_remove.len())
     }
@@ -990,121 +1080,52 @@ impl FedStorage {
     // --- Distributed BFT Log (`BFT_LOG_TABLE`) & Safety Lock (`BFT_LOCK_TABLE`) ---
 
     pub fn load_bft_replica_state(&self) -> FedResult<Option<BftReplicaState>> {
-        let rtx = self
-            .db
-            .begin_read()
-            .map_err(|e| FedError::Storage(e.to_string()))?;
-        let tbl = rtx
-            .open_table(BFT_LOCK_TABLE)
-            .map_err(|e| FedError::Storage(e.to_string()))?;
-        let Some(guard) = tbl
-            .get(BFT_LOCK_KEY)
-            .map_err(|e| FedError::Storage(e.to_string()))?
-        else {
-            return Ok(None);
-        };
-        let st = serde_json::from_slice(guard.value())
-            .map_err(|e| FedError::Storage(format!("decode bft replica state: {e}")))?;
-        Ok(Some(st))
+        self.get_json(BFT_LOCK_TABLE, BFT_LOCK_KEY, "bft replica state")
     }
 
     pub fn load_bft_replica_state_in_wtx(
         wtx: &WriteTransaction,
     ) -> FedResult<Option<BftReplicaState>> {
-        let tbl = wtx
-            .open_table(BFT_LOCK_TABLE)
-            .map_err(|e| FedError::Storage(e.to_string()))?;
-        let Some(guard) = tbl
-            .get(BFT_LOCK_KEY)
-            .map_err(|e| FedError::Storage(e.to_string()))?
-        else {
-            return Ok(None);
-        };
-        let st = serde_json::from_slice(guard.value())
-            .map_err(|e| FedError::Storage(format!("decode bft replica state: {e}")))?;
-        Ok(Some(st))
+        Self::get_json_in_wtx(wtx, BFT_LOCK_TABLE, BFT_LOCK_KEY, "bft replica state")
     }
 
     pub fn write_bft_replica_state_in_wtx(
         wtx: &WriteTransaction,
         state: &BftReplicaState,
     ) -> FedResult<()> {
-        let bytes = serde_json::to_vec(state)
-            .map_err(|e| FedError::Storage(format!("encode bft replica state: {e}")))?;
-        let mut tbl = wtx
-            .open_table(BFT_LOCK_TABLE)
-            .map_err(|e| FedError::Storage(e.to_string()))?;
-        tbl.insert(BFT_LOCK_KEY, bytes.as_slice())
-            .map_err(|e| FedError::Storage(e.to_string()))?;
-        Ok(())
+        Self::put_json_in_wtx(
+            wtx,
+            BFT_LOCK_TABLE,
+            BFT_LOCK_KEY,
+            state,
+            "bft replica state",
+        )
     }
 
     pub fn load_bft_log_entry(&self, epoch_seq: u64) -> FedResult<Option<BftLogEntry>> {
-        let rtx = self
-            .db
-            .begin_read()
-            .map_err(|e| FedError::Storage(e.to_string()))?;
-        let tbl = rtx
-            .open_table(BFT_LOG_TABLE)
-            .map_err(|e| FedError::Storage(e.to_string()))?;
-        let Some(guard) = tbl
-            .get(epoch_seq)
-            .map_err(|e| FedError::Storage(e.to_string()))?
-        else {
-            return Ok(None);
-        };
-        let entry = serde_json::from_slice(guard.value())
-            .map_err(|e| FedError::Storage(format!("decode bft log entry: {e}")))?;
-        Ok(Some(entry))
+        self.get_json(BFT_LOG_TABLE, epoch_seq, "bft log entry")
     }
 
     pub fn load_bft_log_entry_in_wtx(
         wtx: &WriteTransaction,
         epoch_seq: u64,
     ) -> FedResult<Option<BftLogEntry>> {
-        let tbl = wtx
-            .open_table(BFT_LOG_TABLE)
-            .map_err(|e| FedError::Storage(e.to_string()))?;
-        let Some(guard) = tbl
-            .get(epoch_seq)
-            .map_err(|e| FedError::Storage(e.to_string()))?
-        else {
-            return Ok(None);
-        };
-        let entry = serde_json::from_slice(guard.value())
-            .map_err(|e| FedError::Storage(format!("decode bft log entry: {e}")))?;
-        Ok(Some(entry))
+        Self::get_json_in_wtx(wtx, BFT_LOG_TABLE, epoch_seq, "bft log entry")
     }
 
     pub fn write_bft_log_entry_in_wtx(
         wtx: &WriteTransaction,
         entry: &BftLogEntry,
     ) -> FedResult<()> {
-        let bytes = serde_json::to_vec(entry)
-            .map_err(|e| FedError::Storage(format!("encode bft log entry: {e}")))?;
-        let mut tbl = wtx
-            .open_table(BFT_LOG_TABLE)
-            .map_err(|e| FedError::Storage(e.to_string()))?;
-        tbl.insert(entry.epoch_seq, bytes.as_slice())
-            .map_err(|e| FedError::Storage(e.to_string()))?;
-        Ok(())
+        Self::put_json_in_wtx(wtx, BFT_LOG_TABLE, entry.epoch_seq, entry, "bft log entry")
     }
 
     /// Return the lowest `epoch_seq` currently retained in `BFT_LOG_TABLE` (`None` if empty).
     pub fn earliest_bft_log_seq(&self) -> FedResult<Option<u64>> {
-        let rtx = self
-            .db
-            .begin_read()
-            .map_err(|e| FedError::Storage(e.to_string()))?;
-        let tbl = rtx
-            .open_table(BFT_LOG_TABLE)
-            .map_err(|e| FedError::Storage(e.to_string()))?;
-        if let Some(item) = tbl
-            .iter()
-            .map_err(|e| FedError::Storage(e.to_string()))?
-            .next()
-        {
-            let (k, _) = item.map_err(|e| FedError::Storage(e.to_string()))?;
+        let rtx = self.db.begin_read().db_err()?;
+        let tbl = rtx.open_table(BFT_LOG_TABLE).db_err()?;
+        if let Some(item) = tbl.iter().db_err()?.next() {
+            let (k, _) = item.db_err()?;
             return Ok(Some(k.value()));
         }
         Ok(None)
@@ -1130,23 +1151,15 @@ impl FedStorage {
         if max_entries == 0 || max_bytes == 0 {
             return Ok(Vec::new());
         }
-        let rtx = self
-            .db
-            .begin_read()
-            .map_err(|e| FedError::Storage(e.to_string()))?;
-        let tbl = rtx
-            .open_table(BFT_LOG_TABLE)
-            .map_err(|e| FedError::Storage(e.to_string()))?;
+        let rtx = self.db.begin_read().db_err()?;
+        let tbl = rtx.open_table(BFT_LOG_TABLE).db_err()?;
         let mut out = Vec::new();
         let mut total_bytes = 2usize; // JSON array brackets `[]`
-        for item in tbl
-            .range(from_seq..=u64::MAX)
-            .map_err(|e| FedError::Storage(e.to_string()))?
-        {
+        for item in tbl.range(from_seq..=u64::MAX).db_err()? {
             if out.len() >= max_entries {
                 break;
             }
-            let (key, val) = item.map_err(|e| FedError::Storage(e.to_string()))?;
+            let (key, val) = item.db_err()?;
             if out.is_empty() && from_seq >= 1 && key.value() != from_seq {
                 // `from_seq` was pruned on this replica (first available entry is higher).
                 // Return an empty page so lagging peers cleanly fall back to another peer.
@@ -1156,8 +1169,7 @@ impl FedStorage {
             if !out.is_empty() && total_bytes.saturating_add(entry_len) > max_bytes {
                 break;
             }
-            let entry: BftLogEntry = serde_json::from_slice(val.value())
-                .map_err(|e| FedError::Storage(format!("decode bft log entry: {e}")))?;
+            let entry: BftLogEntry = decode_json(val.value(), "bft log entry")?;
             total_bytes = total_bytes.saturating_add(entry_len);
             out.push(entry);
         }
@@ -1186,24 +1198,15 @@ impl FedStorage {
 
         let mut to_delete: Vec<u64> = Vec::new();
         {
-            let rtx = self
-                .db
-                .begin_read()
-                .map_err(|e| FedError::Storage(e.to_string()))?;
-            let tbl = rtx
-                .open_table(BFT_LOG_TABLE)
-                .map_err(|e| FedError::Storage(e.to_string()))?;
-            for item in tbl
-                .range(1u64..=max_prune_seq)
-                .map_err(|e| FedError::Storage(e.to_string()))?
-            {
+            let rtx = self.db.begin_read().db_err()?;
+            let tbl = rtx.open_table(BFT_LOG_TABLE).db_err()?;
+            for item in tbl.range(1u64..=max_prune_seq).db_err()? {
                 if to_delete.len() >= max_delete {
                     break;
                 }
-                let (k, val) = item.map_err(|e| FedError::Storage(e.to_string()))?;
-                let entry: BftLogEntry = serde_json::from_slice(val.value())
-                    .map_err(|e| FedError::Storage(format!("decode bft log entry: {e}")))?;
-                if entry.proposal.epoch_timestamp > cutoff_ts {
+                let (k, val) = item.db_err()?;
+                let probe: BftLogTsProbe = decode_json(val.value(), "bft log entry")?;
+                if probe.proposal.epoch_timestamp > cutoff_ts {
                     break;
                 }
                 to_delete.push(k.value());
@@ -1216,83 +1219,34 @@ impl FedStorage {
 
         let wtx = self.begin_write()?;
         {
-            let mut tbl = wtx
-                .open_table(BFT_LOG_TABLE)
-                .map_err(|e| FedError::Storage(e.to_string()))?;
+            let mut tbl = wtx.open_table(BFT_LOG_TABLE).db_err()?;
             for seq in &to_delete {
-                tbl.remove(*seq)
-                    .map_err(|e| FedError::Storage(e.to_string()))?;
+                tbl.remove(*seq).db_err()?;
             }
         }
-        wtx.commit().map_err(|e| FedError::Storage(e.to_string()))?;
+        wtx.commit().db_err()?;
         Ok(to_delete.len())
     }
 
     // --- Merkle trees (sparse ACID depth-28 trees) ---
 
     pub fn load_tree_meta(&self, tree_id: u32) -> FedResult<Option<StoredTreeMeta>> {
-        let rtx = self
-            .db
-            .begin_read()
-            .map_err(|e| FedError::Storage(e.to_string()))?;
-        let tbl = rtx
-            .open_table(MERKLE_TREE_META_TABLE)
-            .map_err(|e| FedError::Storage(e.to_string()))?;
-        let Some(guard) = tbl
-            .get(tree_id)
-            .map_err(|e| FedError::Storage(e.to_string()))?
-        else {
-            return Ok(None);
-        };
-        let meta = serde_json::from_slice(guard.value())
-            .map_err(|e| FedError::Storage(format!("decode tree meta: {e}")))?;
-        Ok(Some(meta))
+        self.get_json(MERKLE_TREE_META_TABLE, tree_id, "tree meta")
     }
 
     pub fn load_tree_meta_in_wtx(
         wtx: &WriteTransaction,
         tree_id: u32,
     ) -> FedResult<Option<StoredTreeMeta>> {
-        let tbl = wtx
-            .open_table(MERKLE_TREE_META_TABLE)
-            .map_err(|e| FedError::Storage(e.to_string()))?;
-        let Some(guard) = tbl
-            .get(tree_id)
-            .map_err(|e| FedError::Storage(e.to_string()))?
-        else {
-            return Ok(None);
-        };
-        let meta = serde_json::from_slice(guard.value())
-            .map_err(|e| FedError::Storage(format!("decode tree meta: {e}")))?;
-        Ok(Some(meta))
+        Self::get_json_in_wtx(wtx, MERKLE_TREE_META_TABLE, tree_id, "tree meta")
     }
 
     pub fn write_tree_meta(wtx: &WriteTransaction, meta: &StoredTreeMeta) -> FedResult<()> {
-        let bytes = serde_json::to_vec(meta)
-            .map_err(|e| FedError::Storage(format!("encode tree meta: {e}")))?;
-        let mut tbl = wtx
-            .open_table(MERKLE_TREE_META_TABLE)
-            .map_err(|e| FedError::Storage(e.to_string()))?;
-        tbl.insert(meta.tree_id, bytes.as_slice())
-            .map_err(|e| FedError::Storage(e.to_string()))?;
-        Ok(())
+        Self::put_json_in_wtx(wtx, MERKLE_TREE_META_TABLE, meta.tree_id, meta, "tree meta")
     }
 
     pub fn list_all_tree_metas(&self) -> FedResult<Vec<StoredTreeMeta>> {
-        let rtx = self
-            .db
-            .begin_read()
-            .map_err(|e| FedError::Storage(e.to_string()))?;
-        let tbl = rtx
-            .open_table(MERKLE_TREE_META_TABLE)
-            .map_err(|e| FedError::Storage(e.to_string()))?;
-        let mut out = Vec::new();
-        for item in tbl.iter().map_err(|e| FedError::Storage(e.to_string()))? {
-            let (_, val) = item.map_err(|e| FedError::Storage(e.to_string()))?;
-            let meta: StoredTreeMeta = serde_json::from_slice(val.value())
-                .map_err(|e| FedError::Storage(format!("decode tree meta: {e}")))?;
-            out.push(meta);
-        }
+        let mut out: Vec<StoredTreeMeta> = self.list_json(MERKLE_TREE_META_TABLE, "tree meta")?;
         out.sort_by_key(|m| m.tree_id);
         Ok(out)
     }
@@ -1322,22 +1276,15 @@ impl FedStorage {
         let mut leaf_indices = Vec::with_capacity(commitments.len());
         let empties = empty_roots();
         {
-            let mut nodes = wtx
-                .open_table(MERKLE_TREES_TABLE)
-                .map_err(|e| FedError::Storage(e.to_string()))?;
+            let mut nodes = wtx.open_table(MERKLE_TREES_TABLE).db_err()?;
             for cm in commitments {
                 let leaf_index = meta.leaf_count;
                 let mut current = merkle_leaf_hash(cm);
                 let mut idx = leaf_index;
-                nodes
-                    .insert((tree_id, 0u8, idx), current)
-                    .map_err(|e| FedError::Storage(e.to_string()))?;
+                nodes.insert((tree_id, 0u8, idx), current).db_err()?;
 
                 for level in 0..(TREE_DEPTH as u8) {
-                    let sibling = match nodes
-                        .get((tree_id, level, idx ^ 1))
-                        .map_err(|e| FedError::Storage(e.to_string()))?
-                    {
+                    let sibling = match nodes.get((tree_id, level, idx ^ 1)).db_err()? {
                         Some(v) => v.value(),
                         None => empties[level as usize],
                     };
@@ -1347,9 +1294,7 @@ impl FedStorage {
                         merkle_node_hash(&sibling, &current)
                     };
                     idx >>= 1;
-                    nodes
-                        .insert((tree_id, level + 1, idx), parent)
-                        .map_err(|e| FedError::Storage(e.to_string()))?;
+                    nodes.insert((tree_id, level + 1, idx), parent).db_err()?;
                     current = parent;
                 }
                 meta.leaf_count += 1;
@@ -1362,14 +1307,16 @@ impl FedStorage {
         Ok((leaf_indices, meta))
     }
 
-    /// Compute the depth-28 authentication path for `(tree_id, leaf_index)` from `MERKLE_TREES_TABLE`.
+    /// Compute the depth-28 authentication path for `(tree_id, leaf_index)` from `MERKLE_TREES_TABLE`
+    /// within a single MVCC read snapshot.
     pub fn read_merkle_path(
         &self,
         tree_id: u32,
         leaf_index: u32,
     ) -> FedResult<(Vec<Hash32>, StoredTreeMeta)> {
-        let meta = self
-            .load_tree_meta(tree_id)?
+        let rtx = self.db.begin_read().db_err()?;
+        let meta_tbl = rtx.open_table(MERKLE_TREE_META_TABLE).db_err()?;
+        let meta: StoredTreeMeta = Self::get_json_from_table(&meta_tbl, tree_id, "tree meta")?
             .ok_or_else(|| FedError::NotFound(format!("merkle tree {tree_id}")))?;
         if meta.state == TreeState::Pruned {
             return Err(FedError::PrunedTree(tree_id));
@@ -1380,21 +1327,12 @@ impl FedStorage {
                 meta.leaf_count
             )));
         }
-        let rtx = self
-            .db
-            .begin_read()
-            .map_err(|e| FedError::Storage(e.to_string()))?;
-        let nodes = rtx
-            .open_table(MERKLE_TREES_TABLE)
-            .map_err(|e| FedError::Storage(e.to_string()))?;
+        let nodes = rtx.open_table(MERKLE_TREES_TABLE).db_err()?;
         let empties = empty_roots();
         let mut siblings = Vec::with_capacity(TREE_DEPTH);
         let mut idx = leaf_index;
         for level in 0..(TREE_DEPTH as u8) {
-            let sib = match nodes
-                .get((tree_id, level, idx ^ 1))
-                .map_err(|e| FedError::Storage(e.to_string()))?
-            {
+            let sib = match nodes.get((tree_id, level, idx ^ 1)).db_err()? {
                 Some(v) => v.value(),
                 None => empties[level as usize],
             };
@@ -1405,7 +1343,8 @@ impl FedStorage {
     }
 
     /// Export a `2^bucket_height` leaf chunk (default `bucket_height = 10` -> 1,024 leaves) plus
-    /// the `TREE_DEPTH - bucket_height` upper siblings for privacy-preserving subtree sync.
+    /// the `TREE_DEPTH - bucket_height` upper siblings for privacy-preserving subtree sync,
+    /// reading tree metadata and nodes from a single MVCC snapshot.
     pub fn read_merkle_subtree(
         &self,
         tree_id: u32,
@@ -1417,12 +1356,6 @@ impl FedStorage {
                 "bucket_height {bucket_height} > TREE_DEPTH {TREE_DEPTH}"
             )));
         }
-        let meta = self
-            .load_tree_meta(tree_id)?
-            .ok_or_else(|| FedError::NotFound(format!("merkle tree {tree_id}")))?;
-        if meta.state == TreeState::Pruned {
-            return Err(FedError::PrunedTree(tree_id));
-        }
         let bucket_size = 1u32 << bucket_height;
         let start = bucket_index
             .checked_mul(bucket_size)
@@ -1431,34 +1364,32 @@ impl FedStorage {
             return Err(FedError::InvalidRequest("bucket_index out of range".into()));
         }
 
-        let rtx = self
-            .db
-            .begin_read()
-            .map_err(|e| FedError::Storage(e.to_string()))?;
-        let nodes = rtx
-            .open_table(MERKLE_TREES_TABLE)
-            .map_err(|e| FedError::Storage(e.to_string()))?;
+        let rtx = self.db.begin_read().db_err()?;
+        let meta_tbl = rtx.open_table(MERKLE_TREE_META_TABLE).db_err()?;
+        let meta: StoredTreeMeta = Self::get_json_from_table(&meta_tbl, tree_id, "tree meta")?
+            .ok_or_else(|| FedError::NotFound(format!("merkle tree {tree_id}")))?;
+        if meta.state == TreeState::Pruned {
+            return Err(FedError::PrunedTree(tree_id));
+        }
+
+        let nodes = rtx.open_table(MERKLE_TREES_TABLE).db_err()?;
         let empties = empty_roots();
 
-        let mut leaves = Vec::with_capacity(bucket_size as usize);
-        for offset in 0..bucket_size {
-            let h = match nodes
-                .get((tree_id, 0u8, start + offset))
-                .map_err(|e| FedError::Storage(e.to_string()))?
-            {
-                Some(v) => v.value(),
-                None => empties[0],
-            };
-            leaves.push(h);
+        let mut leaves = vec![empties[0]; bucket_size as usize];
+        let end = start.saturating_add(bucket_size);
+        for item in nodes
+            .range((tree_id, 0u8, start)..(tree_id, 0u8, end))
+            .db_err()?
+        {
+            let (k, v) = item.db_err()?;
+            let (_, _, leaf_idx) = k.value();
+            leaves[(leaf_idx - start) as usize] = v.value();
         }
 
         let mut upper_siblings = Vec::with_capacity(TREE_DEPTH - bucket_height as usize);
         let mut idx = bucket_index;
         for level in bucket_height..(TREE_DEPTH as u8) {
-            let sib = match nodes
-                .get((tree_id, level, idx ^ 1))
-                .map_err(|e| FedError::Storage(e.to_string()))?
-            {
+            let sib = match nodes.get((tree_id, level, idx ^ 1)).db_err()? {
                 Some(v) => v.value(),
                 None => empties[level as usize],
             };
@@ -1477,71 +1408,58 @@ impl FedStorage {
     ) -> FedResult<(usize, usize, usize, Hash32)> {
         // 1. Prune MERKLE_TREES_TABLE entries for tree_id.
         let pruned_nodes = {
-            let mut tbl = wtx
-                .open_table(MERKLE_TREES_TABLE)
-                .map_err(|e| FedError::Storage(e.to_string()))?;
+            let mut tbl = wtx.open_table(MERKLE_TREES_TABLE).db_err()?;
             let keys: Vec<(u32, u8, u32)> = tbl
                 .range((tree_id, 0u8, 0u32)..=(tree_id, u8::MAX, u32::MAX))
-                .map_err(|e| FedError::Storage(e.to_string()))?
+                .db_err()?
                 .map(|res| res.map(|(k, _)| k.value()))
                 .collect::<Result<_, _>>()
-                .map_err(|e| FedError::Storage(e.to_string()))?;
+                .db_err()?;
             let count = keys.len();
             for k in keys {
-                tbl.remove(k)
-                    .map_err(|e| FedError::Storage(e.to_string()))?;
+                tbl.remove(k).db_err()?;
             }
             count
         };
 
         // 2. Hash & prune SPENT_NULLIFIERS_TABLE partition for tree_id.
         let (pruned_nfs, nf_digest) = {
-            let mut tbl = wtx
-                .open_table(SPENT_NULLIFIERS_TABLE)
-                .map_err(|e| FedError::Storage(e.to_string()))?;
+            let mut tbl = wtx.open_table(SPENT_NULLIFIERS_TABLE).db_err()?;
             let mut hasher = blake3::Hasher::new();
             hasher.update(b"scruple-ecash-prune-nf-v1");
             hasher.update(&tree_id.to_le_bytes());
             let mut keys: Vec<Vec<u8>> = Vec::new();
+            for item in tbl
+                .range((tree_id, &[][..])..=(tree_id, &[0xffu8; 32][..]))
+                .db_err()?
             {
-                let range = tbl
-                    .range((tree_id, &[][..])..=(tree_id, &[0xffu8; 32][..]))
-                    .map_err(|e| FedError::Storage(e.to_string()))?;
-                for item in range {
-                    let (k, _) = item.map_err(|e| FedError::Storage(e.to_string()))?;
-                    let (_, nf) = k.value();
-                    hasher.update(nf);
-                    keys.push(nf.to_vec());
-                }
+                let (k, _) = item.db_err()?;
+                let (_, nf) = k.value();
+                hasher.update(nf);
+                keys.push(nf.to_vec());
             }
             let count = keys.len();
             for nf in &keys {
-                tbl.remove((tree_id, nf.as_slice()))
-                    .map_err(|e| FedError::Storage(e.to_string()))?;
+                tbl.remove((tree_id, nf.as_slice())).db_err()?;
             }
             (count, *hasher.finalize().as_bytes())
         };
 
         // 3. Prune RECOVERY_HINTS_TABLE partition for tree_id.
         let pruned_hints = {
-            let mut tbl = wtx
-                .open_table(RECOVERY_HINTS_TABLE)
-                .map_err(|e| FedError::Storage(e.to_string()))?;
+            let mut tbl = wtx.open_table(RECOVERY_HINTS_TABLE).db_err()?;
             let mut keys: Vec<Vec<u8>> = Vec::new();
+            for item in tbl
+                .range((tree_id, &[][..])..=(tree_id, &[0xffu8; 16][..]))
+                .db_err()?
             {
-                let range = tbl
-                    .range((tree_id, &[][..])..=(tree_id, &[0xffu8; 16][..]))
-                    .map_err(|e| FedError::Storage(e.to_string()))?;
-                for item in range {
-                    let (k, _) = item.map_err(|e| FedError::Storage(e.to_string()))?;
-                    let (_, tag) = k.value();
-                    keys.push(tag.to_vec());
-                }
+                let (k, _) = item.db_err()?;
+                let (_, tag) = k.value();
+                keys.push(tag.to_vec());
             }
             let count = keys.len();
             for tag in &keys {
-                tbl.remove((tree_id, tag.as_slice()))
-                    .map_err(|e| FedError::Storage(e.to_string()))?;
+                tbl.remove((tree_id, tag.as_slice())).db_err()?;
             }
             count
         };
@@ -1556,35 +1474,20 @@ impl FedStorage {
         tree_id: u32,
         nullifiers: &[Hash32],
     ) -> FedResult<Vec<NullifierState>> {
-        let meta = self
-            .load_tree_meta(tree_id)?
+        let rtx = self.db.begin_read().db_err()?;
+        let meta_tbl = rtx.open_table(MERKLE_TREE_META_TABLE).db_err()?;
+        let probe: TreeStateProbe = Self::get_json_from_table(&meta_tbl, tree_id, "tree meta")?
             .ok_or_else(|| FedError::NotFound(format!("merkle tree {tree_id}")))?;
-        if meta.state == TreeState::Pruned {
+        if probe.state == TreeState::Pruned {
             return Ok(vec![NullifierState::Pruned; nullifiers.len()]);
         }
-        let rtx = self
-            .db
-            .begin_read()
-            .map_err(|e| FedError::Storage(e.to_string()))?;
-        let spent = rtx
-            .open_table(SPENT_NULLIFIERS_TABLE)
-            .map_err(|e| FedError::Storage(e.to_string()))?;
-        let pending = rtx
-            .open_table(PENDING_NULLIFIERS_TABLE)
-            .map_err(|e| FedError::Storage(e.to_string()))?;
+        let spent = rtx.open_table(SPENT_NULLIFIERS_TABLE).db_err()?;
+        let pending = rtx.open_table(PENDING_NULLIFIERS_TABLE).db_err()?;
         let mut states = Vec::with_capacity(nullifiers.len());
         for nf in nullifiers {
-            if spent
-                .get((tree_id, nf.as_slice()))
-                .map_err(|e| FedError::Storage(e.to_string()))?
-                .is_some()
-            {
+            if spent.get((tree_id, nf.as_slice())).db_err()?.is_some() {
                 states.push(NullifierState::Spent);
-            } else if pending
-                .get((tree_id, nf.as_slice()))
-                .map_err(|e| FedError::Storage(e.to_string()))?
-                .is_some()
-            {
+            } else if pending.get((tree_id, nf.as_slice())).db_err()?.is_some() {
                 states.push(NullifierState::Pending);
             } else {
                 states.push(NullifierState::Unspent);
@@ -1600,30 +1503,19 @@ impl FedStorage {
     ) -> FedResult<()> {
         // C6 defense-in-depth: never treat nullifiers as unspent on a PRUNED sunset tree whose
         // SPENT_NULLIFIERS_TABLE partition was already wiped!
-        let meta = Self::load_tree_meta_in_wtx(wtx, tree_id)?
-            .ok_or_else(|| FedError::NotFound(format!("merkle tree {tree_id}")))?;
-        if meta.state == TreeState::Pruned {
+        let probe: TreeStateProbe =
+            Self::get_json_in_wtx(wtx, MERKLE_TREE_META_TABLE, tree_id, "tree meta")?
+                .ok_or_else(|| FedError::NotFound(format!("merkle tree {tree_id}")))?;
+        if probe.state == TreeState::Pruned {
             return Err(FedError::PrunedTree(tree_id));
         }
-        let spent = wtx
-            .open_table(SPENT_NULLIFIERS_TABLE)
-            .map_err(|e| FedError::Storage(e.to_string()))?;
-        let pending = wtx
-            .open_table(PENDING_NULLIFIERS_TABLE)
-            .map_err(|e| FedError::Storage(e.to_string()))?;
+        let spent = wtx.open_table(SPENT_NULLIFIERS_TABLE).db_err()?;
+        let pending = wtx.open_table(PENDING_NULLIFIERS_TABLE).db_err()?;
         for nf in nullifiers {
-            if spent
-                .get((tree_id, nf.as_slice()))
-                .map_err(|e| FedError::Storage(e.to_string()))?
-                .is_some()
-            {
+            if spent.get((tree_id, nf.as_slice())).db_err()?.is_some() {
                 return Err(FedError::NullifierAlreadySpent);
             }
-            if pending
-                .get((tree_id, nf.as_slice()))
-                .map_err(|e| FedError::Storage(e.to_string()))?
-                .is_some()
-            {
+            if pending.get((tree_id, nf.as_slice())).db_err()?.is_some() {
                 return Err(FedError::NullifierPending);
             }
         }
@@ -1636,13 +1528,9 @@ impl FedStorage {
         nullifiers: &[Hash32],
         epoch_id: u64,
     ) -> FedResult<()> {
-        let mut spent = wtx
-            .open_table(SPENT_NULLIFIERS_TABLE)
-            .map_err(|e| FedError::Storage(e.to_string()))?;
+        let mut spent = wtx.open_table(SPENT_NULLIFIERS_TABLE).db_err()?;
         for nf in nullifiers {
-            spent
-                .insert((tree_id, nf.as_slice()), epoch_id)
-                .map_err(|e| FedError::Storage(e.to_string()))?;
+            spent.insert((tree_id, nf.as_slice()), epoch_id).db_err()?;
         }
         Ok(())
     }
@@ -1653,13 +1541,11 @@ impl FedStorage {
         nullifiers: &[Hash32],
         melt_quote_id: &str,
     ) -> FedResult<()> {
-        let mut pending = wtx
-            .open_table(PENDING_NULLIFIERS_TABLE)
-            .map_err(|e| FedError::Storage(e.to_string()))?;
+        let mut pending = wtx.open_table(PENDING_NULLIFIERS_TABLE).db_err()?;
         for nf in nullifiers {
             pending
                 .insert((tree_id, nf.as_slice()), melt_quote_id)
-                .map_err(|e| FedError::Storage(e.to_string()))?;
+                .db_err()?;
         }
         Ok(())
     }
@@ -1669,13 +1555,9 @@ impl FedStorage {
         tree_id: u32,
         nullifiers: &[Hash32],
     ) -> FedResult<()> {
-        let mut pending = wtx
-            .open_table(PENDING_NULLIFIERS_TABLE)
-            .map_err(|e| FedError::Storage(e.to_string()))?;
+        let mut pending = wtx.open_table(PENDING_NULLIFIERS_TABLE).db_err()?;
         for nf in nullifiers {
-            pending
-                .remove((tree_id, nf.as_slice()))
-                .map_err(|e| FedError::Storage(e.to_string()))?;
+            pending.remove((tree_id, nf.as_slice())).db_err()?;
         }
         Ok(())
     }
@@ -1686,18 +1568,10 @@ impl FedStorage {
         nullifiers: &[Hash32],
         quote_id: &str,
     ) -> FedResult<bool> {
-        let rtx = self
-            .db
-            .begin_read()
-            .map_err(|e| FedError::Storage(e.to_string()))?;
-        let pending = rtx
-            .open_table(PENDING_NULLIFIERS_TABLE)
-            .map_err(|e| FedError::Storage(e.to_string()))?;
+        let rtx = self.db.begin_read().db_err()?;
+        let pending = rtx.open_table(PENDING_NULLIFIERS_TABLE).db_err()?;
         for nf in nullifiers {
-            let Some(val) = pending
-                .get((tree_id, nf.as_slice()))
-                .map_err(|e| FedError::Storage(e.to_string()))?
-            else {
+            let Some(val) = pending.get((tree_id, nf.as_slice())).db_err()? else {
                 return Ok(false);
             };
             if val.value() != quote_id {
@@ -1708,16 +1582,11 @@ impl FedStorage {
     }
 
     pub fn has_pending_nullifiers_for_tree(&self, tree_id: u32) -> FedResult<bool> {
-        let rtx = self
-            .db
-            .begin_read()
-            .map_err(|e| FedError::Storage(e.to_string()))?;
-        let pending = rtx
-            .open_table(PENDING_NULLIFIERS_TABLE)
-            .map_err(|e| FedError::Storage(e.to_string()))?;
+        let rtx = self.db.begin_read().db_err()?;
+        let pending = rtx.open_table(PENDING_NULLIFIERS_TABLE).db_err()?;
         let mut iter = pending
             .range((tree_id, &[][..])..=(tree_id, &[0xffu8; 32][..]))
-            .map_err(|e| FedError::Storage(e.to_string()))?;
+            .db_err()?;
         Ok(iter.next().is_some())
     }
 
@@ -1727,27 +1596,23 @@ impl FedStorage {
         wtx: &WriteTransaction,
         quote: &StoredDepositQuote,
     ) -> FedResult<()> {
-        let bytes = serde_json::to_vec(quote)
-            .map_err(|e| FedError::Storage(format!("encode deposit quote: {e}")))?;
-        {
-            let mut tbl = wtx
-                .open_table(FED_DEPOSITS_TABLE)
-                .map_err(|e| FedError::Storage(e.to_string()))?;
-            tbl.insert(quote.quote_id.as_str(), bytes.as_slice())
-                .map_err(|e| FedError::Storage(e.to_string()))?;
-        }
-        let mut idx = wtx
-            .open_table(UNPAID_DEPOSIT_EXPIRY_TABLE)
-            .map_err(|e| FedError::Storage(e.to_string()))?;
+        Self::put_json_in_wtx(
+            wtx,
+            FED_DEPOSITS_TABLE,
+            quote.quote_id.as_str(),
+            quote,
+            "deposit quote",
+        )?;
+        let mut idx = wtx.open_table(UNPAID_DEPOSIT_EXPIRY_TABLE).db_err()?;
         if matches!(
             quote.state,
             MintQuoteState::Unpaid | MintQuoteState::SeenMempool
         ) {
             idx.insert((quote.expiry_unix, quote.quote_id.as_str()), ())
-                .map_err(|e| FedError::Storage(e.to_string()))?;
+                .db_err()?;
         } else {
             idx.remove((quote.expiry_unix, quote.quote_id.as_str()))
-                .map_err(|e| FedError::Storage(e.to_string()))?;
+                .db_err()?;
         }
         Ok(())
     }
@@ -1756,18 +1621,7 @@ impl FedStorage {
         wtx: &WriteTransaction,
         quote_id: &str,
     ) -> FedResult<Option<StoredDepositQuote>> {
-        let tbl = wtx
-            .open_table(FED_DEPOSITS_TABLE)
-            .map_err(|e| FedError::Storage(e.to_string()))?;
-        let Some(guard) = tbl
-            .get(quote_id)
-            .map_err(|e| FedError::Storage(e.to_string()))?
-        else {
-            return Ok(None);
-        };
-        let q = serde_json::from_slice(guard.value())
-            .map_err(|e| FedError::Storage(format!("decode deposit quote: {e}")))?;
-        Ok(Some(q))
+        Self::get_json_in_wtx(wtx, FED_DEPOSITS_TABLE, quote_id, "deposit quote")
     }
 
     /// Deterministically transition all `Unpaid | SeenMempool` deposit quotes with
@@ -1777,99 +1631,38 @@ impl FedStorage {
         wtx: &WriteTransaction,
         now_unix: u64,
     ) -> FedResult<usize> {
-        if now_unix == 0 {
-            return Ok(0);
-        }
-        let expired_keys: Vec<(u64, String)> = {
-            let idx = wtx
-                .open_table(UNPAID_DEPOSIT_EXPIRY_TABLE)
-                .map_err(|e| FedError::Storage(e.to_string()))?;
-            let mut out = Vec::new();
-            for item in idx
-                .range(..(now_unix, ""))
-                .map_err(|e| FedError::Storage(e.to_string()))?
-            {
-                let (k, _) = item.map_err(|e| FedError::Storage(e.to_string()))?;
-                let (exp, qid) = k.value();
-                out.push((exp, qid.to_string()));
-            }
-            out
-        };
-        let mut count = 0usize;
-        for (exp, qid) in expired_keys {
-            if let Some(mut q) = Self::load_deposit_in_wtx(wtx, &qid)? {
-                if matches!(
+        Self::expire_unpaid_quotes_in_wtx(
+            wtx,
+            UNPAID_DEPOSIT_EXPIRY_TABLE,
+            now_unix,
+            Self::load_deposit_in_wtx,
+            |q| {
+                matches!(
                     q.state,
                     MintQuoteState::Unpaid | MintQuoteState::SeenMempool
                 ) && now_unix > q.expiry_unix
-                {
-                    q.state = MintQuoteState::Expired;
-                    Self::write_deposit_in_wtx(wtx, &q)?;
-                    count += 1;
-                    continue;
-                }
-            }
-            // Remove any stale index entry whose primary record is already non-unpaid or absent.
-            let mut idx = wtx
-                .open_table(UNPAID_DEPOSIT_EXPIRY_TABLE)
-                .map_err(|e| FedError::Storage(e.to_string()))?;
-            idx.remove((exp, qid.as_str()))
-                .map_err(|e| FedError::Storage(e.to_string()))?;
-        }
-        Ok(count)
+            },
+            |q| q.state = MintQuoteState::Expired,
+            Self::write_deposit_in_wtx,
+        )
     }
 
     pub fn load_deposit(&self, quote_id: &str) -> FedResult<Option<StoredDepositQuote>> {
-        let rtx = self
-            .db
-            .begin_read()
-            .map_err(|e| FedError::Storage(e.to_string()))?;
-        let tbl = rtx
-            .open_table(FED_DEPOSITS_TABLE)
-            .map_err(|e| FedError::Storage(e.to_string()))?;
-        let Some(guard) = tbl
-            .get(quote_id)
-            .map_err(|e| FedError::Storage(e.to_string()))?
-        else {
-            return Ok(None);
-        };
-        let q = serde_json::from_slice(guard.value())
-            .map_err(|e| FedError::Storage(format!("decode deposit quote: {e}")))?;
-        Ok(Some(q))
+        self.get_json(FED_DEPOSITS_TABLE, quote_id, "deposit quote")
     }
 
     pub fn list_all_deposits(&self) -> FedResult<Vec<StoredDepositQuote>> {
-        let rtx = self
-            .db
-            .begin_read()
-            .map_err(|e| FedError::Storage(e.to_string()))?;
-        let tbl = rtx
-            .open_table(FED_DEPOSITS_TABLE)
-            .map_err(|e| FedError::Storage(e.to_string()))?;
-        let mut out = Vec::new();
-        for item in tbl.iter().map_err(|e| FedError::Storage(e.to_string()))? {
-            let (_, val) = item.map_err(|e| FedError::Storage(e.to_string()))?;
-            let q: StoredDepositQuote = serde_json::from_slice(val.value())
-                .map_err(|e| FedError::Storage(format!("decode deposit quote: {e}")))?;
-            out.push(q);
-        }
-        Ok(out)
+        self.list_json(FED_DEPOSITS_TABLE, "deposit quote")
     }
 
     /// Returns `true` if any persisted deposit quote in `FED_DEPOSITS_TABLE` already uses `addr_hash` (C2).
     pub fn has_deposit_with_addr_hash(&self, addr_hash: &Hash32) -> FedResult<bool> {
-        let rtx = self
-            .db
-            .begin_read()
-            .map_err(|e| FedError::Storage(e.to_string()))?;
-        let tbl = rtx
-            .open_table(FED_DEPOSITS_TABLE)
-            .map_err(|e| FedError::Storage(e.to_string()))?;
-        for item in tbl.iter().map_err(|e| FedError::Storage(e.to_string()))? {
-            let (_, val) = item.map_err(|e| FedError::Storage(e.to_string()))?;
-            let q: StoredDepositQuote = serde_json::from_slice(val.value())
-                .map_err(|e| FedError::Storage(format!("decode deposit quote: {e}")))?;
-            if &q.addr_hash == addr_hash {
+        let rtx = self.db.begin_read().db_err()?;
+        let tbl = rtx.open_table(FED_DEPOSITS_TABLE).db_err()?;
+        for item in tbl.iter().db_err()? {
+            let (_, val) = item.db_err()?;
+            let probe: DepositAddrHashProbe = decode_json(val.value(), "deposit quote")?;
+            if &probe.addr_hash == addr_hash {
                 return Ok(true);
             }
         }
@@ -1879,19 +1672,13 @@ impl FedStorage {
     /// Collect all `addr_hash`es currently assigned to deposit quotes in `FED_DEPOSITS_TABLE`
     /// in a single linear scan (avoids O(UTXOs × deposits) nested scans under engine lock).
     pub fn deposit_addr_hashes(&self) -> FedResult<BTreeSet<Hash32>> {
-        let rtx = self
-            .db
-            .begin_read()
-            .map_err(|e| FedError::Storage(e.to_string()))?;
-        let tbl = rtx
-            .open_table(FED_DEPOSITS_TABLE)
-            .map_err(|e| FedError::Storage(e.to_string()))?;
+        let rtx = self.db.begin_read().db_err()?;
+        let tbl = rtx.open_table(FED_DEPOSITS_TABLE).db_err()?;
         let mut out = BTreeSet::new();
-        for item in tbl.iter().map_err(|e| FedError::Storage(e.to_string()))? {
-            let (_, val) = item.map_err(|e| FedError::Storage(e.to_string()))?;
-            let q: StoredDepositQuote = serde_json::from_slice(val.value())
-                .map_err(|e| FedError::Storage(format!("decode deposit quote: {e}")))?;
-            out.insert(q.addr_hash);
+        for item in tbl.iter().db_err()? {
+            let (_, val) = item.db_err()?;
+            let probe: DepositAddrHashProbe = decode_json(val.value(), "deposit quote")?;
+            out.insert(probe.addr_hash);
         }
         Ok(out)
     }
@@ -1900,41 +1687,11 @@ impl FedStorage {
     /// Counts both `Unpaid` and `SeenMempool` (pre-confirmation) via `UNPAID_DEPOSIT_EXPIRY_TABLE`
     /// in `O(active)` without decoding historical quotes.
     pub fn count_active_unpaid_deposits(&self, now_unix: u64) -> FedResult<usize> {
-        let rtx = self
-            .db
-            .begin_read()
-            .map_err(|e| FedError::Storage(e.to_string()))?;
-        let idx = rtx
-            .open_table(UNPAID_DEPOSIT_EXPIRY_TABLE)
-            .map_err(|e| FedError::Storage(e.to_string()))?;
-        let mut count = 0usize;
-        for item in idx
-            .range((now_unix, "")..)
-            .map_err(|e| FedError::Storage(e.to_string()))?
-        {
-            let _ = item.map_err(|e| FedError::Storage(e.to_string()))?;
-            count += 1;
-        }
-        Ok(count)
+        self.count_expiry_index_from(UNPAID_DEPOSIT_EXPIRY_TABLE, now_unix)
     }
 
     pub fn count_active_unpaid_melts(&self, now_unix: u64) -> FedResult<usize> {
-        let rtx = self
-            .db
-            .begin_read()
-            .map_err(|e| FedError::Storage(e.to_string()))?;
-        let idx = rtx
-            .open_table(UNPAID_MELT_EXPIRY_TABLE)
-            .map_err(|e| FedError::Storage(e.to_string()))?;
-        let mut count = 0usize;
-        for item in idx
-            .range((now_unix, "")..)
-            .map_err(|e| FedError::Storage(e.to_string()))?
-        {
-            let _ = item.map_err(|e| FedError::Storage(e.to_string()))?;
-            count += 1;
-        }
-        Ok(count)
+        self.count_expiry_index_from(UNPAID_MELT_EXPIRY_TABLE, now_unix)
     }
 
     fn deposit_outpoint_key(txid: &Hash32, out_index: u32) -> [u8; 36] {
@@ -1950,33 +1707,18 @@ impl FedStorage {
         txid: &Hash32,
         out_index: u32,
     ) -> FedResult<Option<String>> {
-        let rtx = self
-            .db
-            .begin_read()
-            .map_err(|e| FedError::Storage(e.to_string()))?;
-        let tbl = rtx
-            .open_table(CREDITED_DEPOSIT_OUTPOINTS_TABLE)
-            .map_err(|e| FedError::Storage(e.to_string()))?;
+        let rtx = self.db.begin_read().db_err()?;
+        let tbl = rtx.open_table(CREDITED_DEPOSIT_OUTPOINTS_TABLE).db_err()?;
         let key = Self::deposit_outpoint_key(txid, out_index);
-        let guard = tbl
-            .get(key.as_slice())
-            .map_err(|e| FedError::Storage(e.to_string()))?;
+        let guard = tbl.get(key.as_slice()).db_err()?;
         Ok(guard.map(|g| g.value().to_string()))
     }
 
     /// Check whether a `GovernanceCert` digest has already been committed (#9 replay protection).
     pub fn is_gov_cert_used(&self, cert_digest: &Hash32) -> FedResult<bool> {
-        let rtx = self
-            .db
-            .begin_read()
-            .map_err(|e| FedError::Storage(e.to_string()))?;
-        let tbl = rtx
-            .open_table(USED_GOV_CERTS_TABLE)
-            .map_err(|e| FedError::Storage(e.to_string()))?;
-        Ok(tbl
-            .get(cert_digest)
-            .map_err(|e| FedError::Storage(e.to_string()))?
-            .is_some())
+        let rtx = self.db.begin_read().db_err()?;
+        let tbl = rtx.open_table(USED_GOV_CERTS_TABLE).db_err()?;
+        Ok(tbl.get(cert_digest).db_err()?.is_some())
     }
 
     /// Atomically record `cert_digest -> committed_epoch_seq` in `USED_GOV_CERTS_TABLE`,
@@ -1986,20 +1728,13 @@ impl FedStorage {
         cert_digest: &Hash32,
         committed_epoch_seq: u64,
     ) -> FedResult<()> {
-        let mut tbl = wtx
-            .open_table(USED_GOV_CERTS_TABLE)
-            .map_err(|e| FedError::Storage(e.to_string()))?;
-        if tbl
-            .get(cert_digest)
-            .map_err(|e| FedError::Storage(e.to_string()))?
-            .is_some()
-        {
+        let mut tbl = wtx.open_table(USED_GOV_CERTS_TABLE).db_err()?;
+        if tbl.get(cert_digest).db_err()?.is_some() {
             return Err(FedError::InvalidRequest(
                 "governance certificate already used".into(),
             ));
         }
-        tbl.insert(cert_digest, committed_epoch_seq)
-            .map_err(|e| FedError::Storage(e.to_string()))?;
+        tbl.insert(cert_digest, committed_epoch_seq).db_err()?;
         Ok(())
     }
 
@@ -2010,15 +1745,10 @@ impl FedStorage {
         outpoints: &[(Hash32, u32)],
         quote_id: &str,
     ) -> FedResult<()> {
-        let mut tbl = wtx
-            .open_table(CREDITED_DEPOSIT_OUTPOINTS_TABLE)
-            .map_err(|e| FedError::Storage(e.to_string()))?;
+        let mut tbl = wtx.open_table(CREDITED_DEPOSIT_OUTPOINTS_TABLE).db_err()?;
         for &(txid, out_index) in outpoints {
             let key = Self::deposit_outpoint_key(&txid, out_index);
-            if let Some(existing) = tbl
-                .get(key.as_slice())
-                .map_err(|e| FedError::Storage(e.to_string()))?
-            {
+            if let Some(existing) = tbl.get(key.as_slice()).db_err()? {
                 if existing.value() != quote_id {
                     return Err(FedError::Conflict(format!(
                         "L1 deposit outpoint {}:{} already credited to quote {}",
@@ -2028,8 +1758,7 @@ impl FedStorage {
                     )));
                 }
             }
-            tbl.insert(key.as_slice(), quote_id)
-                .map_err(|e| FedError::Storage(e.to_string()))?;
+            tbl.insert(key.as_slice(), quote_id).db_err()?;
         }
         Ok(())
     }
@@ -2037,24 +1766,20 @@ impl FedStorage {
     // --- Melts (`MELTS_TABLE`) ---
 
     pub fn write_melt_in_wtx(wtx: &WriteTransaction, melt: &StoredMeltRecord) -> FedResult<()> {
-        let bytes = serde_json::to_vec(melt)
-            .map_err(|e| FedError::Storage(format!("encode melt record: {e}")))?;
-        {
-            let mut tbl = wtx
-                .open_table(MELTS_TABLE)
-                .map_err(|e| FedError::Storage(e.to_string()))?;
-            tbl.insert(melt.quote_id.as_str(), bytes.as_slice())
-                .map_err(|e| FedError::Storage(e.to_string()))?;
-        }
-        let mut idx = wtx
-            .open_table(UNPAID_MELT_EXPIRY_TABLE)
-            .map_err(|e| FedError::Storage(e.to_string()))?;
+        Self::put_json_in_wtx(
+            wtx,
+            MELTS_TABLE,
+            melt.quote_id.as_str(),
+            melt,
+            "melt record",
+        )?;
+        let mut idx = wtx.open_table(UNPAID_MELT_EXPIRY_TABLE).db_err()?;
         if melt.state == MeltState::Unpaid {
             idx.insert((melt.expiry_unix, melt.quote_id.as_str()), ())
-                .map_err(|e| FedError::Storage(e.to_string()))?;
+                .db_err()?;
         } else {
             idx.remove((melt.expiry_unix, melt.quote_id.as_str()))
-                .map_err(|e| FedError::Storage(e.to_string()))?;
+                .db_err()?;
         }
         Ok(())
     }
@@ -2063,96 +1788,30 @@ impl FedStorage {
         wtx: &WriteTransaction,
         quote_id: &str,
     ) -> FedResult<Option<StoredMeltRecord>> {
-        let tbl = wtx
-            .open_table(MELTS_TABLE)
-            .map_err(|e| FedError::Storage(e.to_string()))?;
-        let Some(guard) = tbl
-            .get(quote_id)
-            .map_err(|e| FedError::Storage(e.to_string()))?
-        else {
-            return Ok(None);
-        };
-        let m = serde_json::from_slice(guard.value())
-            .map_err(|e| FedError::Storage(format!("decode melt record: {e}")))?;
-        Ok(Some(m))
+        Self::get_json_in_wtx(wtx, MELTS_TABLE, quote_id, "melt record")
     }
 
     /// Deterministically transition all `Unpaid` melt quotes with `now_unix > expiry_unix` to
     /// `Expired` inside `wtx`.
     /// Uses `UNPAID_MELT_EXPIRY_TABLE` so cost is `O(expired)` rather than scanning all history.
     pub fn expire_unpaid_melts_in_wtx(wtx: &WriteTransaction, now_unix: u64) -> FedResult<usize> {
-        if now_unix == 0 {
-            return Ok(0);
-        }
-        let expired_keys: Vec<(u64, String)> = {
-            let idx = wtx
-                .open_table(UNPAID_MELT_EXPIRY_TABLE)
-                .map_err(|e| FedError::Storage(e.to_string()))?;
-            let mut out = Vec::new();
-            for item in idx
-                .range(..(now_unix, ""))
-                .map_err(|e| FedError::Storage(e.to_string()))?
-            {
-                let (k, _) = item.map_err(|e| FedError::Storage(e.to_string()))?;
-                let (exp, qid) = k.value();
-                out.push((exp, qid.to_string()));
-            }
-            out
-        };
-        let mut count = 0usize;
-        for (exp, qid) in expired_keys {
-            if let Some(mut m) = Self::load_melt_in_wtx(wtx, &qid)? {
-                if m.state == MeltState::Unpaid && now_unix > m.expiry_unix {
-                    m.state = MeltState::Expired;
-                    Self::write_melt_in_wtx(wtx, &m)?;
-                    count += 1;
-                    continue;
-                }
-            }
-            let mut idx = wtx
-                .open_table(UNPAID_MELT_EXPIRY_TABLE)
-                .map_err(|e| FedError::Storage(e.to_string()))?;
-            idx.remove((exp, qid.as_str()))
-                .map_err(|e| FedError::Storage(e.to_string()))?;
-        }
-        Ok(count)
+        Self::expire_unpaid_quotes_in_wtx(
+            wtx,
+            UNPAID_MELT_EXPIRY_TABLE,
+            now_unix,
+            Self::load_melt_in_wtx,
+            |m| m.state == MeltState::Unpaid && now_unix > m.expiry_unix,
+            |m| m.state = MeltState::Expired,
+            Self::write_melt_in_wtx,
+        )
     }
 
     pub fn load_melt(&self, quote_id: &str) -> FedResult<Option<StoredMeltRecord>> {
-        let rtx = self
-            .db
-            .begin_read()
-            .map_err(|e| FedError::Storage(e.to_string()))?;
-        let tbl = rtx
-            .open_table(MELTS_TABLE)
-            .map_err(|e| FedError::Storage(e.to_string()))?;
-        let Some(guard) = tbl
-            .get(quote_id)
-            .map_err(|e| FedError::Storage(e.to_string()))?
-        else {
-            return Ok(None);
-        };
-        let m = serde_json::from_slice(guard.value())
-            .map_err(|e| FedError::Storage(format!("decode melt record: {e}")))?;
-        Ok(Some(m))
+        self.get_json(MELTS_TABLE, quote_id, "melt record")
     }
 
     pub fn list_all_melts(&self) -> FedResult<Vec<StoredMeltRecord>> {
-        let rtx = self
-            .db
-            .begin_read()
-            .map_err(|e| FedError::Storage(e.to_string()))?;
-        let tbl = rtx
-            .open_table(MELTS_TABLE)
-            .map_err(|e| FedError::Storage(e.to_string()))?;
-        let mut out = Vec::new();
-        for item in tbl.iter().map_err(|e| FedError::Storage(e.to_string()))? {
-            let (_, val) = item.map_err(|e| FedError::Storage(e.to_string()))?;
-            let m: StoredMeltRecord = serde_json::from_slice(val.value())
-                .map_err(|e| FedError::Storage(format!("decode melt record: {e}")))?;
-            out.push(m);
-        }
-        Ok(out)
+        self.list_json(MELTS_TABLE, "melt record")
     }
 
     // --- Idempotency tables (`SWAP_IDEMPOTENCY_TABLE` & `MELT_IDEMPOTENCY_TABLE`) ---
@@ -2170,13 +1829,11 @@ impl FedStorage {
             request_hash: entry.request_hash,
             response: CompactSwapResponse::from(&entry.response),
         };
-        serde_json::to_vec(&compact)
-            .map_err(|e| FedError::Storage(format!("encode swap idempotency: {e}")))
+        encode_json(&compact, "swap idempotency")
     }
 
     fn decode_swap_idempotency(bytes: &[u8]) -> FedResult<StoredSwapIdempotency> {
-        let compact: CompactStoredSwapIdempotency = serde_json::from_slice(bytes)
-            .map_err(|e| FedError::Storage(format!("decode swap idempotency: {e}")))?;
+        let compact: CompactStoredSwapIdempotency = decode_json(bytes, "swap idempotency")?;
         Ok(StoredSwapIdempotency {
             request_hash: compact.request_hash,
             response: compact.response.into(),
@@ -2207,22 +1864,16 @@ impl FedStorage {
         Tbl: ReadableTable<&'static str, &'static [u8]>,
         F: Fn(&[u8]) -> FedResult<T>,
     {
-        if let Some(guard) = tbl
-            .get(Self::swap_req_key(request_id).as_str())
-            .map_err(|e| FedError::Storage(e.to_string()))?
-        {
+        if let Some(guard) = tbl.get(Self::swap_req_key(request_id).as_str()).db_err()? {
             return Ok(Some(decode(guard.value())?));
         }
         if let Some(guard) = tbl
             .get(Self::swap_nf_key(in_tree_id, nf0).as_str())
-            .map_err(|e| FedError::Storage(e.to_string()))?
+            .db_err()?
         {
             if let Some(target_req_id) = Self::decode_idempotency_ptr(guard.value()) {
                 let target_key = Self::swap_req_key(target_req_id);
-                if let Some(target_guard) = tbl
-                    .get(target_key.as_str())
-                    .map_err(|e| FedError::Storage(e.to_string()))?
-                {
+                if let Some(target_guard) = tbl.get(target_key.as_str()).db_err()? {
                     return Ok(Some(decode(target_guard.value())?));
                 }
                 return Ok(None);
@@ -2238,9 +1889,7 @@ impl FedStorage {
         in_tree_id: u32,
         nf0: &Hash32,
     ) -> FedResult<Option<StoredSwapIdempotency>> {
-        let tbl = wtx
-            .open_table(SWAP_IDEMPOTENCY_TABLE)
-            .map_err(|e| FedError::Storage(e.to_string()))?;
+        let tbl = wtx.open_table(SWAP_IDEMPOTENCY_TABLE).db_err()?;
         Self::resolve_idempotency_entry(
             &tbl,
             request_id,
@@ -2256,13 +1905,8 @@ impl FedStorage {
         in_tree_id: u32,
         nf0: &Hash32,
     ) -> FedResult<Option<StoredSwapIdempotency>> {
-        let rtx = self
-            .db
-            .begin_read()
-            .map_err(|e| FedError::Storage(e.to_string()))?;
-        let tbl = rtx
-            .open_table(SWAP_IDEMPOTENCY_TABLE)
-            .map_err(|e| FedError::Storage(e.to_string()))?;
+        let rtx = self.db.begin_read().db_err()?;
+        let tbl = rtx.open_table(SWAP_IDEMPOTENCY_TABLE).db_err()?;
         Self::resolve_idempotency_entry(
             &tbl,
             request_id,
@@ -2282,26 +1926,22 @@ impl FedStorage {
         let bytes = Self::encode_swap_idempotency(entry)?;
         let ptr = Self::encode_idempotency_ptr(request_id);
         {
-            let mut tbl = wtx
-                .open_table(SWAP_IDEMPOTENCY_TABLE)
-                .map_err(|e| FedError::Storage(e.to_string()))?;
+            let mut tbl = wtx.open_table(SWAP_IDEMPOTENCY_TABLE).db_err()?;
             tbl.insert(Self::swap_req_key(request_id).as_str(), bytes.as_slice())
-                .map_err(|e| FedError::Storage(e.to_string()))?;
+                .db_err()?;
             // Store only a compact `ptr:<request_id>` under the secondary nullifier key instead
             // of duplicating the full SwapResponse + ML-DSA-65 signatures twice on disk.
             tbl.insert(Self::swap_nf_key(in_tree_id, nf0).as_str(), ptr.as_slice())
-                .map_err(|e| FedError::Storage(e.to_string()))?;
+                .db_err()?;
         }
         {
             let mut exp_val = [0u8; 36];
             exp_val[..4].copy_from_slice(&in_tree_id.to_le_bytes());
             exp_val[4..].copy_from_slice(nf0);
-            let mut exp_tbl = wtx
-                .open_table(SWAP_IDEMPOTENCY_EXPIRY_TABLE)
-                .map_err(|e| FedError::Storage(e.to_string()))?;
-            exp_tbl
+            wtx.open_table(SWAP_IDEMPOTENCY_EXPIRY_TABLE)
+                .db_err()?
                 .insert((entry.response.epoch_timestamp, request_id), &exp_val[..])
-                .map_err(|e| FedError::Storage(e.to_string()))?;
+                .db_err()?;
         }
         Ok(())
     }
@@ -2319,21 +1959,16 @@ impl FedStorage {
         }
         let mut expired: Vec<(u64, String, u32, Hash32)> = Vec::new();
         {
-            let rtx = self
-                .db
-                .begin_read()
-                .map_err(|e| FedError::Storage(e.to_string()))?;
-            let exp_tbl = rtx
-                .open_table(SWAP_IDEMPOTENCY_EXPIRY_TABLE)
-                .map_err(|e| FedError::Storage(e.to_string()))?;
+            let rtx = self.db.begin_read().db_err()?;
+            let exp_tbl = rtx.open_table(SWAP_IDEMPOTENCY_EXPIRY_TABLE).db_err()?;
             for item in exp_tbl
                 .range((0u64, "")..=(cutoff_ts, "\u{10ffff}"))
-                .map_err(|e| FedError::Storage(e.to_string()))?
+                .db_err()?
             {
                 if expired.len() >= max_delete {
                     break;
                 }
-                let (k, val) = item.map_err(|e| FedError::Storage(e.to_string()))?;
+                let (k, val) = item.db_err()?;
                 let (ts, req_id) = k.value();
                 if ts > cutoff_ts {
                     break;
@@ -2354,19 +1989,14 @@ impl FedStorage {
 
         let wtx = self.begin_write()?;
         {
-            let mut tbl = wtx
-                .open_table(SWAP_IDEMPOTENCY_TABLE)
-                .map_err(|e| FedError::Storage(e.to_string()))?;
-            let mut exp_tbl = wtx
-                .open_table(SWAP_IDEMPOTENCY_EXPIRY_TABLE)
-                .map_err(|e| FedError::Storage(e.to_string()))?;
+            let mut tbl = wtx.open_table(SWAP_IDEMPOTENCY_TABLE).db_err()?;
+            let mut exp_tbl = wtx.open_table(SWAP_IDEMPOTENCY_EXPIRY_TABLE).db_err()?;
             for (ts, req_id, in_tree_id, nf0) in &expired {
-                tbl.remove(Self::swap_req_key(req_id).as_str())
-                    .map_err(|e| FedError::Storage(e.to_string()))?;
+                tbl.remove(Self::swap_req_key(req_id).as_str()).db_err()?;
                 let nf_key = Self::swap_nf_key(*in_tree_id, nf0);
                 let remove_nf = tbl
                     .get(nf_key.as_str())
-                    .map_err(|e| FedError::Storage(e.to_string()))?
+                    .db_err()?
                     .map(|g| {
                         Self::decode_idempotency_ptr(g.value())
                             .map(|ptr_id| ptr_id == req_id.as_str())
@@ -2374,15 +2004,12 @@ impl FedStorage {
                     })
                     .unwrap_or(false);
                 if remove_nf {
-                    tbl.remove(nf_key.as_str())
-                        .map_err(|e| FedError::Storage(e.to_string()))?;
+                    tbl.remove(nf_key.as_str()).db_err()?;
                 }
-                exp_tbl
-                    .remove((*ts, req_id.as_str()))
-                    .map_err(|e| FedError::Storage(e.to_string()))?;
+                exp_tbl.remove((*ts, req_id.as_str())).db_err()?;
             }
         }
-        wtx.commit().map_err(|e| FedError::Storage(e.to_string()))?;
+        wtx.commit().db_err()?;
         Ok(expired.len())
     }
 
@@ -2392,16 +2019,10 @@ impl FedStorage {
         in_tree_id: u32,
         nf0: &Hash32,
     ) -> FedResult<Option<StoredMeltIdempotency>> {
-        let rtx = self
-            .db
-            .begin_read()
-            .map_err(|e| FedError::Storage(e.to_string()))?;
-        let tbl = rtx
-            .open_table(MELT_IDEMPOTENCY_TABLE)
-            .map_err(|e| FedError::Storage(e.to_string()))?;
+        let rtx = self.db.begin_read().db_err()?;
+        let tbl = rtx.open_table(MELT_IDEMPOTENCY_TABLE).db_err()?;
         Self::resolve_idempotency_entry(&tbl, request_id, in_tree_id, nf0, |bytes| {
-            serde_json::from_slice(bytes)
-                .map_err(|e| FedError::Storage(format!("decode melt idempotency: {e}")))
+            decode_json(bytes, "melt idempotency")
         })
     }
 
@@ -2412,16 +2033,13 @@ impl FedStorage {
         nf0: &Hash32,
         entry: &StoredMeltIdempotency,
     ) -> FedResult<()> {
-        let bytes = serde_json::to_vec(entry)
-            .map_err(|e| FedError::Storage(format!("encode melt idempotency: {e}")))?;
+        let bytes = encode_json(entry, "melt idempotency")?;
         let ptr = Self::encode_idempotency_ptr(request_id);
-        let mut tbl = wtx
-            .open_table(MELT_IDEMPOTENCY_TABLE)
-            .map_err(|e| FedError::Storage(e.to_string()))?;
+        let mut tbl = wtx.open_table(MELT_IDEMPOTENCY_TABLE).db_err()?;
         tbl.insert(Self::swap_req_key(request_id).as_str(), bytes.as_slice())
-            .map_err(|e| FedError::Storage(e.to_string()))?;
+            .db_err()?;
         tbl.insert(Self::swap_nf_key(in_tree_id, nf0).as_str(), ptr.as_slice())
-            .map_err(|e| FedError::Storage(e.to_string()))?;
+            .db_err()?;
         Ok(())
     }
 
@@ -2434,12 +2052,37 @@ impl FedStorage {
         in_tree_id: u32,
         nf0: &Hash32,
     ) -> FedResult<()> {
-        let mut tbl = wtx
-            .open_table(MELT_IDEMPOTENCY_TABLE)
-            .map_err(|e| FedError::Storage(e.to_string()))?;
-        tbl.remove(Self::swap_nf_key(in_tree_id, nf0).as_str())
-            .map_err(|e| FedError::Storage(e.to_string()))?;
+        wtx.open_table(MELT_IDEMPOTENCY_TABLE)
+            .db_err()?
+            .remove(Self::swap_nf_key(in_tree_id, nf0).as_str())
+            .db_err()?;
         Ok(())
+    }
+
+    fn has_inflight_melts_in_table<Tbl>(tbl: &Tbl, tree_id: u32) -> FedResult<bool>
+    where
+        Tbl: ReadableTable<&'static str, &'static [u8]>,
+    {
+        for item in tbl.iter().db_err()? {
+            let (_, val) = item.db_err()?;
+            let probe: MeltTreeProbe = decode_json(val.value(), "melt record")?;
+            if matches!(
+                probe.state,
+                MeltState::Pending | MeltState::AwaitingRefill | MeltState::Broadcast
+            ) && probe.out_tree_id == Some(tree_id)
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Read-only check returning `true` if any in-flight melt (`Pending | AwaitingRefill | Broadcast`)
+    /// targets `tree_id` for its held change/refund commitments.
+    pub fn has_inflight_melts_targeting_tree(&self, tree_id: u32) -> FedResult<bool> {
+        let rtx = self.db.begin_read().db_err()?;
+        let tbl = rtx.open_table(MELTS_TABLE).db_err()?;
+        Self::has_inflight_melts_in_table(&tbl, tree_id)
     }
 
     /// Returns `true` if any in-flight melt (`Pending | AwaitingRefill | Broadcast`) targets
@@ -2448,22 +2091,8 @@ impl FedStorage {
         wtx: &WriteTransaction,
         tree_id: u32,
     ) -> FedResult<bool> {
-        let tbl = wtx
-            .open_table(MELTS_TABLE)
-            .map_err(|e| FedError::Storage(e.to_string()))?;
-        for item in tbl.iter().map_err(|e| FedError::Storage(e.to_string()))? {
-            let (_, val) = item.map_err(|e| FedError::Storage(e.to_string()))?;
-            let m: StoredMeltRecord = serde_json::from_slice(val.value())
-                .map_err(|e| FedError::Storage(format!("decode melt record: {e}")))?;
-            if matches!(
-                m.state,
-                MeltState::Pending | MeltState::AwaitingRefill | MeltState::Broadcast
-            ) && m.out_tree_id == Some(tree_id)
-            {
-                return Ok(true);
-            }
-        }
-        Ok(false)
+        let tbl = wtx.open_table(MELTS_TABLE).db_err()?;
+        Self::has_inflight_melts_in_table(&tbl, tree_id)
     }
 
     // --- Recovery Hints (`RECOVERY_HINTS_TABLE`) ---
@@ -2473,45 +2102,36 @@ impl FedStorage {
         tree_id: u32,
         entries: &[(u32, RecoveryHintEnvelope)],
     ) -> FedResult<()> {
-        let mut tbl = wtx
-            .open_table(RECOVERY_HINTS_TABLE)
-            .map_err(|e| FedError::Storage(e.to_string()))?;
+        let mut tbl = wtx.open_table(RECOVERY_HINTS_TABLE).db_err()?;
         for (leaf_index, hint) in entries {
             let rec = StoredRecoveryHint {
                 leaf_index: *leaf_index,
                 ciphertext: hint.ciphertext.clone(),
             };
-            let bytes = serde_json::to_vec(&rec)
-                .map_err(|e| FedError::Storage(format!("encode recovery hint: {e}")))?;
+            let bytes = encode_json(&rec, "recovery hint")?;
             tbl.insert((tree_id, hint.tag.as_slice()), bytes.as_slice())
-                .map_err(|e| FedError::Storage(e.to_string()))?;
+                .db_err()?;
         }
         Ok(())
     }
 
     pub fn lookup_recovery_hints(&self, hint_tags: &[HintTag]) -> FedResult<Vec<RestoreHintEntry>> {
-        let trees = self.list_all_tree_metas()?;
-        let live_tree_ids: Vec<u32> = trees
-            .into_iter()
-            .filter(|m| m.state != TreeState::Pruned)
-            .map(|m| m.tree_id)
-            .collect();
-        let rtx = self
-            .db
-            .begin_read()
-            .map_err(|e| FedError::Storage(e.to_string()))?;
-        let tbl = rtx
-            .open_table(RECOVERY_HINTS_TABLE)
-            .map_err(|e| FedError::Storage(e.to_string()))?;
+        let rtx = self.db.begin_read().db_err()?;
+        let meta_tbl = rtx.open_table(MERKLE_TREE_META_TABLE).db_err()?;
+        let mut live_tree_ids = Vec::new();
+        for item in meta_tbl.iter().db_err()? {
+            let (k, val) = item.db_err()?;
+            let probe: TreeStateProbe = decode_json(val.value(), "tree meta")?;
+            if probe.state != TreeState::Pruned {
+                live_tree_ids.push(k.value());
+            }
+        }
+        let tbl = rtx.open_table(RECOVERY_HINTS_TABLE).db_err()?;
         let mut out = Vec::new();
         for tag in hint_tags {
             for &tree_id in &live_tree_ids {
-                if let Some(guard) = tbl
-                    .get((tree_id, tag.as_slice()))
-                    .map_err(|e| FedError::Storage(e.to_string()))?
-                {
-                    let rec: StoredRecoveryHint = serde_json::from_slice(guard.value())
-                        .map_err(|e| FedError::Storage(format!("decode recovery hint: {e}")))?;
+                if let Some(guard) = tbl.get((tree_id, tag.as_slice())).db_err()? {
+                    let rec: StoredRecoveryHint = decode_json(guard.value(), "recovery hint")?;
                     out.push(RestoreHintEntry {
                         tag: *tag,
                         tree_id,
@@ -2538,52 +2158,34 @@ impl FedStorage {
         wtx: &WriteTransaction,
         signer: &IsolatedHotSigner,
     ) -> FedResult<()> {
-        let bytes = serde_json::to_vec(signer)
-            .map_err(|e| FedError::Storage(format!("encode hot signer: {e}")))?;
-        let mut tbl = wtx
-            .open_table(VAULT_UTXOS_TABLE)
-            .map_err(|e| FedError::Storage(e.to_string()))?;
-        tbl.insert(VAULT_KEY_HOT_SIGNER, bytes.as_slice())
-            .map_err(|e| FedError::Storage(e.to_string()))?;
-        Ok(())
+        Self::put_json_in_wtx(
+            wtx,
+            VAULT_UTXOS_TABLE,
+            VAULT_KEY_HOT_SIGNER,
+            signer,
+            "hot signer",
+        )
     }
 
     pub fn load_hot_signer(&self) -> FedResult<Option<IsolatedHotSigner>> {
-        let rtx = self
-            .db
-            .begin_read()
-            .map_err(|e| FedError::Storage(e.to_string()))?;
-        let tbl = rtx
-            .open_table(VAULT_UTXOS_TABLE)
-            .map_err(|e| FedError::Storage(e.to_string()))?;
-        let Some(guard) = tbl
-            .get(VAULT_KEY_HOT_SIGNER)
-            .map_err(|e| FedError::Storage(e.to_string()))?
-        else {
-            return Ok(None);
-        };
-        let signer = serde_json::from_slice(guard.value())
-            .map_err(|e| FedError::Storage(format!("decode hot signer: {e}")))?;
-        Ok(Some(signer))
+        self.get_json(VAULT_UTXOS_TABLE, VAULT_KEY_HOT_SIGNER, "hot signer")
     }
 
     pub fn write_vault_utxo_in_wtx(wtx: &WriteTransaction, rec: &VaultUtxoRecord) -> FedResult<()> {
-        let bytes = serde_json::to_vec(rec)
-            .map_err(|e| FedError::Storage(format!("encode vault utxo: {e}")))?;
-        let mut tbl = wtx
-            .open_table(VAULT_UTXOS_TABLE)
-            .map_err(|e| FedError::Storage(e.to_string()))?;
-        tbl.insert(Self::utxo_key(&rec.outpoint).as_str(), bytes.as_slice())
-            .map_err(|e| FedError::Storage(e.to_string()))?;
-        Ok(())
+        Self::put_json_in_wtx(
+            wtx,
+            VAULT_UTXOS_TABLE,
+            Self::utxo_key(&rec.outpoint).as_str(),
+            rec,
+            "vault utxo",
+        )
     }
 
     pub fn remove_vault_utxo_in_wtx(wtx: &WriteTransaction, op: &OutPoint) -> FedResult<()> {
-        let mut tbl = wtx
-            .open_table(VAULT_UTXOS_TABLE)
-            .map_err(|e| FedError::Storage(e.to_string()))?;
-        tbl.remove(Self::utxo_key(op).as_str())
-            .map_err(|e| FedError::Storage(e.to_string()))?;
+        wtx.open_table(VAULT_UTXOS_TABLE)
+            .db_err()?
+            .remove(Self::utxo_key(op).as_str())
+            .db_err()?;
         Ok(())
     }
 
@@ -2595,54 +2197,28 @@ impl FedStorage {
     ) -> FedResult<()> {
         let mut to_update: Vec<(String, Vec<u8>)> = Vec::new();
         {
-            let tbl = wtx
-                .open_table(VAULT_UTXOS_TABLE)
-                .map_err(|e| FedError::Storage(e.to_string()))?;
-            for item in tbl
-                .range("utxo:".."utxo;")
-                .map_err(|e| FedError::Storage(e.to_string()))?
-            {
-                let (k, v) = item.map_err(|e| FedError::Storage(e.to_string()))?;
-                let mut rec: VaultUtxoRecord = serde_json::from_slice(v.value())
-                    .map_err(|e| FedError::Storage(format!("decode vault utxo: {e}")))?;
+            let tbl = wtx.open_table(VAULT_UTXOS_TABLE).db_err()?;
+            for item in tbl.range("utxo:".."utxo;").db_err()? {
+                let (k, v) = item.db_err()?;
+                let mut rec: VaultUtxoRecord = decode_json(v.value(), "vault utxo")?;
                 if rec.reserved_by_batch.as_deref() == Some(batch_id) {
                     rec.reserved_by_batch = None;
-                    let bytes = serde_json::to_vec(&rec)
-                        .map_err(|e| FedError::Storage(format!("encode vault utxo: {e}")))?;
-                    to_update.push((k.value().to_string(), bytes));
+                    to_update.push((k.value().to_string(), encode_json(&rec, "vault utxo")?));
                 }
             }
         }
         if !to_update.is_empty() {
-            let mut tbl = wtx
-                .open_table(VAULT_UTXOS_TABLE)
-                .map_err(|e| FedError::Storage(e.to_string()))?;
+            let mut tbl = wtx.open_table(VAULT_UTXOS_TABLE).db_err()?;
             for (k, bytes) in to_update {
-                tbl.insert(k.as_str(), bytes.as_slice())
-                    .map_err(|e| FedError::Storage(e.to_string()))?;
+                tbl.insert(k.as_str(), bytes.as_slice()).db_err()?;
             }
         }
         Ok(())
     }
 
     pub fn list_vault_utxos(&self) -> FedResult<Vec<VaultUtxoRecord>> {
-        let rtx = self
-            .db
-            .begin_read()
-            .map_err(|e| FedError::Storage(e.to_string()))?;
-        let tbl = rtx
-            .open_table(VAULT_UTXOS_TABLE)
-            .map_err(|e| FedError::Storage(e.to_string()))?;
-        let mut out = Vec::new();
-        for item in tbl
-            .range("utxo:".."utxo;")
-            .map_err(|e| FedError::Storage(e.to_string()))?
-        {
-            let (_k, v) = item.map_err(|e| FedError::Storage(e.to_string()))?;
-            let rec: VaultUtxoRecord = serde_json::from_slice(v.value())
-                .map_err(|e| FedError::Storage(format!("decode vault utxo: {e}")))?;
-            out.push(rec);
-        }
+        let mut out: Vec<VaultUtxoRecord> =
+            self.list_json_str_range(VAULT_UTXOS_TABLE, "utxo:".."utxo;", "vault utxo")?;
         out.sort_by_key(|u| u.outpoint);
         Ok(out)
     }
@@ -2651,14 +2227,13 @@ impl FedStorage {
         wtx: &WriteTransaction,
         batch: &StoredMeltBatch,
     ) -> FedResult<()> {
-        let bytes = serde_json::to_vec(batch)
-            .map_err(|e| FedError::Storage(format!("encode melt batch: {e}")))?;
-        let mut tbl = wtx
-            .open_table(VAULT_UTXOS_TABLE)
-            .map_err(|e| FedError::Storage(e.to_string()))?;
-        tbl.insert(Self::batch_key(&batch.batch_id).as_str(), bytes.as_slice())
-            .map_err(|e| FedError::Storage(e.to_string()))?;
-        Ok(())
+        Self::put_json_in_wtx(
+            wtx,
+            VAULT_UTXOS_TABLE,
+            Self::batch_key(&batch.batch_id).as_str(),
+            batch,
+            "melt batch",
+        )
     }
 
     fn transfer_key(transfer_id: &str) -> String {
@@ -2669,37 +2244,21 @@ impl FedStorage {
         wtx: &WriteTransaction,
         transfer: &StoredVaultTransfer,
     ) -> FedResult<()> {
-        let bytes = serde_json::to_vec(transfer)
-            .map_err(|e| FedError::Storage(format!("encode vault transfer: {e}")))?;
-        let mut tbl = wtx
-            .open_table(VAULT_UTXOS_TABLE)
-            .map_err(|e| FedError::Storage(e.to_string()))?;
-        tbl.insert(
+        Self::put_json_in_wtx(
+            wtx,
+            VAULT_UTXOS_TABLE,
             Self::transfer_key(&transfer.transfer_id).as_str(),
-            bytes.as_slice(),
+            transfer,
+            "vault transfer",
         )
-        .map_err(|e| FedError::Storage(e.to_string()))?;
-        Ok(())
     }
 
     pub fn list_vault_transfers(&self) -> FedResult<Vec<StoredVaultTransfer>> {
-        let rtx = self
-            .db
-            .begin_read()
-            .map_err(|e| FedError::Storage(e.to_string()))?;
-        let tbl = rtx
-            .open_table(VAULT_UTXOS_TABLE)
-            .map_err(|e| FedError::Storage(e.to_string()))?;
-        let mut out = Vec::new();
-        for item in tbl
-            .range("transfer:".."transfer;")
-            .map_err(|e| FedError::Storage(e.to_string()))?
-        {
-            let (_k, v) = item.map_err(|e| FedError::Storage(e.to_string()))?;
-            let t: StoredVaultTransfer = serde_json::from_slice(v.value())
-                .map_err(|e| FedError::Storage(format!("decode vault transfer: {e}")))?;
-            out.push(t);
-        }
+        let mut out: Vec<StoredVaultTransfer> = self.list_json_str_range(
+            VAULT_UTXOS_TABLE,
+            "transfer:".."transfer;",
+            "vault transfer",
+        )?;
         out.sort_by(|a, b| a.transfer_id.cmp(&b.transfer_id));
         Ok(out)
     }
@@ -2708,57 +2267,25 @@ impl FedStorage {
         wtx: &WriteTransaction,
         batch_id: &str,
     ) -> FedResult<Option<StoredMeltBatch>> {
-        let tbl = wtx
-            .open_table(VAULT_UTXOS_TABLE)
-            .map_err(|e| FedError::Storage(e.to_string()))?;
-        let Some(guard) = tbl
-            .get(Self::batch_key(batch_id).as_str())
-            .map_err(|e| FedError::Storage(e.to_string()))?
-        else {
-            return Ok(None);
-        };
-        let batch = serde_json::from_slice(guard.value())
-            .map_err(|e| FedError::Storage(format!("decode melt batch: {e}")))?;
-        Ok(Some(batch))
+        Self::get_json_in_wtx(
+            wtx,
+            VAULT_UTXOS_TABLE,
+            Self::batch_key(batch_id).as_str(),
+            "melt batch",
+        )
     }
 
     pub fn load_melt_batch(&self, batch_id: &str) -> FedResult<Option<StoredMeltBatch>> {
-        let rtx = self
-            .db
-            .begin_read()
-            .map_err(|e| FedError::Storage(e.to_string()))?;
-        let tbl = rtx
-            .open_table(VAULT_UTXOS_TABLE)
-            .map_err(|e| FedError::Storage(e.to_string()))?;
-        let Some(guard) = tbl
-            .get(Self::batch_key(batch_id).as_str())
-            .map_err(|e| FedError::Storage(e.to_string()))?
-        else {
-            return Ok(None);
-        };
-        let batch = serde_json::from_slice(guard.value())
-            .map_err(|e| FedError::Storage(format!("decode melt batch: {e}")))?;
-        Ok(Some(batch))
+        self.get_json(
+            VAULT_UTXOS_TABLE,
+            Self::batch_key(batch_id).as_str(),
+            "melt batch",
+        )
     }
 
     pub fn list_melt_batches(&self) -> FedResult<Vec<StoredMeltBatch>> {
-        let rtx = self
-            .db
-            .begin_read()
-            .map_err(|e| FedError::Storage(e.to_string()))?;
-        let tbl = rtx
-            .open_table(VAULT_UTXOS_TABLE)
-            .map_err(|e| FedError::Storage(e.to_string()))?;
-        let mut out = Vec::new();
-        for item in tbl
-            .range("batch:".."batch;")
-            .map_err(|e| FedError::Storage(e.to_string()))?
-        {
-            let (_k, v) = item.map_err(|e| FedError::Storage(e.to_string()))?;
-            let b: StoredMeltBatch = serde_json::from_slice(v.value())
-                .map_err(|e| FedError::Storage(format!("decode melt batch: {e}")))?;
-            out.push(b);
-        }
+        let mut out: Vec<StoredMeltBatch> =
+            self.list_json_str_range(VAULT_UTXOS_TABLE, "batch:".."batch;", "melt batch")?;
         out.sort_by(|a, b| a.batch_id.cmp(&b.batch_id));
         Ok(out)
     }

@@ -2,14 +2,18 @@
 //! deterministic clamped consensus clock (`epoch_timestamp`), and the `StarkVerifier` trait.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use fips204::ml_dsa_65;
 use fips204::traits::{KeyGen, SerDes, Signer, Verifier};
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
+pub use scruple_cash_core::crypto::{
+    epoch_attestation_digest, DOMAIN_EPOCH_ATTEST, MLDSA65_BFT_CONTEXT,
+};
 use scruple_cash_core::{
-    blake3_domain, validate_bft_quorum_numbers, GuardianDescriptor, GuardianSignature, Hash32,
+    validate_bft_quorum_numbers, GuardianDescriptor, GuardianSignature, Hash32,
     MAX_STARK_PROOF_BYTES,
 };
 
@@ -21,12 +25,6 @@ pub const MLDSA65_PK_LEN: usize = ml_dsa_65::PK_LEN;
 pub const MLDSA65_SK_LEN: usize = ml_dsa_65::SK_LEN;
 /// ML-DSA-65 signature size in bytes (NIST FIPS-204).
 pub const MLDSA65_SIG_LEN: usize = ml_dsa_65::SIG_LEN;
-
-/// Domain separation context passed to FIPS-204 ML-DSA-65 for all SIP-0002 BFT attestations.
-pub const MLDSA65_BFT_CONTEXT: &[u8] = b"scruple-ecash-bft-v1";
-
-/// Domain separation tag for canonical epoch Merkle root attestation messages.
-pub const DOMAIN_EPOCH_ATTEST: &[u8] = b"scruple-ecash-epoch-v1";
 
 /// Default maximum forward clock step per BFT epoch (prevents <= f Byzantine guardians from
 /// jumping locktimes far ahead).
@@ -105,18 +103,23 @@ impl GuardianBftKeypair {
     }
 }
 
+/// Verify a single NIST FIPS-204 ML-DSA-65 signature using a pre-parsed `PublicKey`.
+fn verify_mldsa65_with_pk(pk: &ml_dsa_65::PublicKey, message: &[u8], sig_bytes: &[u8]) -> bool {
+    let Ok(sig_arr) = <[u8; MLDSA65_SIG_LEN]>::try_from(sig_bytes) else {
+        return false;
+    };
+    pk.verify(message, &sig_arr, MLDSA65_BFT_CONTEXT)
+}
+
 /// Verify a single NIST FIPS-204 ML-DSA-65 signature over `message`.
 pub fn verify_mldsa65_signature(pk_bytes: &[u8], message: &[u8], sig_bytes: &[u8]) -> bool {
     let Ok(pk_arr) = <[u8; MLDSA65_PK_LEN]>::try_from(pk_bytes) else {
         return false;
     };
-    let Ok(sig_arr) = <[u8; MLDSA65_SIG_LEN]>::try_from(sig_bytes) else {
-        return false;
-    };
     let Ok(pk) = ml_dsa_65::PublicKey::try_from_bytes(pk_arr) else {
         return false;
     };
-    pk.verify(message, &sig_arr, MLDSA65_BFT_CONTEXT)
+    verify_mldsa65_with_pk(&pk, message, sig_bytes)
 }
 
 /// Canonical epoch Merkle root attestation payload signed by `>= M` guardians.
@@ -133,24 +136,38 @@ pub struct EpochAttestation {
 impl EpochAttestation {
     /// Deterministic 32-byte digest committed by ML-DSA-65 guardian quorum signatures.
     pub fn digest(&self) -> Hash32 {
-        let mut buf = Vec::with_capacity(32 + 8 + 8 + 4 + 4 + 32);
-        buf.extend_from_slice(&self.federation_id);
-        buf.extend_from_slice(&self.epoch_id.to_le_bytes());
-        buf.extend_from_slice(&self.epoch_timestamp.to_le_bytes());
-        buf.extend_from_slice(&self.tree_id.to_le_bytes());
-        buf.extend_from_slice(&self.leaf_count.to_le_bytes());
-        buf.extend_from_slice(&self.anchor_root);
-        blake3_domain(DOMAIN_EPOCH_ATTEST, &buf)
+        epoch_attestation_digest(
+            &self.federation_id,
+            self.epoch_id,
+            self.epoch_timestamp,
+            self.tree_id,
+            self.leaf_count,
+            &self.anchor_root,
+        )
     }
 }
 
 /// Guardian BFT quorum signer & verifier (`M-of-N` ML-DSA-65).
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct GuardianQuorum {
     pub threshold: u8,
     pub guardians: BTreeMap<u8, GuardianDescriptor>,
+    /// Pre-parsed FIPS-204 ML-DSA-65 public keys cached once at construction to avoid
+    /// repeating 1,952-byte key unpacking on every vote/QC signature verification.
+    parsed_pks: Arc<BTreeMap<u8, ml_dsa_65::PublicKey>>,
     local_signers: Vec<GuardianBftKeypair>,
     distributed_single_key: bool,
+}
+
+impl std::fmt::Debug for GuardianQuorum {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GuardianQuorum")
+            .field("threshold", &self.threshold)
+            .field("guardians", &self.guardians)
+            .field("local_signers", &self.local_signers)
+            .field("distributed_single_key", &self.distributed_single_key)
+            .finish()
+    }
 }
 
 impl GuardianQuorum {
@@ -163,19 +180,24 @@ impl GuardianQuorum {
             .map_err(|_| FedError::Quorum("guardian count exceeds u8::MAX".into()))?;
         validate_bft_quorum_numbers(threshold, n).map_err(|e| FedError::Quorum(e.to_string()))?;
         let mut guardians = BTreeMap::new();
+        let mut parsed_pks = BTreeMap::new();
         for g in descriptors {
-            if g.mldsa65_pk.len() != MLDSA65_PK_LEN {
-                return Err(FedError::Quorum(format!(
+            let pk_arr: [u8; MLDSA65_PK_LEN] =
+                g.mldsa65_pk.as_slice().try_into().map_err(|_| {
+                    FedError::Quorum(format!(
                     "guardian {} has invalid ML-DSA-65 pk length {} (expected {MLDSA65_PK_LEN})",
                     g.guardian_id,
                     g.mldsa65_pk.len()
-                )));
-            }
+                ))
+                })?;
             if guardians.insert(g.guardian_id, g.clone()).is_some() {
                 return Err(FedError::Quorum(format!(
                     "duplicate guardian_id {}",
                     g.guardian_id
                 )));
+            }
+            if let Ok(pk) = ml_dsa_65::PublicKey::try_from_bytes(pk_arr) {
+                parsed_pks.insert(g.guardian_id, pk);
             }
         }
         for signer in &local_signers {
@@ -195,6 +217,7 @@ impl GuardianQuorum {
         Ok(Self {
             threshold,
             guardians,
+            parsed_pks: Arc::new(parsed_pks),
             local_signers,
             distributed_single_key: false,
         })
@@ -240,12 +263,16 @@ impl GuardianQuorum {
 
     /// Verify a single guardian's ML-DSA-65 signature over `digest` against static `descriptors`.
     pub fn verify_single_sig(&self, guardian_id: u8, digest: &Hash32, sig: &[u8]) -> FedResult<()> {
-        let desc = self.guardians.get(&guardian_id).ok_or_else(|| {
-            FedError::Quorum(format!(
+        if !self.guardians.contains_key(&guardian_id) {
+            return Err(FedError::Quorum(format!(
                 "unknown guardian_id {guardian_id} not in federation descriptors"
-            ))
-        })?;
-        if !verify_mldsa65_signature(&desc.mldsa65_pk, digest, sig) {
+            )));
+        }
+        let ok = self
+            .parsed_pks
+            .get(&guardian_id)
+            .is_some_and(|pk| verify_mldsa65_with_pk(pk, digest, sig));
+        if !ok {
             return Err(FedError::Quorum(format!(
                 "invalid ML-DSA-65 signature from guardian_id {guardian_id}"
             )));
@@ -294,12 +321,13 @@ impl GuardianQuorum {
         }
         let mut valid_signers = BTreeSet::new();
         for s in sigs {
-            if !valid_signers.contains(&s.guardian_id) {
-                if let Some(desc) = self.guardians.get(&s.guardian_id) {
-                    if verify_mldsa65_signature(&desc.mldsa65_pk, digest, &s.signature) {
-                        valid_signers.insert(s.guardian_id);
-                    }
-                }
+            if !valid_signers.contains(&s.guardian_id)
+                && self
+                    .parsed_pks
+                    .get(&s.guardian_id)
+                    .is_some_and(|pk| verify_mldsa65_with_pk(pk, digest, &s.signature))
+            {
+                valid_signers.insert(s.guardian_id);
             }
         }
         if valid_signers.len() < self.threshold as usize {
@@ -371,20 +399,9 @@ impl ConsensusClock {
 // ---------------------------------------------------------------------------
 
 /// Canonical public inputs verified by the STARK circuit for `/v1/swap` and `/v1/melt/xsl`
-/// per SIP-0002 v1.1 §3.4.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SwapMeltStatement {
-    pub federation_id: Hash32,
-    pub in_tree_id: u32,
-    pub out_tree_id: u32,
-    pub anchor_root: Hash32,
-    pub nullifiers: Vec<Hash32>,
-    pub out_commitments: Vec<Hash32>,
-    pub in_lock_hashes: Vec<Hash32>,
-    pub melt_amount: u64,
-    pub fee: u64,
-    pub bind_digest: Hash32,
-}
+/// per SIP-0002 v1.1 §3.4 (aliased directly to `scruple_cash_zk::SwapMeltPublicInputs` to avoid
+/// duplicating the struct and cloning its `Vec<Hash32>` fields on every verification).
+pub type SwapMeltStatement = scruple_cash_zk::SwapMeltPublicInputs;
 
 /// Abstract verifier for SIP-0002 STARK proofs.
 ///
@@ -403,21 +420,9 @@ pub struct ScrupleCashZkVerifier;
 
 impl StarkVerifier for ScrupleCashZkVerifier {
     fn verify_swap_melt(&self, statement: &SwapMeltStatement, proof_bytes: &[u8]) -> FedResult<()> {
-        let public_inputs = scruple_cash_zk::SwapMeltPublicInputs {
-            federation_id: statement.federation_id,
-            in_tree_id: statement.in_tree_id,
-            out_tree_id: statement.out_tree_id,
-            anchor_root: statement.anchor_root,
-            nullifiers: statement.nullifiers.clone(),
-            out_commitments: statement.out_commitments.clone(),
-            in_lock_hashes: statement.in_lock_hashes.clone(),
-            melt_amount: statement.melt_amount,
-            fee: statement.fee,
-            bind_digest: statement.bind_digest,
-        };
         let proof = scruple_cash_zk::StarkProofBytes::new(proof_bytes.to_vec())
             .map_err(|e| FedError::StarkVerificationFailed(e.to_string()))?;
-        scruple_cash_zk::verify_swap_melt(&public_inputs, &proof)
+        scruple_cash_zk::verify_swap_melt(statement, &proof)
             .map_err(|e| FedError::StarkVerificationFailed(e.to_string()))
     }
 }
@@ -432,27 +437,28 @@ pub struct TestDigestStarkVerifier;
 
 impl TestDigestStarkVerifier {
     pub fn make_test_proof(statement: &SwapMeltStatement) -> Vec<u8> {
-        let mut buf = Vec::with_capacity(256);
-        buf.extend_from_slice(&statement.federation_id);
-        buf.extend_from_slice(&statement.in_tree_id.to_le_bytes());
-        buf.extend_from_slice(&statement.out_tree_id.to_le_bytes());
-        buf.extend_from_slice(&statement.anchor_root);
-        buf.push(statement.nullifiers.len() as u8);
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(b"scruple-fed-test-stark-v1");
+        hasher.update(&statement.federation_id);
+        hasher.update(&statement.in_tree_id.to_le_bytes());
+        hasher.update(&statement.out_tree_id.to_le_bytes());
+        hasher.update(&statement.anchor_root);
+        hasher.update(&[statement.nullifiers.len() as u8]);
         for nf in &statement.nullifiers {
-            buf.extend_from_slice(nf);
+            hasher.update(nf);
         }
-        buf.push(statement.out_commitments.len() as u8);
+        hasher.update(&[statement.out_commitments.len() as u8]);
         for cm in &statement.out_commitments {
-            buf.extend_from_slice(cm);
+            hasher.update(cm);
         }
-        buf.push(statement.in_lock_hashes.len() as u8);
+        hasher.update(&[statement.in_lock_hashes.len() as u8]);
         for lh in &statement.in_lock_hashes {
-            buf.extend_from_slice(lh);
+            hasher.update(lh);
         }
-        buf.extend_from_slice(&statement.melt_amount.to_le_bytes());
-        buf.extend_from_slice(&statement.fee.to_le_bytes());
-        buf.extend_from_slice(&statement.bind_digest);
-        blake3_domain(b"scruple-fed-test-stark-v1", &buf).to_vec()
+        hasher.update(&statement.melt_amount.to_le_bytes());
+        hasher.update(&statement.fee.to_le_bytes());
+        hasher.update(&statement.bind_digest);
+        hasher.finalize().as_bytes().to_vec()
     }
 }
 
