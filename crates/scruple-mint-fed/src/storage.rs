@@ -1670,6 +1670,38 @@ impl FedStorage {
         Ok(Some(q))
     }
 
+    /// Deterministically transition all `Unpaid | SeenMempool` deposit quotes with
+    /// `now_unix > expiry_unix` to `Expired` inside `wtx` (leaving `monitor_until_unix` intact).
+    pub fn expire_unpaid_deposits_in_wtx(
+        wtx: &WriteTransaction,
+        now_unix: u64,
+    ) -> FedResult<usize> {
+        let mut to_expire = Vec::new();
+        {
+            let tbl = wtx
+                .open_table(FED_DEPOSITS_TABLE)
+                .map_err(|e| FedError::Storage(e.to_string()))?;
+            for item in tbl.iter().map_err(|e| FedError::Storage(e.to_string()))? {
+                let (_, val) = item.map_err(|e| FedError::Storage(e.to_string()))?;
+                let mut q: StoredDepositQuote = serde_json::from_slice(val.value())
+                    .map_err(|e| FedError::Storage(format!("decode deposit quote: {e}")))?;
+                if matches!(
+                    q.state,
+                    MintQuoteState::Unpaid | MintQuoteState::SeenMempool
+                ) && now_unix > q.expiry_unix
+                {
+                    q.state = MintQuoteState::Expired;
+                    to_expire.push(q);
+                }
+            }
+        }
+        let count = to_expire.len();
+        for q in &to_expire {
+            Self::write_deposit_in_wtx(wtx, q)?;
+        }
+        Ok(count)
+    }
+
     pub fn load_deposit(&self, quote_id: &str) -> FedResult<Option<StoredDepositQuote>> {
         let rtx = self
             .db
@@ -1920,6 +1952,31 @@ impl FedStorage {
         let m = serde_json::from_slice(guard.value())
             .map_err(|e| FedError::Storage(format!("decode melt record: {e}")))?;
         Ok(Some(m))
+    }
+
+    /// Deterministically transition all `Unpaid` melt quotes with `now_unix > expiry_unix` to
+    /// `Expired` inside `wtx`.
+    pub fn expire_unpaid_melts_in_wtx(wtx: &WriteTransaction, now_unix: u64) -> FedResult<usize> {
+        let mut to_expire = Vec::new();
+        {
+            let tbl = wtx
+                .open_table(MELTS_TABLE)
+                .map_err(|e| FedError::Storage(e.to_string()))?;
+            for item in tbl.iter().map_err(|e| FedError::Storage(e.to_string()))? {
+                let (_, val) = item.map_err(|e| FedError::Storage(e.to_string()))?;
+                let mut m: StoredMeltRecord = serde_json::from_slice(val.value())
+                    .map_err(|e| FedError::Storage(format!("decode melt record: {e}")))?;
+                if m.state == MeltState::Unpaid && now_unix > m.expiry_unix {
+                    m.state = MeltState::Expired;
+                    to_expire.push(m);
+                }
+            }
+        }
+        let count = to_expire.len();
+        for m in &to_expire {
+            Self::write_melt_in_wtx(wtx, m)?;
+        }
+        Ok(count)
     }
 
     pub fn load_melt(&self, quote_id: &str) -> FedResult<Option<StoredMeltRecord>> {

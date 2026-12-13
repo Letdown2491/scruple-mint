@@ -575,12 +575,12 @@ where
     V: StarkVerifier + 'static,
 {
     let client_ip = enforce_rate_limit(&state, connect_info, &headers, RateLimitClass::Quote)?;
-    if state.config.rate_limit.max_active_unpaid_mint_quotes_per_ip > 0 {
+    let cap_reservation = if state.config.rate_limit.max_active_unpaid_mint_quotes_per_ip > 0 {
         let eng_chk = Arc::clone(&state.engine);
         let rl_chk = Arc::clone(&state.rate_limiter);
-        let check_res = tokio::task::spawn_blocking(move || {
+        let res = tokio::task::spawn_blocking(move || {
             let now_ts = eng_chk.info().map(|i| i.epoch_timestamp).unwrap_or(0);
-            rl_chk.check_unpaid_mint_quote_cap(client_ip, |qid| match eng_chk.get_mint_quote(qid) {
+            rl_chk.reserve_mint_quote_slot(client_ip, |qid| match eng_chk.get_mint_quote(qid) {
                 Ok(q) => {
                     matches!(
                         q.state,
@@ -594,12 +594,17 @@ where
         })
         .await
         .map_err(|e| ApiError::internal(format!("worker join error: {e}")))?;
-        if let Err(cap) = check_res {
-            return Err(ApiError::rate_limited(format!(
-                "per-IP active unpaid mint quote limit reached ({cap}/{cap}) for {client_ip}; pay or wait for existing quotes to expire"
-            )));
+        match res {
+            Ok(guard) => guard,
+            Err(cap) => {
+                return Err(ApiError::rate_limited(format!(
+                    "per-IP active unpaid mint quote limit reached ({cap}/{cap}) for {client_ip}; pay or wait for existing quotes to expire"
+                )));
+            }
         }
-    }
+    } else {
+        None
+    };
     let quote = if let Some(driver) = &state.bft_driver {
         let outcome = driver.execute_create_mint_quote(&req).await?;
         let BftActionOutcome::MintQuote(quote) = outcome else {
@@ -614,9 +619,9 @@ where
             .await
             .map_err(|e| ApiError::internal(format!("worker join error: {e}")))??
     };
-    state
-        .rate_limiter
-        .record_mint_quote(client_ip, quote.quote_id.clone());
+    if let Some(guard) = cap_reservation {
+        guard.commit(quote.quote_id.clone());
+    }
     Ok(Json(quote))
 }
 
@@ -837,24 +842,29 @@ where
     V: StarkVerifier + 'static,
 {
     let client_ip = enforce_rate_limit(&state, connect_info, &headers, RateLimitClass::Quote)?;
-    if state.config.rate_limit.max_active_unpaid_melt_quotes_per_ip > 0 {
+    let cap_reservation = if state.config.rate_limit.max_active_unpaid_melt_quotes_per_ip > 0 {
         let eng_chk = Arc::clone(&state.engine);
         let rl_chk = Arc::clone(&state.rate_limiter);
-        let check_res = tokio::task::spawn_blocking(move || {
+        let res = tokio::task::spawn_blocking(move || {
             let now_ts = eng_chk.info().map(|i| i.epoch_timestamp).unwrap_or(0);
-            rl_chk.check_unpaid_melt_quote_cap(client_ip, |qid| match eng_chk.get_melt_quote(qid) {
+            rl_chk.reserve_melt_quote_slot(client_ip, |qid| match eng_chk.get_melt_quote(qid) {
                 Ok(q) => q.state == scruple_cash_core::MeltState::Unpaid && now_ts <= q.expiry_unix,
                 Err(_) => false,
             })
         })
         .await
         .map_err(|e| ApiError::internal(format!("worker join error: {e}")))?;
-        if let Err(cap) = check_res {
-            return Err(ApiError::rate_limited(format!(
-                "per-IP active unpaid melt quote limit reached ({cap}/{cap}) for {client_ip}; submit or wait for existing quotes to expire"
-            )));
+        match res {
+            Ok(guard) => guard,
+            Err(cap) => {
+                return Err(ApiError::rate_limited(format!(
+                    "per-IP active unpaid melt quote limit reached ({cap}/{cap}) for {client_ip}; submit or wait for existing quotes to expire"
+                )));
+            }
         }
-    }
+    } else {
+        None
+    };
     let quote = if let Some(driver) = &state.bft_driver {
         let outcome = driver.execute_create_melt_quote(req).await?;
         let BftActionOutcome::MeltQuote(quote) = outcome else {
@@ -869,9 +879,9 @@ where
             .await
             .map_err(|e| ApiError::internal(format!("worker join error: {e}")))??
     };
-    state
-        .rate_limiter
-        .record_melt_quote(client_ip, quote.quote_id.clone());
+    if let Some(guard) = cap_reservation {
+        guard.commit(quote.quote_id.clone());
+    }
     Ok(Json(quote))
 }
 

@@ -19,7 +19,7 @@ use zeroize::Zeroizing;
 use scruple_cash_core::{
     compute_commitment, compute_note_id, compute_nullifier, FederationInfo, Hash32, MeltState,
     MerklePath, MerkleSubtreeResponse, MintQuote, MonotonicCounterTracker, Network, Note,
-    RecoveryHintEnvelope,
+    RecoveryHintEnvelope, SwapResponse,
 };
 
 use crate::error::{WalletError, WalletResult};
@@ -281,6 +281,25 @@ pub struct HtlcSecretRecord {
     pub fed_id: Option<String>,
 }
 
+/// Lightweight pointer to a previously issued primary mint quote kept until `monitor_until_unix`
+/// so `recover_pending()` can automatically discover and mint top-up or auto-split supplemental
+/// quotes surfaced in `additional_quote_ids`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct IssuedMintQuoteRef {
+    #[serde(with = "hex_arr32")]
+    pub fed_id: Hash32,
+    pub monitor_until_unix: u64,
+}
+
+/// Cached result of a completed token receive keyed by `(fed_id, in_tree_id, input_nullifiers_hash)`
+/// so replaying an already-received bearer token to the same wallet returns idempotent success
+/// without burning an HD counter, proving a STARK, or hitting a 409 conflict.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CompletedReceiveRecord {
+    pub note_id: String,
+    pub swap_response: SwapResponse,
+}
+
 /// Complete serializable multi-federation wallet database.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WalletData {
@@ -297,6 +316,9 @@ pub struct WalletData {
     /// Active / recent L1 deposit mint quotes keyed by `quote_id`.
     #[serde(default)]
     pub pending_mint_quotes: BTreeMap<String, PendingMintQuoteRecord>,
+    /// Recently issued primary mint quotes monitored for `additional_quote_ids` top-ups/splits.
+    #[serde(default)]
+    pub recent_issued_mint_quotes: BTreeMap<String, IssuedMintQuoteRef>,
     /// In-flight write-ahead sends keyed by `request_id`.
     #[serde(default)]
     pub pending_sends: BTreeMap<String, PendingSendRecord>,
@@ -306,6 +328,9 @@ pub struct WalletData {
     /// In-flight swap-on-receipt records keyed by `"{fed_id_hex}:{in_tree_id}:{nf0_hex}"`.
     #[serde(default)]
     pub pending_receives: BTreeMap<String, PendingReceiveRecord>,
+    /// Completed token receives keyed by `"{fed_id_hex}:{in_tree_id}:{all_nfs_hash_hex}"`.
+    #[serde(default)]
+    pub completed_receives: BTreeMap<String, CompletedReceiveRecord>,
     /// Locally generated HTLC preimages keyed by lowercase hex `htlc_digest`.
     #[serde(default)]
     pub htlc_secrets: BTreeMap<String, HtlcSecretRecord>,
@@ -324,9 +349,11 @@ impl WalletData {
             federations: BTreeMap::new(),
             notes: Vec::new(),
             pending_mint_quotes: BTreeMap::new(),
+            recent_issued_mint_quotes: BTreeMap::new(),
             pending_sends: BTreeMap::new(),
             pending_melts: BTreeMap::new(),
             pending_receives: BTreeMap::new(),
+            completed_receives: BTreeMap::new(),
             htlc_secrets: BTreeMap::new(),
             next_local_seq: 1,
         }

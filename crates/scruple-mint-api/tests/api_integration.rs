@@ -1205,3 +1205,127 @@ async fn pentest_quote_cap_per_ip_limits_and_melt_quote_cap() {
 
     let _ = srv.shutdown_tx.send(true);
 }
+
+#[tokio::test]
+async fn concurrent_per_ip_quote_cap_toctou_is_strictly_enforced() {
+    let srv = spawn_test_server(ApiConfig {
+        trust_forwarded_for: true,
+        trusted_proxy_hops: 1,
+        rate_limit: RateLimitConfig {
+            max_active_unpaid_mint_quotes_per_ip: 8,
+            max_active_unpaid_melt_quotes_per_ip: 4,
+            ..RateLimitConfig::permissive()
+        },
+        ..ApiConfig::default()
+    })
+    .await;
+    let client = reqwest::Client::new();
+
+    // Seed 7 unpaid mint quotes from IP 203.0.113.9.
+    for _ in 0..7 {
+        let r = client
+            .post(format!("{}/v1/mint/quote/xsl", srv.base_url))
+            .header("x-forwarded-for", "203.0.113.9")
+            .json(&MintQuoteRequest {
+                amount_grains: 50_000,
+            })
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 200);
+        let _: MintQuote = r.json().await.unwrap();
+    }
+
+    // Fire 5 concurrent mint quote creations simultaneously -> strictly 1 succeeds (8/8), 4 get 429!
+    let mut set = tokio::task::JoinSet::new();
+    for _ in 0..5 {
+        let c = client.clone();
+        let url = format!("{}/v1/mint/quote/xsl", srv.base_url);
+        set.spawn(async move {
+            c.post(url)
+                .header("x-forwarded-for", "203.0.113.9")
+                .json(&MintQuoteRequest {
+                    amount_grains: 50_000,
+                })
+                .send()
+                .await
+                .unwrap()
+                .status()
+                .as_u16()
+        });
+    }
+    let mut ok_count = 0usize;
+    let mut rl_count = 0usize;
+    while let Some(res) = set.join_next().await {
+        match res.unwrap() {
+            200 => ok_count += 1,
+            429 => rl_count += 1,
+            other => panic!("unexpected status {other}"),
+        }
+    }
+    assert_eq!(ok_count, 1, "at most 1 concurrent quote may pass 7/8 cap");
+    assert_eq!(
+        rl_count, 4,
+        "remaining 4 concurrent quotes must receive 429"
+    );
+
+    // Same concurrent TOCTOU check for melt quote cap (seed 3, fire 5 concurrent against 4/4 cap).
+    let dest = scruple_cash_core::format_address_bech32m(
+        Network::Devnet,
+        scruple_cash_core::ADDR_VERSION_SQISIGN_L1,
+        &[0x45; 32],
+    );
+    for _ in 0..3 {
+        let r = client
+            .post(format!("{}/v1/melt/quote/xsl", srv.base_url))
+            .header("x-forwarded-for", "203.0.113.9")
+            .json(&MeltQuoteRequest {
+                address: dest.clone(),
+                amount_grains: 10_000,
+                speed: MeltSpeed::Batched,
+            })
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 200);
+    }
+    let mut melt_set = tokio::task::JoinSet::new();
+    for _ in 0..5 {
+        let c = client.clone();
+        let url = format!("{}/v1/melt/quote/xsl", srv.base_url);
+        let d = dest.clone();
+        melt_set.spawn(async move {
+            c.post(url)
+                .header("x-forwarded-for", "203.0.113.9")
+                .json(&MeltQuoteRequest {
+                    address: d,
+                    amount_grains: 10_000,
+                    speed: MeltSpeed::Batched,
+                })
+                .send()
+                .await
+                .unwrap()
+                .status()
+                .as_u16()
+        });
+    }
+    let mut melt_ok = 0usize;
+    let mut melt_rl = 0usize;
+    while let Some(res) = melt_set.join_next().await {
+        match res.unwrap() {
+            200 => melt_ok += 1,
+            429 => melt_rl += 1,
+            other => panic!("unexpected melt status {other}"),
+        }
+    }
+    assert_eq!(
+        melt_ok, 1,
+        "at most 1 concurrent melt quote may pass 3/4 cap"
+    );
+    assert_eq!(
+        melt_rl, 4,
+        "remaining 4 concurrent melt quotes must receive 429"
+    );
+
+    let _ = srv.shutdown_tx.send(true);
+}

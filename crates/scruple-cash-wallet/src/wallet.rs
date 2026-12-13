@@ -41,9 +41,10 @@ use crate::attest::{
 use crate::client::FederationClient;
 use crate::error::{WalletError, WalletResult};
 use crate::storage::{
-    FederationRecord, HtlcSecretRecord, PendingMeltRecord, PendingMintQuoteRecord,
-    PendingOutputNote, PendingReceiveMode, PendingReceiveRecord, PendingSendRecord, WalletData,
-    WalletNote, WalletNoteState, WalletStore, DEFAULT_SOFT_BALANCE_CAP_GRAINS,
+    CompletedReceiveRecord, FederationRecord, HtlcSecretRecord, IssuedMintQuoteRef,
+    PendingMeltRecord, PendingMintQuoteRecord, PendingOutputNote, PendingReceiveMode,
+    PendingReceiveRecord, PendingSendRecord, WalletData, WalletNote, WalletNoteState, WalletStore,
+    DEFAULT_SOFT_BALANCE_CAP_GRAINS,
 };
 
 /// 1,024-leaf privacy subtree bucket height (`2^10 = 1,024`) per SIP-0002 §6.1 / §8.5.
@@ -907,10 +908,12 @@ impl Wallet {
                                     mint_quote_state_rank(q.state),
                                     q.confirmations,
                                     q.credited_grains,
+                                    q.additional_quote_ids.len(),
                                 ) > (
                                     mint_quote_state_rank(cur.state),
                                     cur.confirmations,
                                     cur.credited_grains,
+                                    cur.additional_quote_ids.len(),
                                 )
                             }
                         };
@@ -955,15 +958,73 @@ impl Wallet {
     }
 
     /// Mint eCash notes for a `PAID` (or already-`ISSUED` retry after lost HTTP response!)
-    /// deposit quote, submitting HD-derived `note_id`s + encrypted ChaCha20-Poly1305 recovery
-    /// hints, verifying `$M$-of-$N$` ML-DSA-65 attestation, handling tree-rotation retries, and
-    /// caching leaf indices & 1,024-leaf Merkle subtrees.
+    /// deposit quote, automatically following `additional_quote_ids` when the primary quote is
+    /// already `ISSUED` and a top-up / auto-split supplemental quote is `PAID`.
     pub async fn mint(
         &mut self,
         fed_id: &Hash32,
         quote_id: &str,
     ) -> WalletResult<(WalletNote, MintResponse)> {
         let quote = self.poll_mint_quote(fed_id, quote_id).await?;
+        let has_allocated = self
+            .data
+            .pending_mint_quotes
+            .get(quote_id)
+            .and_then(|r| r.allocated_counter)
+            .is_some();
+
+        if quote.state == MintQuoteState::Issued && !has_allocated {
+            if let Some(sup_id) = self
+                .find_mintable_supplemental_quote(fed_id, &quote.additional_quote_ids)
+                .await?
+            {
+                return self.mint_exact(fed_id, &sup_id).await;
+            }
+            return Err(WalletError::InvalidArgument(format!(
+                "mint quote {quote_id} is already Issued and has no PAID supplemental quotes"
+            )));
+        }
+
+        self.mint_exact_with_quote(fed_id, quote).await
+    }
+
+    async fn find_mintable_supplemental_quote(
+        &mut self,
+        fed_id: &Hash32,
+        additional_quote_ids: &[String],
+    ) -> WalletResult<Option<String>> {
+        for sup_id in additional_quote_ids {
+            let sup = self.poll_mint_quote(fed_id, sup_id).await?;
+            let sup_has_allocated = self
+                .data
+                .pending_mint_quotes
+                .get(sup_id)
+                .and_then(|r| r.allocated_counter)
+                .is_some();
+            if sup.state == MintQuoteState::Paid
+                || (sup.state == MintQuoteState::Issued && sup_has_allocated)
+            {
+                return Ok(Some(sup_id.clone()));
+            }
+        }
+        Ok(None)
+    }
+
+    async fn mint_exact(
+        &mut self,
+        fed_id: &Hash32,
+        quote_id: &str,
+    ) -> WalletResult<(WalletNote, MintResponse)> {
+        let quote = self.poll_mint_quote(fed_id, quote_id).await?;
+        self.mint_exact_with_quote(fed_id, quote).await
+    }
+
+    async fn mint_exact_with_quote(
+        &mut self,
+        fed_id: &Hash32,
+        quote: MintQuote,
+    ) -> WalletResult<(WalletNote, MintResponse)> {
+        let quote_id = quote.quote_id.as_str();
         let has_allocated = self
             .data
             .pending_mint_quotes
@@ -1093,11 +1154,35 @@ impl Wallet {
         };
         self.data.notes.push(note.clone());
         self.data.pending_mint_quotes.remove(quote_id);
+        if !quote_id.contains("_ext_") {
+            const MAX_RECENT_ISSUED_QUOTES: usize = 256;
+            self.data.recent_issued_mint_quotes.insert(
+                quote_id.to_string(),
+                IssuedMintQuoteRef {
+                    fed_id: *fed_id,
+                    monitor_until_unix: quote.monitor_until_unix,
+                },
+            );
+            while self.data.recent_issued_mint_quotes.len() > MAX_RECENT_ISSUED_QUOTES {
+                let oldest = self
+                    .data
+                    .recent_issued_mint_quotes
+                    .iter()
+                    .min_by_key(|(_, v)| v.monitor_until_unix)
+                    .map(|(k, _)| k.clone());
+                if let Some(k) = oldest {
+                    self.data.recent_issued_mint_quotes.remove(&k);
+                } else {
+                    break;
+                }
+            }
+        }
         self.save()?;
         Ok((note, resp))
     }
 
-    /// Poll a mint quote until it transitions to `PAID` (up to `timeout`), then mint immediately.
+    /// Poll a mint quote until it transitions to `PAID` (or an already-`ISSUED` quote surfaces a
+    /// `PAID` supplemental quote in `additional_quote_ids`), up to `timeout`, then mint immediately.
     pub async fn mint_wait(
         &mut self,
         fed_id: &Hash32,
@@ -1109,7 +1194,31 @@ impl Wallet {
         loop {
             let q = self.poll_mint_quote(fed_id, quote_id).await?;
             match q.state {
-                MintQuoteState::Paid => return self.mint(fed_id, quote_id).await,
+                MintQuoteState::Paid => return self.mint_exact_with_quote(fed_id, q).await,
+                MintQuoteState::Issued => {
+                    let has_allocated = self
+                        .data
+                        .pending_mint_quotes
+                        .get(quote_id)
+                        .and_then(|r| r.allocated_counter)
+                        .is_some();
+                    if has_allocated {
+                        return self.mint_exact_with_quote(fed_id, q).await;
+                    }
+                    if let Some(sup_id) = self
+                        .find_mintable_supplemental_quote(fed_id, &q.additional_quote_ids)
+                        .await?
+                    {
+                        return self.mint_exact(fed_id, &sup_id).await;
+                    }
+                    if start.elapsed() >= timeout {
+                        return Err(WalletError::Timeout(format!(
+                            "mint quote {quote_id} still {:?} (no PAID supplemental quotes) after {:?}",
+                            q.state, timeout
+                        )));
+                    }
+                    tokio::time::sleep(poll_interval).await;
+                }
                 MintQuoteState::Expired | MintQuoteState::DoubleSpendDetected => {
                     return Err(WalletError::InvalidArgument(format!(
                         "mint quote {quote_id} entered terminal state {:?}",
@@ -1272,6 +1381,11 @@ impl Wallet {
         if swap_fee > MAX_REASONABLE_SWAP_FEE_GRAINS {
             return Err(WalletError::InvalidResponse(format!(
                 "swap_fee_grains {swap_fee} exceeds client safety ceiling {MAX_REASONABLE_SWAP_FEE_GRAINS}"
+            )));
+        }
+        if amount_grains <= swap_fee {
+            return Err(WalletError::InvalidArgument(format!(
+                "send amount {amount_grains} grains must exceed swap fee ({swap_fee} grains) so the recipient can claim the token"
             )));
         }
         let needed = amount_grains
@@ -1733,15 +1847,45 @@ impl Wallet {
             }
         }
 
-        let info = self.sync_federation(&fed_id).await?;
-        let attested_epoch_ts = self.attested_epoch_timestamp(&fed_id)?;
-
         let in_tree_id = token.notes[0].tree_id;
         if token.notes.iter().any(|n| n.tree_id != in_tree_id) {
             return Err(WalletError::InvalidArgument(
                 "all notes in a single swap-on-receipt token must share one tree_id".into(),
             ));
         }
+
+        // Fast-path idempotent replay check: if this wallet already completed receiving this exact
+        // token (same federation, tree, and input nullifier set), return the existing note & cached
+        // SwapResponse without allocating an HD counter, proving a STARK, or hitting a 409 conflict.
+        let mut pre_nullifiers = Vec::with_capacity(token.notes.len());
+        for cn in &token.notes {
+            let lock_hash = match &cn.lock_desc {
+                Some(raw) => LockDescriptor::from_bytes(raw)?.lock_hash(),
+                None => BEARER_LOCK_HASH,
+            };
+            let note_id = compute_note_id(&cn.secret);
+            let cm = compute_commitment(&fed_id, in_tree_id, cn.amount, &lock_hash, &note_id)?;
+            pre_nullifiers.push(compute_nullifier(&fed_id, in_tree_id, &cm, &cn.secret));
+        }
+        let pre_pending_rx_key = format!(
+            "{}:{}:{}",
+            hex::encode(fed_id),
+            in_tree_id,
+            hex::encode(pre_nullifiers[0])
+        );
+        let completed_rx_key = compute_completed_receive_key(&fed_id, in_tree_id, &pre_nullifiers);
+        if matches!(mode, ReceiveMode::Plain)
+            && !self.data.pending_receives.contains_key(&pre_pending_rx_key)
+        {
+            if let Some(done) = self.data.completed_receives.get(&completed_rx_key) {
+                if let Some(existing_note) = self.data.notes.iter().find(|n| n.id == done.note_id) {
+                    return Ok((existing_note.clone(), done.swap_response.clone()));
+                }
+            }
+        }
+
+        let info = self.sync_federation(&fed_id).await?;
+        let attested_epoch_ts = self.attested_epoch_timestamp(&fed_id)?;
 
         if let ReceiveMode::HtlcClaim(_) = mode {
             let Some((_, LockDescriptor::Htlc(htlc))) = pre_parsed_locks.first() else {
@@ -2177,10 +2321,25 @@ impl Wallet {
             .await?;
 
         self.data.pending_receives.remove(&pending_rx_key);
+        const MAX_COMPLETED_RECEIVES: usize = 512;
         if let Some(existing) = self.data.notes.iter().find(|n| {
             n.fed_id == fed_id && n.tree_id == out_tree_id && n.leaf_index == new_leaf_index
         }) {
             let note = existing.clone();
+            self.data.completed_receives.insert(
+                completed_rx_key,
+                CompletedReceiveRecord {
+                    note_id: note.id.clone(),
+                    swap_response: swap_resp.clone(),
+                },
+            );
+            while self.data.completed_receives.len() > MAX_COMPLETED_RECEIVES {
+                if let Some(first_key) = self.data.completed_receives.keys().next().cloned() {
+                    self.data.completed_receives.remove(&first_key);
+                } else {
+                    break;
+                }
+            }
             self.save()?;
             return Ok((note, swap_resp));
         }
@@ -2200,6 +2359,20 @@ impl Wallet {
             cached_anchor_root: Some(rx_root),
         };
         self.data.notes.push(new_note.clone());
+        self.data.completed_receives.insert(
+            completed_rx_key,
+            CompletedReceiveRecord {
+                note_id: new_note.id.clone(),
+                swap_response: swap_resp.clone(),
+            },
+        );
+        while self.data.completed_receives.len() > MAX_COMPLETED_RECEIVES {
+            if let Some(first_key) = self.data.completed_receives.keys().next().cloned() {
+                self.data.completed_receives.remove(&first_key);
+            } else {
+                break;
+            }
+        }
         self.save()?;
 
         Ok((new_note, swap_resp))
@@ -2526,7 +2699,19 @@ impl Wallet {
         };
 
         let client = self.client_for(&fed_id)?;
-        let resp = client.melt(&melt_req).await?;
+        let resp = match client.melt(&melt_req).await {
+            Ok(r) => r,
+            Err(err @ WalletError::Api { status: 409, .. }) => {
+                // If a concurrent clone already finalized spending these input nullifiers on a
+                // different quote, clear our stale unsubmitted `PendingMeltRecord` immediately so
+                // `pending_melt_grains` is never left inflated, while still returning the 409.
+                let _ = self
+                    .try_reconcile_conflicted_unsubmitted_melt(&fed_id, &rec)
+                    .await;
+                return Err(err);
+            }
+            Err(err) => return Err(err),
+        };
         let quote = client.get_melt_quote(&rec.quote_id).await?;
 
         if let Some(m) = self.data.pending_melts.get_mut(quote_id) {
@@ -3048,6 +3233,147 @@ impl Wallet {
         }
     }
 
+    /// Reconcile an unsubmitted `PendingMeltRecord` whose submission hit `409 Conflict` (e.g.
+    /// cloned wallet concurrently spent the same notes in another melt/swap).
+    ///
+    /// - If quorum `get_melt_quote` shows OUR quote actually progressed past `Unpaid` (dropped HTTP
+    ///   response after commit), marks `submitted = true` and returns `Ok(false)` so the caller
+    ///   proceeds to `poll_melt`.
+    /// - If quorum `get_melt_quote` confirms OUR quote is still `Unpaid`, `Expired`, or `404` AND
+    ///   quorum `/v1/checkstate` confirms at least one input nullifier is already `Spent`/`Pruned`
+    ///   elsewhere, marks `Spent`/`Pruned` inputs `Spent`, restores any still-`Unspent` inputs to
+    ///   `Unspent`, removes the stale `PendingMeltRecord`, and returns `Ok(true)`.
+    async fn try_reconcile_conflicted_unsubmitted_melt(
+        &mut self,
+        fed_id: &Hash32,
+        rec: &PendingMeltRecord,
+    ) -> WalletResult<bool> {
+        let client = self.client_for(fed_id)?;
+        let fed_key = hex::encode(fed_id);
+        let threshold = self
+            .data
+            .federations
+            .get(&fed_key)
+            .ok_or_else(|| WalletError::UnknownFederation(fed_key.clone()))?
+            .info
+            .custody
+            .threshold as usize;
+
+        enum QuoteStatus {
+            NeverSubmitted,
+            AlreadySubmitted(MeltState),
+            Unknown,
+        }
+
+        let status = if client.urls().len() == 1 {
+            match client.get_melt_quote_at(&rec.quote_id, 0).await {
+                Ok(q) if q.quote_id == rec.quote_id => match q.state {
+                    MeltState::Unpaid | MeltState::Expired => QuoteStatus::NeverSubmitted,
+                    other => QuoteStatus::AlreadySubmitted(other),
+                },
+                Err(WalletError::Api { status: 404, .. }) => QuoteStatus::NeverSubmitted,
+                _ => QuoteStatus::Unknown,
+            }
+        } else {
+            let mut set = tokio::task::JoinSet::new();
+            for idx in 0..client.urls().len() {
+                let c = client.clone();
+                let qid = rec.quote_id.clone();
+                set.spawn(async move { c.get_melt_quote_at(&qid, idx).await });
+            }
+            let mut never_count = 0usize;
+            let mut submitted_count = 0usize;
+            let mut submitted_state = MeltState::Pending;
+            let mut resolved = QuoteStatus::Unknown;
+            while let Some(joined) = set.join_next().await {
+                match joined {
+                    Ok(Ok(q)) if q.quote_id == rec.quote_id => match q.state {
+                        MeltState::Unpaid | MeltState::Expired => never_count += 1,
+                        other => {
+                            submitted_count += 1;
+                            submitted_state = other;
+                        }
+                    },
+                    Ok(Err(WalletError::Api { status: 404, .. })) => never_count += 1,
+                    _ => {}
+                }
+                if never_count >= threshold {
+                    resolved = QuoteStatus::NeverSubmitted;
+                    break;
+                }
+                if submitted_count >= threshold {
+                    resolved = QuoteStatus::AlreadySubmitted(submitted_state);
+                    break;
+                }
+            }
+            resolved
+        };
+
+        match status {
+            QuoteStatus::AlreadySubmitted(st) => {
+                if let Some(m) = self.data.pending_melts.get_mut(&rec.quote_id) {
+                    m.submitted = true;
+                    m.state = st;
+                    self.save()?;
+                }
+                return Ok(false);
+            }
+            QuoteStatus::Unknown => return Ok(false),
+            QuoteStatus::NeverSubmitted => {}
+        }
+
+        let mut note_nf_pairs: Vec<(String, Hash32)> = Vec::with_capacity(rec.input_note_ids.len());
+        if rec.input_nullifiers.len() == rec.input_note_ids.len()
+            && !rec.input_nullifiers.is_empty()
+        {
+            for (id, &nf) in rec.input_note_ids.iter().zip(&rec.input_nullifiers) {
+                note_nf_pairs.push((id.clone(), nf));
+            }
+        } else {
+            for id in &rec.input_note_ids {
+                if let Some(note) = self.data.notes.iter().find(|n| n.id == *id) {
+                    note_nf_pairs.push((id.clone(), note.nullifier()?));
+                }
+            }
+        }
+        if note_nf_pairs.is_empty() {
+            return Ok(false);
+        }
+
+        let nfs: Vec<Hash32> = note_nf_pairs.iter().map(|(_, nf)| *nf).collect();
+        let states = match self
+            .checkstate_quorum_agreed(fed_id, rec.in_tree_id, &nfs)
+            .await
+        {
+            Ok(s) => s,
+            Err(_) => return Ok(false),
+        };
+
+        let any_spent_elsewhere = states
+            .iter()
+            .any(|s| matches!(s, Some(NullifierState::Spent | NullifierState::Pruned)));
+        if !any_spent_elsewhere {
+            return Ok(false);
+        }
+
+        for ((note_id, _), st) in note_nf_pairs.iter().zip(states.iter()) {
+            if let Some(note) = self.data.notes.iter_mut().find(|n| n.id == *note_id) {
+                match st {
+                    Some(NullifierState::Spent | NullifierState::Pruned) => {
+                        note.state = WalletNoteState::Spent;
+                    }
+                    Some(NullifierState::Unspent) => {
+                        note.state = WalletNoteState::Unspent;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        self.data.pending_melts.remove(&rec.quote_id);
+        self.save()?;
+        Ok(true)
+    }
+
     // -----------------------------------------------------------------------
     // Crash Recovery (`recover_pending`)
     // -----------------------------------------------------------------------
@@ -3085,6 +3411,83 @@ impl Wallet {
                 Ok((_note, _resp)) => summary.recovered_mints.push(qid),
                 Err(e) => summary.errors.push(format!("mint {qid}: {e}")),
             }
+        }
+
+        // 2b. Discover and mint any `PAID` supplemental quotes (`additional_quote_ids`) on
+        //     tracked primary quotes (from top-ups or auto-split oversized deposits).
+        let primary_quote_refs: Vec<(String, Hash32, u64)> = {
+            let mut seen = BTreeSet::new();
+            let mut out = Vec::new();
+            for (qid, pq) in &self.data.pending_mint_quotes {
+                if !qid.contains("_ext_") && seen.insert(qid.clone()) {
+                    out.push((qid.clone(), pq.fed_id, pq.quote.monitor_until_unix));
+                }
+            }
+            for (qid, r) in &self.data.recent_issued_mint_quotes {
+                if !qid.contains("_ext_") && seen.insert(qid.clone()) {
+                    out.push((qid.clone(), r.fed_id, r.monitor_until_unix));
+                }
+            }
+            out
+        };
+        let mut stale_issued_refs = Vec::new();
+        for (primary_qid, fed_id, monitor_until_unix) in primary_quote_refs {
+            let fed_key = hex::encode(fed_id);
+            let Some(fed_rec) = self.data.federations.get(&fed_key) else {
+                stale_issued_refs.push(primary_qid);
+                continue;
+            };
+            if fed_rec.info.epoch_timestamp > monitor_until_unix && monitor_until_unix > 0 {
+                stale_issued_refs.push(primary_qid);
+                continue;
+            }
+            let primary_quote = match self.poll_mint_quote(&fed_id, &primary_qid).await {
+                Ok(q) => q,
+                Err(WalletError::Api { status: 404, .. }) => {
+                    stale_issued_refs.push(primary_qid);
+                    continue;
+                }
+                Err(_) => continue,
+            };
+            // `poll_mint_quote` re-inserts into `pending_mint_quotes`; remove again if it was only
+            // tracked as a previously issued quote (no allocated counter and already Issued).
+            if primary_quote.state == MintQuoteState::Issued
+                && self
+                    .data
+                    .pending_mint_quotes
+                    .get(&primary_qid)
+                    .and_then(|r| r.allocated_counter)
+                    .is_none()
+            {
+                self.data.pending_mint_quotes.remove(&primary_qid);
+            }
+            for sup_id in &primary_quote.additional_quote_ids {
+                let Ok(sup) = self.poll_mint_quote(&fed_id, sup_id).await else {
+                    continue;
+                };
+                let sup_has_alloc = self
+                    .data
+                    .pending_mint_quotes
+                    .get(sup_id)
+                    .and_then(|r| r.allocated_counter)
+                    .is_some();
+                if sup.state == MintQuoteState::Paid
+                    || (sup.state == MintQuoteState::Issued && sup_has_alloc)
+                {
+                    match self.mint_exact_with_quote(&fed_id, sup).await {
+                        Ok((_note, _resp)) => summary.recovered_mints.push(sup_id.clone()),
+                        Err(e) => summary.errors.push(format!("mint {sup_id}: {e}")),
+                    }
+                } else if sup.state == MintQuoteState::Issued {
+                    self.data.pending_mint_quotes.remove(sup_id);
+                }
+            }
+        }
+        if !stale_issued_refs.is_empty() {
+            for k in stale_issued_refs {
+                self.data.recent_issued_mint_quotes.remove(&k);
+            }
+            let _ = self.save();
         }
 
         // 3. Resume interrupted receives (`PendingReceiveRecord` with stored `token_str`),
@@ -3134,23 +3537,83 @@ impl Wallet {
             .collect();
         for (fed_id, qid, submitted, _st) in melt_items {
             if !submitted {
-                match self.execute_pending_melt(&qid).await {
-                    Ok(_) => summary.recovered_melts.push(qid.clone()),
-                    Err(e) => {
-                        // H7 WAL rollback: if quote is 404/Expired across quorum AND all input
-                        // nullifiers are quorum-verified UNSPENT, roll back PendingMelt cleanly!
-                        if let Some(rec) = self.data.pending_melts.get(&qid).cloned() {
-                            if self
-                                .try_rollback_if_quote_gone_or_expired(&fed_id, &rec)
-                                .await
-                                .unwrap_or(false)
-                            {
-                                summary.recovered_melts.push(qid.clone());
-                                continue;
+                // Fast-path pre-check BEFORE burning CPU on a STARK proof: if a concurrent clone
+                // already finalized spending these nullifiers elsewhere, or if our own quote
+                // actually committed on a dropped HTTP response, reconcile immediately!
+                if let Some(rec) = self.data.pending_melts.get(&qid).cloned() {
+                    if self
+                        .try_reconcile_conflicted_unsubmitted_melt(&fed_id, &rec)
+                        .await
+                        .unwrap_or(false)
+                    {
+                        summary.recovered_melts.push(qid.clone());
+                        continue;
+                    }
+                    if self
+                        .data
+                        .pending_melts
+                        .get(&qid)
+                        .is_some_and(|m| m.submitted)
+                    {
+                        // Our quote actually committed earlier (dropped HTTP response); record it
+                        // as recovered and proceed straight to `poll_melt`.
+                        summary.recovered_melts.push(qid.clone());
+                    } else if self
+                        .try_rollback_if_quote_gone_or_expired(&fed_id, &rec)
+                        .await
+                        .unwrap_or(false)
+                    {
+                        summary.recovered_melts.push(qid.clone());
+                        continue;
+                    } else {
+                        match self.execute_pending_melt(&qid).await {
+                            Ok(_) => summary.recovered_melts.push(qid.clone()),
+                            Err(e) => {
+                                if !self.data.pending_melts.contains_key(&qid) {
+                                    summary.recovered_melts.push(qid.clone());
+                                    continue;
+                                }
+                                if let Some(rec2) = self.data.pending_melts.get(&qid).cloned() {
+                                    if matches!(e, WalletError::Api { status: 409, .. }) {
+                                        if self
+                                            .try_reconcile_conflicted_unsubmitted_melt(
+                                                &fed_id, &rec2,
+                                            )
+                                            .await
+                                            .unwrap_or(false)
+                                        {
+                                            summary.recovered_melts.push(qid.clone());
+                                            continue;
+                                        }
+                                        if self
+                                            .data
+                                            .pending_melts
+                                            .get(&qid)
+                                            .is_some_and(|m| m.submitted)
+                                        {
+                                            summary.recovered_melts.push(qid.clone());
+                                            // Proceed to `poll_melt` below.
+                                        } else {
+                                            summary.errors.push(format!("melt submit {qid}: {e}"));
+                                            continue;
+                                        }
+                                    } else if self
+                                        .try_rollback_if_quote_gone_or_expired(&fed_id, &rec2)
+                                        .await
+                                        .unwrap_or(false)
+                                    {
+                                        summary.recovered_melts.push(qid.clone());
+                                        continue;
+                                    } else {
+                                        summary.errors.push(format!("melt submit {qid}: {e}"));
+                                        continue;
+                                    }
+                                } else {
+                                    summary.errors.push(format!("melt submit {qid}: {e}"));
+                                    continue;
+                                }
                             }
                         }
-                        summary.errors.push(format!("melt submit {qid}: {e}"));
-                        continue;
                     }
                 }
             }
@@ -4337,6 +4800,25 @@ pub fn build_padded_restore_batch(real_tags: &[HintTag]) -> Vec<HintTag> {
     }
     out.shuffle(&mut OsRng);
     out
+}
+
+fn compute_completed_receive_key(
+    fed_id: &Hash32,
+    in_tree_id: u32,
+    nullifiers: &[Hash32],
+) -> String {
+    let mut buf = Vec::with_capacity(4 + nullifiers.len() * 32);
+    buf.extend_from_slice(&(nullifiers.len() as u32).to_le_bytes());
+    for nf in nullifiers {
+        buf.extend_from_slice(nf);
+    }
+    let digest = scruple_cash_core::blake3_domain(b"scruple-wallet-completed-rx-v1", &buf);
+    format!(
+        "{}:{}:{}",
+        hex::encode(fed_id),
+        in_tree_id,
+        hex::encode(digest)
+    )
 }
 
 fn random_request_id(prefix: &str) -> String {

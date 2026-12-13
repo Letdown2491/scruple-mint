@@ -180,8 +180,18 @@ async fn full_e2e_live_http_real_stark_mint_send_receive_melt_confirm_restore() 
     assert_eq!(bob.balance_for_federation(&fed_id), 49_999);
     assert!(bob_note.hd_counter.is_some());
 
-    // Replaying the same `scashA...` token MUST fail (double-spend rejected by spent nullifier!).
-    assert!(bob.receive(&send_res.token).await.is_err());
+    // Replaying the same `scashA...` token to the SAME wallet returns idempotent success
+    // without changing balance, while replaying to a DIFFERENT wallet MUST fail (double-spend!).
+    let (bob_replay, _) = bob.receive(&send_res.token).await.unwrap();
+    assert_eq!(bob_replay.id, bob_note.id);
+    assert_eq!(bob.balance_for_federation(&fed_id), 49_999);
+    let charlie_dir = tempfile::tempdir().unwrap();
+    let (mut charlie, _) = Wallet::init(charlie_dir.path(), Network::Devnet, None, None).unwrap();
+    charlie
+        .join_federation(std::slice::from_ref(&fed.base_url), None)
+        .await
+        .unwrap();
+    assert!(charlie.receive(&send_res.token).await.is_err());
 
     // 5. Alice melts 50,000 grains directly to a Scruple Devnet Bech32m L1 address (`dxsl1p...`)!
     //    (fee_reserve = 5,000 => melt_amount = 55,000 => held change = 149,999 - 55,000 = 94,999 grains)
