@@ -34,6 +34,14 @@ impl GuardianDescriptor {
         out.extend_from_slice(&self.hot_master_pk);
         out
     }
+
+    /// Stream canonical descriptor bytes directly into a BLAKE3 hasher without heap allocation.
+    pub(crate) fn update_canonical_hash(&self, hasher: &mut blake3::Hasher) {
+        hasher.update(&(self.mldsa65_pk.len() as u32).to_le_bytes());
+        hasher.update(&self.mldsa65_pk);
+        hasher.update(&self.cold_master_pk);
+        hasher.update(&self.hot_master_pk);
+    }
 }
 
 /// Custody architecture mode advertised in `GET /v1/info`.

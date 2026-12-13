@@ -52,17 +52,7 @@ impl MerklePath {
         if self.siblings.len() != TREE_DEPTH || leaf_index >= MAX_TREE_LEAVES {
             return Err(CoreError::InvalidMerklePath);
         }
-        let mut current = merkle_leaf_hash(cm);
-        let mut idx = leaf_index;
-        for sibling in &self.siblings {
-            current = if (idx & 1) == 0 {
-                merkle_node_hash(&current, sibling)
-            } else {
-                merkle_node_hash(sibling, &current)
-            };
-            idx >>= 1;
-        }
-        Ok(current)
+        Ok(compute_merkle_root(cm, leaf_index, &self.siblings))
     }
 
     /// Verify that commitment `cm` at `leaf_index` authenticates against `expected_root`.
@@ -73,16 +63,7 @@ impl MerklePath {
     }
 }
 
-/// Verify a depth-28 Merkle authentication path for commitment `cm`.
-pub fn verify_merkle_path(
-    cm: &Hash32,
-    leaf_index: u32,
-    siblings: &[Hash32; TREE_DEPTH],
-    expected_root: &Hash32,
-) -> bool {
-    if leaf_index >= MAX_TREE_LEAVES {
-        return false;
-    }
+fn compute_merkle_root(cm: &Hash32, leaf_index: u32, siblings: &[Hash32]) -> Hash32 {
     let mut current = merkle_leaf_hash(cm);
     let mut idx = leaf_index;
     for sibling in siblings {
@@ -93,7 +74,17 @@ pub fn verify_merkle_path(
         };
         idx >>= 1;
     }
-    current == *expected_root
+    current
+}
+
+/// Verify a depth-28 Merkle authentication path for commitment `cm`.
+pub fn verify_merkle_path(
+    cm: &Hash32,
+    leaf_index: u32,
+    siblings: &[Hash32; TREE_DEPTH],
+    expected_root: &Hash32,
+) -> bool {
+    leaf_index < MAX_TREE_LEAVES && compute_merkle_root(cm, leaf_index, siblings) == *expected_root
 }
 
 /// Depth-28 append-only incremental Merkle tree storing non-empty nodes sparsely.

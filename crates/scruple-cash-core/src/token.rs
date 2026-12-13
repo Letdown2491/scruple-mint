@@ -225,10 +225,8 @@ impl TokenV1 {
     /// Encode into the canonical portable `scashA...` string with 4-byte BLAKE3 checksum
     /// and unpadded URL-safe Base64 (`RFC 4648 §5`).
     pub fn encode_string(&self) -> CoreResult<String> {
-        let payload = self.to_payload_bytes()?;
-        let checksum = compute_token_checksum(&payload);
-        let mut framed = Vec::with_capacity(payload.len() + TOKEN_CHECKSUM_LEN);
-        framed.extend_from_slice(&payload);
+        let mut framed = self.to_payload_bytes()?;
+        let checksum = compute_token_checksum(&framed);
         framed.extend_from_slice(&checksum);
 
         let mut out = String::with_capacity(TOKEN_PREFIX.len() + (framed.len() * 4).div_ceil(3));

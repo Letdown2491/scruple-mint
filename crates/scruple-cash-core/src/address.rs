@@ -39,14 +39,13 @@ pub fn multisig_address_hash(threshold: u8, pubkeys: &[[u8; PK_LEN]]) -> CoreRes
             ));
         }
     }
-    let n = pubkeys.len() as u8;
-    let mut data = Vec::with_capacity(2 + pubkeys.len() * PK_LEN);
-    data.push(threshold);
-    data.push(n);
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"scruple-addr-v2");
+    hasher.update(&[threshold, pubkeys.len() as u8]);
     for pk in pubkeys {
-        data.extend_from_slice(pk);
+        hasher.update(pk);
     }
-    Ok(blake3_domain(b"scruple-addr-v2", &data))
+    Ok(*hasher.finalize().as_bytes())
 }
 
 /// Convenience helper: sorts a copy of `pubkeys` ascending (rejecting duplicates), computes the v2
@@ -73,7 +72,8 @@ pub const fn network_address_hrp(network: Network) -> &'static str {
     network.hrp()
 }
 
-fn bech32_polymod(values: &[u8]) -> u32 {
+#[inline]
+fn bech32_polymod_step(chk: &mut u32, v: u8) {
     const GEN: [u32; 5] = [
         0x3b6a_57b2,
         0x2650_8e6d,
@@ -81,36 +81,36 @@ fn bech32_polymod(values: &[u8]) -> u32 {
         0x3d42_33dd,
         0x2a14_62b3,
     ];
-    let mut chk: u32 = 1;
-    for &v in values {
-        let top = chk >> 25;
-        chk = ((chk & 0x01ff_ffff) << 5) ^ u32::from(v);
-        for (i, &g) in GEN.iter().enumerate() {
-            if ((top >> i) & 1) != 0 {
-                chk ^= g;
-            }
+    let top = *chk >> 25;
+    *chk = ((*chk & 0x01ff_ffff) << 5) ^ u32::from(v);
+    for (i, &g) in GEN.iter().enumerate() {
+        if ((top >> i) & 1) != 0 {
+            *chk ^= g;
         }
+    }
+}
+
+fn bech32_polymod_hrp_data(hrp: &str, data: &[u8]) -> u32 {
+    let mut chk: u32 = 1;
+    for b in hrp.bytes() {
+        bech32_polymod_step(&mut chk, b >> 5);
+    }
+    bech32_polymod_step(&mut chk, 0);
+    for b in hrp.bytes() {
+        bech32_polymod_step(&mut chk, b & 31);
+    }
+    for &v in data {
+        bech32_polymod_step(&mut chk, v);
     }
     chk
 }
 
-fn bech32_hrp_expand(hrp: &str) -> Vec<u8> {
-    let mut out = Vec::with_capacity(hrp.len() * 2 + 1);
-    for b in hrp.bytes() {
-        out.push(b >> 5);
-    }
-    out.push(0);
-    for b in hrp.bytes() {
-        out.push(b & 31);
-    }
-    out
-}
-
 fn bech32m_create_checksum(hrp: &str, data: &[u8]) -> [u8; 6] {
-    let mut values = bech32_hrp_expand(hrp);
-    values.extend_from_slice(data);
-    values.extend_from_slice(&[0u8; 6]);
-    let polymod = bech32_polymod(&values) ^ BECH32M_CONST;
+    let mut chk = bech32_polymod_hrp_data(hrp, data);
+    for _ in 0..6 {
+        bech32_polymod_step(&mut chk, 0);
+    }
+    let polymod = chk ^ BECH32M_CONST;
     let mut checksum = [0u8; 6];
     for (i, slot) in checksum.iter_mut().enumerate() {
         *slot = ((polymod >> (5 * (5 - i))) & 31) as u8;
@@ -119,9 +119,7 @@ fn bech32m_create_checksum(hrp: &str, data: &[u8]) -> [u8; 6] {
 }
 
 fn bech32m_verify_checksum(hrp: &str, data: &[u8]) -> bool {
-    let mut values = bech32_hrp_expand(hrp);
-    values.extend_from_slice(data);
-    bech32_polymod(&values) == BECH32M_CONST
+    bech32_polymod_hrp_data(hrp, data) == BECH32M_CONST
 }
 
 fn convert_bits(data: &[u8], from_bits: u32, to_bits: u32, pad: bool) -> CoreResult<Vec<u8>> {

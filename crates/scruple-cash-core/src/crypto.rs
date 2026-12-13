@@ -3,7 +3,7 @@ use std::collections::BTreeSet;
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
 use crate::error::{CoreError, CoreResult};
-use crate::params::{checked_amount_sum, validate_bft_quorum_numbers, validate_note_amount};
+use crate::params::{validate_bft_quorum_numbers, validate_note_amount};
 use crate::protocol::{GuardianDescriptor, MintOutputSpec, RecoveryHintEnvelope};
 use crate::sqisign::validate_public_key_curve;
 
@@ -35,6 +35,10 @@ pub const DOMAIN_SPEND: &[u8] = b"scruple-ecash-spend-v1";
 pub const DOMAIN_TOKEN: &[u8] = b"scruple-ecash-token-v1";
 pub const DOMAIN_BIND: &[u8] = b"scruple-ecash-bind-v1";
 pub const DOMAIN_MINT_QUOTE: &[u8] = b"scruple-ecash-mint-quote-v1";
+/// Domain separation tag for canonical epoch Merkle root attestation messages.
+pub const DOMAIN_EPOCH_ATTEST: &[u8] = b"scruple-ecash-epoch-v1";
+/// Domain separation context passed to FIPS-204 ML-DSA-65 for all SIP-0002 BFT attestations.
+pub const MLDSA65_BFT_CONTEXT: &[u8] = b"scruple-ecash-bft-v1";
 
 /// Context byte for `bind_digest` on `POST /v1/swap`.
 pub const BIND_CONTEXT_SWAP: u8 = 0x01;
@@ -190,9 +194,42 @@ pub fn compute_federation_id(
     hasher.update(DOMAIN_FEDERATION);
     hasher.update(&[threshold, total, suite_id]);
     for g in sorted {
-        hasher.update(&g.canonical_bytes());
+        g.update_canonical_hash(&mut hasher);
     }
     Ok(*hasher.finalize().as_bytes())
+}
+
+/// Compute the canonical 32-byte `EpochAttestation` digest committed by `$M$-of-$N$` FIPS-204
+/// ML-DSA-65 guardian quorum signatures:
+///
+/// ```text
+/// BLAKE3(
+///     "scruple-ecash-epoch-v1"
+///     || federation_id (32 B)
+///     || u64_le(epoch_id)
+///     || u64_le(epoch_timestamp)
+///     || u32_le(tree_id)
+///     || u32_le(leaf_count)
+///     || anchor_root (32 B)
+/// )
+/// ```
+pub fn epoch_attestation_digest(
+    federation_id: &Hash32,
+    epoch_id: u64,
+    epoch_timestamp: u64,
+    tree_id: u32,
+    leaf_count: u32,
+    anchor_root: &Hash32,
+) -> Hash32 {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(DOMAIN_EPOCH_ATTEST);
+    hasher.update(federation_id);
+    hasher.update(&epoch_id.to_le_bytes());
+    hasher.update(&epoch_timestamp.to_le_bytes());
+    hasher.update(&tree_id.to_le_bytes());
+    hasher.update(&leaf_count.to_le_bytes());
+    hasher.update(anchor_root);
+    *hasher.finalize().as_bytes()
 }
 
 /// Compute the canonical quorum attestation digest for a [`crate::MintQuote`] (C7):
@@ -230,22 +267,18 @@ pub fn compute_mint_quote_attestation_digest(
 /// [`compute_hints_hash_with_refund`].
 pub const REFUND_HINT_SENTINEL: u8 = 0xFF;
 
+fn hash_hint_envelope(hasher: &mut blake3::Hasher, h: &RecoveryHintEnvelope) {
+    hasher.update(&h.tag);
+    hasher.update(&(h.ciphertext.len() as u32).to_le_bytes());
+    hasher.update(&h.ciphertext);
+}
+
 /// Compute the canonical `hints_hash` committed inside `bind_digest` per SIP-0002 v1.1 §3.4:
 ///
 /// - If `recovery_hints.is_empty()`, returns `[0u8; 32]`.
 /// - Otherwise `BLAKE3(u32_le(len) || for each hint: tag_16 || u32_le(ct.len()) || ct)`.
 pub fn compute_hints_hash(recovery_hints: &[RecoveryHintEnvelope]) -> Hash32 {
-    if recovery_hints.is_empty() {
-        return [0u8; 32];
-    }
-    let mut hasher = blake3::Hasher::new();
-    hasher.update(&(recovery_hints.len() as u32).to_le_bytes());
-    for h in recovery_hints {
-        hasher.update(&h.tag);
-        hasher.update(&(h.ciphertext.len() as u32).to_le_bytes());
-        hasher.update(&h.ciphertext);
-    }
-    *hasher.finalize().as_bytes()
+    compute_hints_hash_with_refund(recovery_hints, None)
 }
 
 /// Compute `hints_hash` committing both change `recovery_hints` and an optional Path B
@@ -267,20 +300,18 @@ pub fn compute_hints_hash_with_refund(
     change_hints: &[RecoveryHintEnvelope],
     refund_hint: Option<&RecoveryHintEnvelope>,
 ) -> Hash32 {
-    let Some(r) = refund_hint else {
-        return compute_hints_hash(change_hints);
-    };
+    if change_hints.is_empty() && refund_hint.is_none() {
+        return [0u8; 32];
+    }
     let mut hasher = blake3::Hasher::new();
     hasher.update(&(change_hints.len() as u32).to_le_bytes());
     for h in change_hints {
-        hasher.update(&h.tag);
-        hasher.update(&(h.ciphertext.len() as u32).to_le_bytes());
-        hasher.update(&h.ciphertext);
+        hash_hint_envelope(&mut hasher, h);
     }
-    hasher.update(&[REFUND_HINT_SENTINEL]);
-    hasher.update(&r.tag);
-    hasher.update(&(r.ciphertext.len() as u32).to_le_bytes());
-    hasher.update(&r.ciphertext);
+    if let Some(r) = refund_hint {
+        hasher.update(&[REFUND_HINT_SENTINEL]);
+        hash_hint_envelope(&mut hasher, r);
+    }
     *hasher.finalize().as_bytes()
 }
 
@@ -444,14 +475,16 @@ pub fn validate_and_compute_mint_commitments(
         ));
     }
     let mut seen_note_ids = BTreeSet::new();
-    let mut amounts = Vec::with_capacity(outputs.len());
+    let mut total = 0u64;
     let mut commitments = Vec::with_capacity(outputs.len());
     for out in outputs {
         validate_note_amount(out.amount)?;
         if !seen_note_ids.insert(out.note_id) {
             return Err(CoreError::DuplicateNoteId);
         }
-        amounts.push(out.amount);
+        total = total
+            .checked_add(out.amount)
+            .ok_or(CoreError::AmountOverflow)?;
         commitments.push(compute_commitment(
             fed_id,
             tree_id,
@@ -460,7 +493,6 @@ pub fn validate_and_compute_mint_commitments(
             &out.note_id,
         )?);
     }
-    let total = checked_amount_sum(&amounts)?;
     if total != credited_grains {
         return Err(CoreError::OutOfBounds(format!(
             "mint output sum {total} != credited_grains {credited_grains}"
@@ -814,5 +846,22 @@ mod tests {
         );
         assert_ne!(d1, d4);
         assert_ne!(d1, d5);
+    }
+
+    #[test]
+    fn epoch_attestation_digest_matches_canonical_layout() {
+        let fed = [0x11u8; 32];
+        let root = [0x22u8; 32];
+        let got = epoch_attestation_digest(&fed, 7, 1_800_000_123, 2, 99, &root);
+        let mut expected_buf = Vec::new();
+        expected_buf.extend_from_slice(&fed);
+        expected_buf.extend_from_slice(&7u64.to_le_bytes());
+        expected_buf.extend_from_slice(&1_800_000_123u64.to_le_bytes());
+        expected_buf.extend_from_slice(&2u32.to_le_bytes());
+        expected_buf.extend_from_slice(&99u32.to_le_bytes());
+        expected_buf.extend_from_slice(&root);
+        assert_eq!(got, blake3_domain(DOMAIN_EPOCH_ATTEST, &expected_buf));
+        assert_eq!(DOMAIN_EPOCH_ATTEST, b"scruple-ecash-epoch-v1");
+        assert_eq!(MLDSA65_BFT_CONTEXT, b"scruple-ecash-bft-v1");
     }
 }
