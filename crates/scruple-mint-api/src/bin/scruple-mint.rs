@@ -7,7 +7,7 @@ use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Duration;
 
-use clap::{Parser, Subcommand, ValueEnum};
+use clap::{Args, Parser, Subcommand, ValueEnum};
 use tokio::net::TcpListener;
 use tokio::sync::watch;
 
@@ -19,11 +19,11 @@ use scruple_mint_api::{
     init_federation_dir, init_guardian_dir, load_federation_auto, load_federation_engine,
     serve_listener, spawn_background_tasks, spawn_distributed_background_tasks, ApiConfig,
     ApiState, AssembleFederationParams, BackgroundTaskConfig, DistributedBftDriver,
-    InitFederationParams, InitGuardianParams, IpCidr, PolicyOverrides, DEFAULT_EXPLORER_BASE_URL,
-    FEDERATION_CONFIG_FILE, STATE_DB_FILE,
+    InitFederationOutput, InitFederationParams, InitGuardianParams, IpCidr, PolicyOverrides,
+    DEFAULT_EXPLORER_BASE_URL, FEDERATION_CONFIG_FILE, STATE_DB_FILE,
 };
 use scruple_mint_fed::{
-    FedStorage, HttpScrupleL1Rpc, RpcCookieSource, ScrupleCashZkVerifier,
+    FedStorage, FederationEngine, HttpScrupleL1Rpc, RpcCookieSource, ScrupleCashZkVerifier,
     DEFAULT_BFT_LOG_MIN_KEEP_EPOCHS, DEFAULT_BFT_LOG_RETENTION_SECS, DEFAULT_COLD_HD_COUNT,
     DEFAULT_HOT_HD_COUNT, DEFAULT_SWAP_IDEMPOTENCY_RETENTION_SECS,
 };
@@ -117,6 +117,21 @@ struct Cli {
 
     #[command(subcommand)]
     command: Commands,
+}
+
+#[derive(Debug, Args)]
+struct RetentionArgs {
+    /// Rolling retention window in seconds for `BFT_LOG_TABLE` catch-up entries (default 7 days;
+    /// pass `0` to disable pruning on an archive guardian).
+    #[arg(long, default_value_t = DEFAULT_BFT_LOG_RETENTION_SECS)]
+    bft_log_retention_secs: u64,
+    /// Minimum number of most-recent `BFT_LOG_TABLE` epochs always retained regardless of age.
+    #[arg(long, default_value_t = DEFAULT_BFT_LOG_MIN_KEEP_EPOCHS)]
+    bft_log_min_keep_epochs: u64,
+    /// Retention window in seconds for `SWAP_IDEMPOTENCY_TABLE` receipts (default 14 days;
+    /// pass `0` to disable idempotency pruning).
+    #[arg(long, default_value_t = DEFAULT_SWAP_IDEMPOTENCY_RETENTION_SECS)]
+    swap_idempotency_retention_secs: u64,
 }
 
 #[derive(Debug, Subcommand)]
@@ -221,31 +236,13 @@ enum Commands {
         /// when `--peer-bind` is omitted (not recommended; prefer a private WireGuard `--peer-bind`).
         #[arg(long, default_value_t = false)]
         allow_public_peer_routes: bool,
-        /// Rolling retention window in seconds for `BFT_LOG_TABLE` catch-up entries (default 7 days;
-        /// pass `0` to disable pruning on an archive guardian). Guardians offline longer than
-        /// `max(retention_secs, min_keep_epochs)` must restore a recent `federation.redb` backup
-        /// or sync from an archive guardian running `--bft-log-retention-secs 0`.
-        #[arg(long, default_value_t = DEFAULT_BFT_LOG_RETENTION_SECS)]
-        bft_log_retention_secs: u64,
-        /// Minimum number of most-recent `BFT_LOG_TABLE` epochs always retained regardless of age.
-        #[arg(long, default_value_t = DEFAULT_BFT_LOG_MIN_KEEP_EPOCHS)]
-        bft_log_min_keep_epochs: u64,
-        /// Retention window in seconds for `SWAP_IDEMPOTENCY_TABLE` receipts (default 14 days;
-        /// pass `0` to disable idempotency pruning).
-        #[arg(long, default_value_t = DEFAULT_SWAP_IDEMPOTENCY_RETENTION_SECS)]
-        swap_idempotency_retention_secs: u64,
+        #[command(flatten)]
+        retention: RetentionArgs,
     },
     /// Run offline storage retention pruning and compact `federation.redb` to reclaim freed disk pages.
     CompactDb {
-        /// Rolling retention window in seconds for `BFT_LOG_TABLE` (`0` to skip BFT log pruning).
-        #[arg(long, default_value_t = DEFAULT_BFT_LOG_RETENTION_SECS)]
-        bft_log_retention_secs: u64,
-        /// Minimum most-recent `BFT_LOG_TABLE` epochs always retained.
-        #[arg(long, default_value_t = DEFAULT_BFT_LOG_MIN_KEEP_EPOCHS)]
-        bft_log_min_keep_epochs: u64,
-        /// Retention window in seconds for `SWAP_IDEMPOTENCY_TABLE` (`0` to skip idempotency pruning).
-        #[arg(long, default_value_t = DEFAULT_SWAP_IDEMPOTENCY_RETENTION_SECS)]
-        swap_idempotency_retention_secs: u64,
+        #[command(flatten)]
+        retention: RetentionArgs,
     },
     /// Print local federation info and solvency snapshot from --data-dir.
     Status,
@@ -282,8 +279,19 @@ fn resolve_rpc_url(cli: &Cli, network: Network) -> String {
         .unwrap_or_else(|| format!("http://127.0.0.1:{}", network.params().default_rpc_port))
 }
 
-fn resolve_rpc_cookie_source(raw: Option<&str>) -> RpcCookieSource {
-    RpcCookieSource::parse(raw)
+fn validate_quorum_with_hint(
+    custody_mode: CustodyMode,
+    m: u8,
+    n: u8,
+    context: &str,
+) -> Result<(), String> {
+    validate_federation_quorum(custody_mode, m, n).map_err(|err| {
+        if let Some(min_m) = min_bft_threshold(n) {
+            format!("{err} ({context}, use --threshold >= {min_m})")
+        } else {
+            err.to_string()
+        }
+    })
 }
 
 fn resolve_quorum(
@@ -291,27 +299,74 @@ fn resolve_quorum(
     threshold: Option<u8>,
     guardians: Option<u8>,
 ) -> Result<(u8, u8), String> {
-    let custody_mode: CustodyMode = mode.into();
     let (m, n) = match mode {
         CliMode::Single => (threshold.unwrap_or(1), guardians.unwrap_or(1)),
         CliMode::Federated => {
             let n = guardians.unwrap_or(4);
-            let default_m = min_bft_threshold(n).unwrap_or(n);
-            let m = threshold.unwrap_or(default_m);
+            let m = threshold.unwrap_or_else(|| min_bft_threshold(n).unwrap_or(n));
             (m, n)
         }
     };
-    validate_federation_quorum(custody_mode, m, n).map_err(|err| {
-        if let Some(min_m) = min_bft_threshold(n) {
-            format!(
-                "{err} (for --mode {:?} with --guardians {n}, use --threshold >= {min_m})",
-                mode
-            )
-        } else {
-            err.to_string()
-        }
-    })?;
+    validate_quorum_with_hint(
+        mode.into(),
+        m,
+        n,
+        &format!("for --mode {mode:?} with --guardians {n}"),
+    )?;
     Ok((m, n))
+}
+
+fn print_json<T: serde::Serialize>(val: &T) -> Result<(), String> {
+    println!(
+        "{}",
+        serde_json::to_string_pretty(val).map_err(|e| e.to_string())?
+    );
+    Ok(())
+}
+
+fn init_federation_from_cli(
+    cli: &Cli,
+    network: Network,
+    base_url: String,
+    cold_pool_size: u32,
+    force: bool,
+) -> Result<InitFederationOutput, String> {
+    let (threshold, guardians_total) = resolve_quorum(cli.mode, cli.threshold, cli.guardians)?;
+    init_federation_dir(
+        &cli.data_dir,
+        InitFederationParams {
+            network,
+            mode: cli.mode.into(),
+            threshold,
+            guardians_total,
+            base_url,
+            hot_pool_cap_grains: cli.hot_cap.unwrap_or(DEFAULT_HOT_CAP_GRAINS),
+            hot_hourly_rate_limit_grains: cli.hourly_limit.unwrap_or(DEFAULT_HOURLY_LIMIT_GRAINS),
+            hot_daily_rate_limit_grains: cli.daily_limit.unwrap_or(DEFAULT_DAILY_LIMIT_GRAINS),
+            cold_pool_size,
+            force,
+        },
+    )
+    .map_err(|e| e.to_string())
+}
+
+fn load_local_mutable_engine(
+    cli: &Cli,
+    network: Network,
+    rpc_url: String,
+    rpc_cookie: RpcCookieSource,
+    cmd_name: &str,
+    bft_action: &str,
+) -> Result<FederationEngine<HttpScrupleL1Rpc, ScrupleCashZkVerifier>, String> {
+    let rpc = HttpScrupleL1Rpc::with_cookie_source(rpc_url, rpc_cookie);
+    let loaded =
+        load_federation_auto(&cli.data_dir, rpc, Some(network), None).map_err(|e| e.to_string())?;
+    if loaded.distributed {
+        return Err(format!(
+            "{cmd_name} cannot mutate local redb directly in distributed BFT mode; execute BftAction::{bft_action} through guardian consensus"
+        ));
+    }
+    Ok(loaded.engine)
 }
 
 #[tokio::main]
@@ -327,7 +382,7 @@ async fn main() -> ExitCode {
 async fn run(cli: Cli) -> Result<(), String> {
     let network: Network = cli.network.into();
     let rpc_url = resolve_rpc_url(&cli, network);
-    let rpc_cookie = resolve_rpc_cookie_source(cli.rpc_cookie.as_deref());
+    let rpc_cookie = RpcCookieSource::parse(cli.rpc_cookie.as_deref());
 
     match &cli.command {
         Commands::InitFederation {
@@ -335,33 +390,12 @@ async fn run(cli: Cli) -> Result<(), String> {
             cold_pool_size,
             force,
         } => {
-            let (threshold, guardians_total) =
-                resolve_quorum(cli.mode, cli.threshold, cli.guardians)?;
             let base_url = public_url
                 .clone()
                 .unwrap_or_else(|| format!("http://{}", cli.bind));
-            let output = init_federation_dir(
-                &cli.data_dir,
-                InitFederationParams {
-                    network,
-                    mode: cli.mode.into(),
-                    threshold,
-                    guardians_total,
-                    base_url,
-                    hot_pool_cap_grains: cli.hot_cap.unwrap_or(DEFAULT_HOT_CAP_GRAINS),
-                    hot_hourly_rate_limit_grains: cli
-                        .hourly_limit
-                        .unwrap_or(DEFAULT_HOURLY_LIMIT_GRAINS),
-                    hot_daily_rate_limit_grains: cli
-                        .daily_limit
-                        .unwrap_or(DEFAULT_DAILY_LIMIT_GRAINS),
-                    cold_pool_size: *cold_pool_size,
-                    force: *force,
-                },
-            )
-            .map_err(|e| e.to_string())?;
-            let json = serde_json::to_string_pretty(&output).map_err(|e| e.to_string())?;
-            println!("{json}");
+            let output =
+                init_federation_from_cli(&cli, network, base_url, *cold_pool_size, *force)?;
+            print_json(&output)?;
             eprintln!(
                 "NOTE: Back up cold_master_seeds_once_hex offline immediately; cold private seeds were NOT saved to {}.",
                 cli.data_dir.display()
@@ -393,8 +427,7 @@ async fn run(cli: Cli) -> Result<(), String> {
                 },
             )
             .map_err(|e| e.to_string())?;
-            let json = serde_json::to_string_pretty(&output).map_err(|e| e.to_string())?;
-            println!("{json}");
+            print_json(&output)?;
             eprintln!(
                 "NOTE: Back up cold_master_seed_once_hex offline immediately; your Cold Reserve private seed was NOT written to {}.",
                 cli.data_dir.display()
@@ -410,16 +443,11 @@ async fn run(cli: Cli) -> Result<(), String> {
             let threshold = cli
                 .threshold
                 .unwrap_or_else(|| min_bft_threshold(n).unwrap_or(n));
-            validate_federation_quorum(CustodyMode::FederatedXsl2Tiered, threshold, n).map_err(
-                |err| {
-                    if let Some(min_m) = min_bft_threshold(n) {
-                        format!(
-                            "{err} (for {n} guardians in distributed mode, use --threshold >= {min_m})"
-                        )
-                    } else {
-                        err.to_string()
-                    }
-                },
+            validate_quorum_with_hint(
+                CustodyMode::FederatedXsl2Tiered,
+                threshold,
+                n,
+                &format!("for {n} guardians in distributed mode"),
             )?;
             let output = assemble_federation_dir(
                 &cli.data_dir,
@@ -438,8 +466,7 @@ async fn run(cli: Cli) -> Result<(), String> {
                 },
             )
             .map_err(|e| e.to_string())?;
-            let json = serde_json::to_string_pretty(&output).map_err(|e| e.to_string())?;
-            println!("{json}");
+            print_json(&output)?;
             eprintln!(
                 "Verify federation_id {} out-of-band across all {} guardian operators before starting `scruple-mint serve`.",
                 output.federation_id, output.guardians_total
@@ -480,7 +507,7 @@ async fn run(cli: Cli) -> Result<(), String> {
             let solvency = engine.solvency_snapshot().map_err(|e| e.to_string())?;
             let (epoch_rows, bft_log_rows, swap_idempotency_rows) =
                 engine.storage_table_counts().map_err(|e| e.to_string())?;
-            let payload = serde_json::json!({
+            print_json(&serde_json::json!({
                 "info": info,
                 "solvency": solvency,
                 "storage": {
@@ -488,58 +515,45 @@ async fn run(cli: Cli) -> Result<(), String> {
                     "bft_log_rows": bft_log_rows,
                     "swap_idempotency_rows": swap_idempotency_rows,
                 },
-            });
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&payload).map_err(|e| e.to_string())?
-            );
-            Ok(())
+            }))
         }
         Commands::ResetCircuitBreaker => {
-            let rpc = HttpScrupleL1Rpc::with_cookie_source(rpc_url, rpc_cookie);
-            let loaded = load_federation_auto(&cli.data_dir, rpc, Some(network), None)
-                .map_err(|e| e.to_string())?;
-            if loaded.distributed {
-                return Err(
-                    "reset-circuit-breaker cannot mutate local redb directly in distributed BFT mode; execute BftAction::ResetCircuitBreaker through guardian consensus"
-                        .into(),
-                );
-            }
-            loaded
-                .engine
-                .reset_circuit_breaker()
-                .map_err(|e| e.to_string())?;
+            let engine = load_local_mutable_engine(
+                &cli,
+                network,
+                rpc_url,
+                rpc_cookie,
+                "reset-circuit-breaker",
+                "ResetCircuitBreaker",
+            )?;
+            engine.reset_circuit_breaker().map_err(|e| e.to_string())?;
             println!("{{\"circuit_breaker_tripped\": false}}");
             Ok(())
         }
         Commands::ResetFastConfs => {
-            let rpc = HttpScrupleL1Rpc::with_cookie_source(rpc_url, rpc_cookie);
-            let loaded = load_federation_auto(&cli.data_dir, rpc, Some(network), None)
-                .map_err(|e| e.to_string())?;
-            if loaded.distributed {
-                return Err(
-                    "reset-fast-confs cannot mutate local redb directly in distributed BFT mode; execute BftAction::ResetFastConfs through guardian consensus"
-                        .into(),
-                );
-            }
-            loaded
-                .engine
+            let engine = load_local_mutable_engine(
+                &cli,
+                network,
+                rpc_url,
+                rpc_cookie,
+                "reset-fast-confs",
+                "ResetFastConfs",
+            )?;
+            engine
                 .reset_fast_confirmations_pause()
                 .map_err(|e| e.to_string())?;
             println!("{{\"fast_confirmations_paused\": false}}");
             Ok(())
         }
         Commands::PruneTrees { tree_id } => {
-            let rpc = HttpScrupleL1Rpc::with_cookie_source(rpc_url, rpc_cookie);
-            let loaded = load_federation_auto(&cli.data_dir, rpc, Some(network), None)
-                .map_err(|e| e.to_string())?;
-            if loaded.distributed {
-                return Err(
-                    "prune-trees cannot mutate local redb directly in distributed BFT mode; execute BftAction::PruneTree through guardian consensus"
-                        .into(),
-                );
-            }
-            let engine = loaded.engine;
+            let engine = load_local_mutable_engine(
+                &cli,
+                network,
+                rpc_url,
+                rpc_cookie,
+                "prune-trees",
+                "PruneTree",
+            )?;
             let mut snapshots = Vec::new();
             if let Some(tid) = tree_id {
                 snapshots.push(engine.prune_sunset_tree(*tid).map_err(|e| e.to_string())?);
@@ -554,32 +568,21 @@ async fn run(cli: Cli) -> Result<(), String> {
                     }
                 }
             }
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&snapshots).map_err(|e| e.to_string())?
-            );
-            Ok(())
+            print_json(&snapshots)
         }
         Commands::RotateTree { force } => {
-            let rpc = HttpScrupleL1Rpc::with_cookie_source(rpc_url, rpc_cookie);
-            let loaded = load_federation_auto(&cli.data_dir, rpc, Some(network), None)
-                .map_err(|e| e.to_string())?;
-            if loaded.distributed {
-                return Err(
-                    "rotate-tree cannot mutate local redb directly in distributed BFT mode; execute BftAction::RotateTree through guardian consensus"
-                        .into(),
-                );
-            }
-            let rotated = loaded
-                .engine
+            let engine = load_local_mutable_engine(
+                &cli,
+                network,
+                rpc_url,
+                rpc_cookie,
+                "rotate-tree",
+                "RotateTree",
+            )?;
+            let rotated = engine
                 .maybe_rotate_active_tree(*force)
                 .map_err(|e| e.to_string())?;
-            let out = serde_json::json!({ "new_active_tree_id": rotated });
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&out).map_err(|e| e.to_string())?
-            );
-            Ok(())
+            print_json(&serde_json::json!({ "new_active_tree_id": rotated }))
         }
         Commands::EnterMigrating {
             target_fed_id,
@@ -590,35 +593,24 @@ async fn run(cli: Cli) -> Result<(), String> {
             let target: Hash32 = raw
                 .try_into()
                 .map_err(|_| "target_fed_id must be 32 bytes (64 hex chars)".to_string())?;
-            let rpc = HttpScrupleL1Rpc::with_cookie_source(rpc_url, rpc_cookie);
-            let loaded = load_federation_auto(&cli.data_dir, rpc, Some(network), None)
-                .map_err(|e| e.to_string())?;
-            if loaded.distributed {
-                return Err(
-                    "enter-migrating cannot mutate local redb directly in distributed BFT mode; execute BftAction::EnterMigrating through guardian consensus"
-                        .into(),
-                );
-            }
-            loaded
-                .engine
+            let engine = load_local_mutable_engine(
+                &cli,
+                network,
+                rpc_url,
+                rpc_cookie,
+                "enter-migrating",
+                "EnterMigrating",
+            )?;
+            engine
                 .enter_migrating_mode(target, *deadline_unix)
                 .map_err(|e| e.to_string())?;
-            let out = serde_json::json!({
+            print_json(&serde_json::json!({
                 "status": "MIGRATING",
                 "migration_target_fed_id": target_fed_id.trim().to_ascii_lowercase(),
                 "migration_deadline_unix": deadline_unix,
-            });
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&out).map_err(|e| e.to_string())?
-            );
-            Ok(())
+            }))
         }
-        Commands::CompactDb {
-            bft_log_retention_secs,
-            bft_log_min_keep_epochs,
-            swap_idempotency_retention_secs,
-        } => {
+        Commands::CompactDb { retention } => {
             let db_path = cli.data_dir.join(STATE_DB_FILE);
             if !db_path.exists() {
                 return Err(format!("database file not found at {}", db_path.display()));
@@ -631,9 +623,9 @@ async fn run(cli: Cli) -> Result<(), String> {
                 loaded
                     .engine
                     .prune_storage_maintenance(
-                        *bft_log_retention_secs,
-                        *bft_log_min_keep_epochs,
-                        *swap_idempotency_retention_secs,
+                        retention.bft_log_retention_secs,
+                        retention.bft_log_min_keep_epochs,
+                        retention.swap_idempotency_retention_secs,
                         usize::MAX,
                     )
                     .map_err(|e| e.to_string())?
@@ -643,7 +635,7 @@ async fn run(cli: Cli) -> Result<(), String> {
                 store.compact().map_err(|e| e.to_string())?
             };
             let bytes_after = fs::metadata(&db_path).map(|m| m.len()).unwrap_or(0);
-            let out = serde_json::json!({
+            print_json(&serde_json::json!({
                 "db_path": db_path.display().to_string(),
                 "epochs_pruned": prune_report.epochs_pruned,
                 "bft_log_pruned": prune_report.bft_log_pruned,
@@ -651,12 +643,7 @@ async fn run(cli: Cli) -> Result<(), String> {
                 "compacted": compacted,
                 "bytes_before": bytes_before,
                 "bytes_after": bytes_after,
-            });
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&out).map_err(|e| e.to_string())?
-            );
-            Ok(())
+            }))
         }
         Commands::Serve {
             l1_sync_interval_secs,
@@ -669,33 +656,16 @@ async fn run(cli: Cli) -> Result<(), String> {
             explorer_url,
             peer_bind,
             allow_public_peer_routes,
-            bft_log_retention_secs,
-            bft_log_min_keep_epochs,
-            swap_idempotency_retention_secs,
+            retention,
         } => {
             if *auto_init && !cli.data_dir.join(FEDERATION_CONFIG_FILE).exists() {
-                let (threshold, guardians_total) =
-                    resolve_quorum(cli.mode, cli.threshold, cli.guardians)?;
-                let _ = init_federation_dir(
-                    &cli.data_dir,
-                    InitFederationParams {
-                        network,
-                        mode: cli.mode.into(),
-                        threshold,
-                        guardians_total,
-                        base_url: format!("http://{}", cli.bind),
-                        hot_pool_cap_grains: cli.hot_cap.unwrap_or(DEFAULT_HOT_CAP_GRAINS),
-                        hot_hourly_rate_limit_grains: cli
-                            .hourly_limit
-                            .unwrap_or(DEFAULT_HOURLY_LIMIT_GRAINS),
-                        hot_daily_rate_limit_grains: cli
-                            .daily_limit
-                            .unwrap_or(DEFAULT_DAILY_LIMIT_GRAINS),
-                        cold_pool_size: DEFAULT_COLD_HD_COUNT,
-                        force: false,
-                    },
-                )
-                .map_err(|e| e.to_string())?;
+                let _ = init_federation_from_cli(
+                    &cli,
+                    network,
+                    format!("http://{}", cli.bind),
+                    DEFAULT_COLD_HD_COUNT,
+                    false,
+                )?;
             }
 
             let rpc = HttpScrupleL1Rpc::with_cookie_source(rpc_url.clone(), rpc_cookie);
@@ -749,9 +719,9 @@ async fn run(cli: Cli) -> Result<(), String> {
             let bg_cfg = BackgroundTaskConfig {
                 l1_sync_interval: Duration::from_secs(*l1_sync_interval_secs),
                 melt_batch_interval: Duration::from_secs(*melt_batch_interval_secs),
-                bft_log_retention_secs: *bft_log_retention_secs,
-                bft_log_min_keep_epochs: *bft_log_min_keep_epochs,
-                swap_idempotency_retention_secs: *swap_idempotency_retention_secs,
+                bft_log_retention_secs: retention.bft_log_retention_secs,
+                bft_log_min_keep_epochs: retention.bft_log_min_keep_epochs,
+                swap_idempotency_retention_secs: retention.swap_idempotency_retention_secs,
                 ..BackgroundTaskConfig::default()
             };
 

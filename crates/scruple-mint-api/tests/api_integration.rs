@@ -1,31 +1,35 @@
+mod common;
+
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use base64::engine::general_purpose::STANDARD as BASE64_STD;
 use base64::Engine;
 use tokio::net::TcpListener;
 use tokio::sync::watch;
 
+use common::{
+    build_test_melt_request, build_test_swap_request, fund_address_on_rpc, TestHttpClient,
+};
 use scruple_cash_core::{
-    compute_commitment, compute_melt_bind_digest, compute_note_id, compute_nullifier,
-    compute_swap_bind_digest, derive_multisig_pubkey, encrypt_recovery_hint,
-    format_address_bech32m, parse_bech32m_for_network, CheckStateRequest, CheckStateResponse,
-    CustodyMode, FederationInfo, GuardianDescriptor, Hash32, MeltQuote, MeltQuoteRequest,
-    MeltRequest, MeltResponse, MeltSpeed, MeltState, MerklePathResponse, MerkleRootResponse,
-    MerkleSubtreeResponse, MintOutputSpec, MintQuote, MintQuoteRequest, MintQuoteState,
-    MintRequest, MintResponse, Network, NullifierState, RestoreRequest, RestoreResponse,
-    SwapRequest, SwapResponse, ADDR_VERSION_SQISIGN_L1, BEARER_LOCK_HASH, MAX_STARK_PROOF_BYTES,
+    compute_commitment, compute_note_id, compute_nullifier, derive_multisig_pubkey,
+    encrypt_recovery_hint, format_address_bech32m, CheckStateRequest, CheckStateResponse,
+    CustodyMode, FederationInfo, GuardianDescriptor, Hash32, MeltQuoteRequest, MeltResponse,
+    MeltSpeed, MeltState, MerklePathResponse, MerkleRootResponse, MerkleSubtreeResponse,
+    MintOutputSpec, MintQuote, MintQuoteRequest, MintQuoteState, MintRequest, MintResponse,
+    Network, NullifierState, RestoreRequest, RestoreResponse, SwapResponse,
+    ADDR_VERSION_SQISIGN_L1, BEARER_LOCK_HASH, MAX_STARK_PROOF_BYTES,
 };
 use scruple_mint_api::{
     build_router, error_codes, init_federation_dir, load_federation_engine, serve_listener,
     spawn_background_tasks, ApiConfig, ApiState, BackgroundTaskConfig, BucketPolicy, ErrorBody,
-    InitFederationParams, RateLimitConfig,
+    InitFederationParams, IpCidr, RateLimitConfig,
 };
 use scruple_mint_fed::{
     FedStorage, FederationConfig, FederationEngine, GuardianBftKeypair, GuardianQuorum,
-    MockScrupleL1Rpc, Output, SwapMeltStatement, TestDigestStarkVerifier, VaultKeyManager,
-    VaultReservesSnapshot, VaultTier, COLD_VAULT_ACCOUNT, HOT_POOL_ACCOUNT,
+    MockScrupleL1Rpc, Output, TestDigestStarkVerifier, VaultKeyManager, VaultReservesSnapshot,
+    VaultTier, COLD_VAULT_ACCOUNT, HOT_POOL_ACCOUNT,
 };
 
 struct TestServer {
@@ -33,6 +37,12 @@ struct TestServer {
     engine: Arc<FederationEngine<MockScrupleL1Rpc, TestDigestStarkVerifier>>,
     rpc: MockScrupleL1Rpc,
     shutdown_tx: watch::Sender<bool>,
+}
+
+impl Drop for TestServer {
+    fn drop(&mut self) {
+        let _ = self.shutdown_tx.send(true);
+    }
 }
 
 async fn spawn_test_server(api_cfg: ApiConfig) -> TestServer {
@@ -46,15 +56,13 @@ async fn spawn_test_server(api_cfg: ApiConfig) -> TestServer {
         let bft = GuardianBftKeypair::from_seed(i, &[i + 1; 32]);
         let cold_seed = [i + 10; 64];
         let hot_seed = [i + 20; 64];
-        let cold_pk = derive_multisig_pubkey(&cold_seed, COLD_VAULT_ACCOUNT, 0);
-        let hot_pk = derive_multisig_pubkey(&hot_seed, HOT_POOL_ACCOUNT, 0);
         descriptors.push(GuardianDescriptor {
             guardian_id: i,
             name: format!("g{i}"),
             url: format!("http://127.0.0.1:0/g{i}"),
             mldsa65_pk: bft.public_key.to_vec(),
-            cold_master_pk: cold_pk,
-            hot_master_pk: hot_pk,
+            cold_master_pk: derive_multisig_pubkey(&cold_seed, COLD_VAULT_ACCOUNT, 0),
+            hot_master_pk: derive_multisig_pubkey(&hot_seed, HOT_POOL_ACCOUNT, 0),
         });
         signers.push(bft);
         cold_seeds.push(cold_seed);
@@ -73,17 +81,15 @@ async fn spawn_test_server(api_cfg: ApiConfig) -> TestServer {
     cfg.fees.min_melt_fee_reserve_grains = 5_000;
 
     let rpc = MockScrupleL1Rpc::new(network);
-    // Fund initial Hot Payout Pool UTXO so melts broadcast cleanly.
     rpc.credit_confirmed_outputs(vec![Output::new_v2(hot0.addr_hash, 5_000_000)]);
     rpc.mine_empty_blocks(3);
 
-    let storage = FedStorage::in_memory().unwrap();
     let engine = Arc::new(
         FederationEngine::new(
             cfg,
             quorum,
             vault_keys,
-            storage,
+            FedStorage::in_memory().unwrap(),
             rpc.clone(),
             TestDigestStarkVerifier,
         )
@@ -91,9 +97,7 @@ async fn spawn_test_server(api_cfg: ApiConfig) -> TestServer {
     );
     engine.tick_l1_sync().unwrap();
 
-    let state = ApiState::new(Arc::clone(&engine), api_cfg);
-    let router = build_router(state);
-
+    let router = build_router(ApiState::new(Arc::clone(&engine), api_cfg));
     let listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
         .await
         .unwrap();
@@ -111,6 +115,100 @@ async fn spawn_test_server(api_cfg: ApiConfig) -> TestServer {
     }
 }
 
+fn default_init_params(
+    network: Network,
+    mode: CustodyMode,
+    threshold: u8,
+    guardians_total: u8,
+    base_url: &str,
+    cold_pool_size: u32,
+) -> InitFederationParams {
+    InitFederationParams {
+        network,
+        mode,
+        threshold,
+        guardians_total,
+        base_url: base_url.to_string(),
+        hot_pool_cap_grains: 50_000_000_000,
+        hot_hourly_rate_limit_grains: 5_000_000_000,
+        hot_daily_rate_limit_grains: 25_000_000_000,
+        cold_pool_size,
+        force: false,
+    }
+}
+
+fn tight_quote_rate_limit() -> RateLimitConfig {
+    RateLimitConfig {
+        quote: BucketPolicy {
+            burst: 2.0,
+            refill_per_sec: 0.01,
+        },
+        ..RateLimitConfig::permissive()
+    }
+}
+
+async fn assert_quote_burst_2_ok_3rd_429(
+    client: &reqwest::Client,
+    base_url: &str,
+    headers_for: impl Fn(u8) -> reqwest::header::HeaderMap,
+    err_msg: &str,
+) {
+    for i in 1..=3u8 {
+        let resp = client
+            .post(format!("{base_url}/v1/mint/quote/xsl"))
+            .headers(headers_for(i))
+            .json(&MintQuoteRequest {
+                amount_grains: 50_000,
+            })
+            .send()
+            .await
+            .unwrap();
+        if i <= 2 {
+            assert_eq!(
+                resp.status(),
+                200,
+                "request {i} should succeed within burst"
+            );
+        } else {
+            assert_eq!(resp.status(), 429, "{err_msg}");
+        }
+    }
+}
+
+async fn run_concurrent_post_burst<B: serde::Serialize + Clone + Send + 'static>(
+    client: &reqwest::Client,
+    url: String,
+    forwarded_ip: &'static str,
+    count: usize,
+    body: B,
+) -> (usize, usize) {
+    let mut set = tokio::task::JoinSet::new();
+    for _ in 0..count {
+        let c = client.clone();
+        let u = url.clone();
+        let b = body.clone();
+        set.spawn(async move {
+            c.post(u)
+                .header("x-forwarded-for", forwarded_ip)
+                .json(&b)
+                .send()
+                .await
+                .unwrap()
+                .status()
+                .as_u16()
+        });
+    }
+    let (mut ok_count, mut rl_count) = (0usize, 0usize);
+    while let Some(res) = set.join_next().await {
+        match res.unwrap() {
+            200 => ok_count += 1,
+            429 => rl_count += 1,
+            other => panic!("unexpected status {other}"),
+        }
+    }
+    (ok_count, rl_count)
+}
+
 #[tokio::test]
 async fn all_sip0002_endpoints_errors_idempotency_and_offlock_caps() {
     let srv = spawn_test_server(ApiConfig {
@@ -118,27 +216,13 @@ async fn all_sip0002_endpoints_errors_idempotency_and_offlock_caps() {
         ..ApiConfig::default()
     })
     .await;
-    let client = reqwest::Client::new();
+    let client = TestHttpClient::new();
 
     // 1. Health & Info
-    let health: serde_json::Value = client
-        .get(format!("{}/health", srv.base_url))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
+    let health: serde_json::Value = client.get_json(&format!("{}/health", srv.base_url)).await;
     assert_eq!(health["status"], "ok");
 
-    let info: FederationInfo = client
-        .get(format!("{}/v1/info", srv.base_url))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
+    let info: FederationInfo = client.get_json(&format!("{}/v1/info", srv.base_url)).await;
     assert_eq!(info.network, Network::Devnet);
     assert_eq!(info.federation_id, srv.engine.federation_id());
     assert_eq!(info.custody.threshold, 3);
@@ -146,19 +230,20 @@ async fn all_sip0002_endpoints_errors_idempotency_and_offlock_caps() {
 
     // 2. Unknown quote -> 404 structured JSON error
     let resp404 = client
-        .get(format!(
+        .get_raw(&format!(
             "{}/v1/mint/quote/xsl/mq_doesnotexist",
             srv.base_url
         ))
-        .send()
-        .await
-        .unwrap();
+        .await;
     assert_eq!(resp404.status(), 404);
-    let err404: ErrorBody = resp404.json().await.unwrap();
-    assert_eq!(err404.code, error_codes::NOT_FOUND);
+    assert_eq!(
+        resp404.json::<ErrorBody>().await.unwrap().code,
+        error_codes::NOT_FOUND
+    );
 
     // 3. Malformed JSON -> 400 structured JSON error
     let bad_json = client
+        .inner
         .post(format!("{}/v1/mint/quote/xsl", srv.base_url))
         .header("content-type", "application/json")
         .body("{bad json")
@@ -166,21 +251,13 @@ async fn all_sip0002_endpoints_errors_idempotency_and_offlock_caps() {
         .await
         .unwrap();
     assert_eq!(bad_json.status(), 400);
-    let err_bad: ErrorBody = bad_json.json().await.unwrap();
-    assert_eq!(err_bad.code, error_codes::INVALID_REQUEST);
+    assert_eq!(
+        bad_json.json::<ErrorBody>().await.unwrap().code,
+        error_codes::INVALID_REQUEST
+    );
 
     // 4. Create mint quote -> calling /v1/mint/xsl before L1 payment returns 402 Payment Required!
-    let quote: MintQuote = client
-        .post(format!("{}/v1/mint/quote/xsl", srv.base_url))
-        .json(&MintQuoteRequest {
-            amount_grains: 200_000,
-        })
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
+    let quote = client.create_mint_quote(&srv.base_url, 200_000).await;
     assert_eq!(quote.state, MintQuoteState::Unpaid);
 
     let secret0: Hash32 = [0xA1; 32];
@@ -197,99 +274,55 @@ async fn all_sip0002_endpoints_errors_idempotency_and_offlock_caps() {
         }],
     };
     let resp402 = client
-        .post(format!("{}/v1/mint/xsl", srv.base_url))
-        .json(&mint_req)
-        .send()
-        .await
-        .unwrap();
+        .post_raw(&format!("{}/v1/mint/xsl", srv.base_url), &mint_req)
+        .await;
     assert_eq!(resp402.status(), 402);
-    let err402: ErrorBody = resp402.json().await.unwrap();
-    assert_eq!(err402.code, error_codes::PAYMENT_REQUIRED);
+    assert_eq!(
+        resp402.json::<ErrorBody>().await.unwrap().code,
+        error_codes::PAYMENT_REQUIRED
+    );
 
     // Credit L1 deposit + mine confirmations + tick_l1_sync -> PAID!
-    let (_ver, deposit_hash) = parse_bech32m_for_network(&quote.address, Network::Devnet).unwrap();
-    srv.rpc
-        .credit_confirmed_outputs(vec![Output::new_v2(deposit_hash, 200_000)]);
-    srv.rpc.mine_empty_blocks(2);
+    fund_address_on_rpc(&srv.rpc, &quote.address, Network::Devnet, 200_000, 2);
     srv.engine.tick_l1_sync().unwrap();
 
-    let paid_quote: MintQuote = client
-        .get(format!(
-            "{}/v1/mint/quote/xsl/{}",
-            srv.base_url, quote.quote_id
-        ))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
+    let paid_quote = client.get_mint_quote(&srv.base_url, &quote.quote_id).await;
     assert_eq!(paid_quote.state, MintQuoteState::Paid);
 
     // Mint succeeds, idempotent retry returns identical MintResponse, conflicting retry returns 409!
     let mint_resp: MintResponse = client
-        .post(format!("{}/v1/mint/xsl", srv.base_url))
-        .json(&mint_req)
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
+        .post_json(&format!("{}/v1/mint/xsl", srv.base_url), &mint_req)
+        .await;
     assert_eq!(mint_resp.leaf_indices, vec![0]);
     assert_eq!(mint_resp.guardian_sigs.len(), 3);
 
     let mint_retry: MintResponse = client
-        .post(format!("{}/v1/mint/xsl", srv.base_url))
-        .json(&mint_req)
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
+        .post_json(&format!("{}/v1/mint/xsl", srv.base_url), &mint_req)
+        .await;
     assert_eq!(mint_retry, mint_resp);
 
     let mut conflict_mint = mint_req.clone();
     conflict_mint.outputs[0].note_id = [0xFF; 32];
     let resp409 = client
-        .post(format!("{}/v1/mint/xsl", srv.base_url))
-        .json(&conflict_mint)
-        .send()
-        .await
-        .unwrap();
+        .post_raw(&format!("{}/v1/mint/xsl", srv.base_url), &conflict_mint)
+        .await;
     assert_eq!(resp409.status(), 409);
 
     // 5. Merkle root, path, and 1,024-leaf privacy subtree endpoints!
     let root_resp: MerkleRootResponse = client
-        .get(format!("{}/v1/merkle/root/0", srv.base_url))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
+        .get_json(&format!("{}/v1/merkle/root/0", srv.base_url))
+        .await;
     assert_eq!(root_resp.leaf_count, 1);
     assert_eq!(root_resp.anchor_root, mint_resp.new_root);
 
     let path_resp: MerklePathResponse = client
-        .get(format!("{}/v1/merkle/path/0/0", srv.base_url))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
+        .get_json(&format!("{}/v1/merkle/path/0/0", srv.base_url))
+        .await;
     assert_eq!(path_resp.siblings.len(), 28);
 
     let subtree_resp: MerkleSubtreeResponse = client
-        .get(format!("{}/v1/merkle/subtree/0/0", srv.base_url))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
+        .get_json(&format!("{}/v1/merkle/subtree/0/0", srv.base_url))
+        .await;
     assert_eq!(subtree_resp.bucket_height, 10);
     assert_eq!(subtree_resp.leaves.len(), 1_024);
     assert_eq!(subtree_resp.upper_siblings.len(), 18);
@@ -315,171 +348,91 @@ async fn all_sip0002_endpoints_errors_idempotency_and_offlock_caps() {
         &note_id1,
     )
     .unwrap();
-    let bind = compute_swap_bind_digest("req_swap_1", &[]);
+    let valid_swap = build_test_swap_request(
+        info.federation_id,
+        "req_swap_1",
+        root_resp.anchor_root,
+        nf0,
+        cm1,
+        1,
+    );
 
-    let oversized_proof = BASE64_STD.encode(vec![0xABu8; MAX_STARK_PROOF_BYTES + 1]);
-    let oversized_req = SwapRequest {
-        request_id: "req_swap_1".into(),
-        in_tree_id: 0,
-        out_tree_id: 0,
-        anchor_root: root_resp.anchor_root,
-        nullifiers: vec![nf0],
-        out_commitments: vec![cm1],
-        in_lock_hashes: vec![BEARER_LOCK_HASH],
-        fee: 1,
-        bind_digest: bind,
-        stark_proof_b64: oversized_proof,
-        lock_witnesses: vec![],
-        recovery_hints: vec![],
-    };
+    let mut oversized_req = valid_swap.clone();
+    oversized_req.stark_proof_b64 = BASE64_STD.encode(vec![0xABu8; MAX_STARK_PROOF_BYTES + 1]);
     let resp_big = client
-        .post(format!("{}/v1/swap", srv.base_url))
-        .json(&oversized_req)
-        .send()
-        .await
-        .unwrap();
+        .post_raw(&format!("{}/v1/swap", srv.base_url), &oversized_req)
+        .await;
     assert_eq!(resp_big.status(), 400);
-    let err_big: ErrorBody = resp_big.json().await.unwrap();
-    assert_eq!(err_big.code, error_codes::PROOF_TOO_LARGE);
+    assert_eq!(
+        resp_big.json::<ErrorBody>().await.unwrap().code,
+        error_codes::PROOF_TOO_LARGE
+    );
 
-    // Invalid STARK proof rejected off-lock with 400 STARK_VERIFICATION_FAILED.
-    let mut bad_stark_req = oversized_req.clone();
+    let mut bad_stark_req = valid_swap.clone();
     bad_stark_req.stark_proof_b64 = BASE64_STD.encode([0x11u8; 32]);
     let resp_bad_stark = client
-        .post(format!("{}/v1/swap", srv.base_url))
-        .json(&bad_stark_req)
-        .send()
-        .await
-        .unwrap();
+        .post_raw(&format!("{}/v1/swap", srv.base_url), &bad_stark_req)
+        .await;
     assert_eq!(resp_bad_stark.status(), 400);
-    let err_stark: ErrorBody = resp_bad_stark.json().await.unwrap();
-    assert_eq!(err_stark.code, error_codes::STARK_VERIFICATION_FAILED);
+    assert_eq!(
+        resp_bad_stark.json::<ErrorBody>().await.unwrap().code,
+        error_codes::STARK_VERIFICATION_FAILED
+    );
 
-    // Valid swap succeeds + idempotent retry succeeds + double spend rejected with 409!
-    let valid_proof = TestDigestStarkVerifier::make_test_proof(&SwapMeltStatement {
-        federation_id: info.federation_id,
-        in_tree_id: 0,
-        out_tree_id: 0,
-        anchor_root: root_resp.anchor_root,
-        nullifiers: vec![nf0],
-        out_commitments: vec![cm1],
-        in_lock_hashes: vec![BEARER_LOCK_HASH],
-        melt_amount: 0,
-        fee: 1,
-        bind_digest: bind,
-    });
-    let mut valid_swap = oversized_req;
-    valid_swap.stark_proof_b64 = BASE64_STD.encode(valid_proof);
     let swap_resp: SwapResponse = client
-        .post(format!("{}/v1/swap", srv.base_url))
-        .json(&valid_swap)
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
+        .post_json(&format!("{}/v1/swap", srv.base_url), &valid_swap)
+        .await;
     assert_eq!(swap_resp.leaf_indices, vec![1]);
 
     // Checkstate & Restore endpoints!
     let cs: CheckStateResponse = client
-        .post(format!("{}/v1/checkstate", srv.base_url))
-        .json(&CheckStateRequest {
-            tree_id: 0,
-            nullifiers: vec![nf0, [0x99; 32]],
-        })
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
+        .post_json(
+            &format!("{}/v1/checkstate", srv.base_url),
+            &CheckStateRequest {
+                tree_id: 0,
+                nullifiers: vec![nf0, [0x99; 32]],
+            },
+        )
+        .await;
     assert_eq!(
         cs.states,
         vec![NullifierState::Spent, NullifierState::Unspent]
     );
 
     let restore: RestoreResponse = client
-        .post(format!("{}/v1/restore", srv.base_url))
-        .json(&RestoreRequest {
-            hint_tags: vec![hint0.tag],
-        })
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
+        .post_json(
+            &format!("{}/v1/restore", srv.base_url),
+            &RestoreRequest {
+                hint_tags: vec![hint0.tag],
+            },
+        )
+        .await;
     assert_eq!(restore.hints.len(), 1);
     assert_eq!(restore.hints[0].leaf_index, 0);
 
     // 7. Melt quote + melt submission + L1 confirmation!
     let dest_hash = [0x44u8; 32];
     let dest_addr = format_address_bech32m(Network::Devnet, ADDR_VERSION_SQISIGN_L1, &dest_hash);
-    let mq: MeltQuote = client
-        .post(format!("{}/v1/melt/quote/xsl", srv.base_url))
-        .json(&MeltQuoteRequest {
-            address: dest_addr.clone(),
-            amount_grains: 50_000,
-            speed: MeltSpeed::Batched,
-        })
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
+    let mq = client
+        .create_melt_quote(&srv.base_url, dest_addr, 50_000)
+        .await;
     assert_eq!(mq.state, MeltState::Unpaid);
 
     let nf1 = compute_nullifier(&info.federation_id, 0, &cm1, &secret1);
-    let melt_bind = compute_melt_bind_digest(
+    let melt_req = build_test_melt_request(
+        info.federation_id,
         "req_melt_1",
         &mq.quote_id,
-        ADDR_VERSION_SQISIGN_L1,
-        &dest_hash,
+        dest_hash,
         mq.amount_grains,
-        &[0u8; 32],
-        &BEARER_LOCK_HASH,
-        &[],
+        mq.fee_reserve_grains,
+        swap_resp.new_root,
+        nf1,
+        None,
     );
-    let melt_proof = TestDigestStarkVerifier::make_test_proof(&SwapMeltStatement {
-        federation_id: info.federation_id,
-        in_tree_id: 0,
-        out_tree_id: 0,
-        anchor_root: swap_resp.new_root,
-        nullifiers: vec![nf1],
-        out_commitments: vec![],
-        in_lock_hashes: vec![BEARER_LOCK_HASH],
-        melt_amount: mq.amount_grains + mq.fee_reserve_grains,
-        fee: 0,
-        bind_digest: melt_bind,
-    });
     let melt_resp: MeltResponse = client
-        .post(format!("{}/v1/melt/xsl", srv.base_url))
-        .json(&MeltRequest {
-            request_id: "req_melt_1".into(),
-            quote_id: mq.quote_id.clone(),
-            in_tree_id: 0,
-            out_tree_id: 0,
-            anchor_root: swap_resp.new_root,
-            nullifiers: vec![nf1],
-            out_commitments: vec![],
-            in_lock_hashes: vec![BEARER_LOCK_HASH],
-            fee: 0,
-            bind_digest: melt_bind,
-            stark_proof_b64: BASE64_STD.encode(melt_proof),
-            lock_witnesses: vec![],
-            refund_note_id: None,
-            refund_lock_hash: None,
-            recovery_hints: vec![],
-            refund_recovery_hint: None,
-        })
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
+        .post_json(&format!("{}/v1/melt/xsl", srv.base_url), &melt_req)
+        .await;
     assert_eq!(melt_resp.state, MeltState::Pending);
 
     // 8. Migrating mode -> 503 Service Unavailable on new mint quote!
@@ -487,67 +440,53 @@ async fn all_sip0002_endpoints_errors_idempotency_and_offlock_caps() {
         .enter_migrating_mode([0xEE; 32], 1_810_000_000)
         .unwrap();
     let resp503 = client
-        .post(format!("{}/v1/mint/quote/xsl", srv.base_url))
-        .json(&MintQuoteRequest {
-            amount_grains: 10_000,
-        })
-        .send()
-        .await
-        .unwrap();
+        .post_raw(
+            &format!("{}/v1/mint/quote/xsl", srv.base_url),
+            &MintQuoteRequest {
+                amount_grains: 10_000,
+            },
+        )
+        .await;
     assert_eq!(resp503.status(), 503);
-    let err503: ErrorBody = resp503.json().await.unwrap();
-    assert_eq!(err503.code, error_codes::FEDERATION_MIGRATING);
-
-    let _ = srv.shutdown_tx.send(true);
+    assert_eq!(
+        resp503.json::<ErrorBody>().await.unwrap().code,
+        error_codes::FEDERATION_MIGRATING
+    );
 }
 
 #[tokio::test]
 async fn per_ip_rate_limiting_returns_429_and_background_sync_marks_paid() {
     let srv = spawn_test_server(ApiConfig {
-        rate_limit: RateLimitConfig {
-            quote: BucketPolicy {
-                burst: 2.0,
-                refill_per_sec: 0.01,
-            },
-            ..RateLimitConfig::permissive()
-        },
+        rate_limit: tight_quote_rate_limit(),
         ..ApiConfig::default()
     })
     .await;
-    let client = reqwest::Client::new();
+    let client = TestHttpClient::new();
 
     // First 2 mint quotes succeed, 3rd hits 429 Too Many Requests!
-    let q1: MintQuote = client
-        .post(format!("{}/v1/mint/quote/xsl", srv.base_url))
-        .json(&MintQuoteRequest {
-            amount_grains: 25_000,
-        })
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
+    let q1 = client.create_mint_quote(&srv.base_url, 25_000).await;
     let r2 = client
-        .post(format!("{}/v1/mint/quote/xsl", srv.base_url))
-        .json(&MintQuoteRequest {
-            amount_grains: 25_000,
-        })
-        .send()
-        .await
-        .unwrap();
+        .post_raw(
+            &format!("{}/v1/mint/quote/xsl", srv.base_url),
+            &MintQuoteRequest {
+                amount_grains: 25_000,
+            },
+        )
+        .await;
     assert_eq!(r2.status(), 200);
     let r3 = client
-        .post(format!("{}/v1/mint/quote/xsl", srv.base_url))
-        .json(&MintQuoteRequest {
-            amount_grains: 25_000,
-        })
-        .send()
-        .await
-        .unwrap();
+        .post_raw(
+            &format!("{}/v1/mint/quote/xsl", srv.base_url),
+            &MintQuoteRequest {
+                amount_grains: 25_000,
+            },
+        )
+        .await;
     assert_eq!(r3.status(), 429);
-    let err429: ErrorBody = r3.json().await.unwrap();
-    assert_eq!(err429.code, error_codes::RATE_LIMITED);
+    assert_eq!(
+        r3.json::<ErrorBody>().await.unwrap().code,
+        error_codes::RATE_LIMITED
+    );
 
     // Spawn background L1 sync + melt batch tasks on 50ms intervals and verify automatic PAID transition.
     let (bg_tx, bg_rx) = watch::channel(false);
@@ -561,26 +500,17 @@ async fn per_ip_rate_limiting_returns_429_and_background_sync_marks_paid() {
         bg_rx,
     );
 
-    let (_v, dep_hash) = parse_bech32m_for_network(&q1.address, Network::Devnet).unwrap();
-    srv.rpc
-        .credit_confirmed_outputs(vec![Output::new_v2(dep_hash, 25_000)]);
-    srv.rpc.mine_empty_blocks(2);
+    fund_address_on_rpc(&srv.rpc, &q1.address, Network::Devnet, 25_000, 2);
 
     let mut paid = false;
     for _ in 0..30 {
         tokio::time::sleep(Duration::from_millis(40)).await;
-        let cur: MintQuote = client
-            .get(format!(
-                "{}/v1/mint/quote/xsl/{}",
-                srv.base_url, q1.quote_id
-            ))
-            .send()
+        if client
+            .get_mint_quote(&srv.base_url, &q1.quote_id)
             .await
-            .unwrap()
-            .json()
-            .await
-            .unwrap();
-        if cur.state == MintQuoteState::Paid {
+            .state
+            == MintQuoteState::Paid
+        {
             paid = true;
             break;
         }
@@ -589,20 +519,15 @@ async fn per_ip_rate_limiting_returns_429_and_background_sync_marks_paid() {
 
     let _ = bg_tx.send(true);
     bg.join().await;
-    let _ = srv.shutdown_tx.send(true);
 }
 
 #[tokio::test]
 async fn background_l1_sync_advances_consensus_clock_monotonically() {
-    use std::time::{SystemTime, UNIX_EPOCH};
-
     let network = Network::Devnet;
     let now_unix = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap()
         .as_secs();
-    // Initialize with a stale epoch_timestamp (450s in the past) so clamped +300s steps
-    // must advance it cleanly toward real UTC wall clock.
     let stale_ts = now_unix.saturating_sub(450);
 
     let bft = GuardianBftKeypair::from_seed(0, &[77u8; 32]);
@@ -620,15 +545,13 @@ async fn background_l1_sync_advances_consensus_clock_monotonically() {
     let vault_keys =
         VaultKeyManager::from_seeds_for_setup(network, 1, &[cold_seed], vec![hot_seed], 4).unwrap();
     let cfg = FederationConfig::default_for_network(network, 1, vec![desc], stale_ts);
-    let rpc = MockScrupleL1Rpc::new(network);
-    let storage = FedStorage::in_memory().unwrap();
     let engine = Arc::new(
         FederationEngine::new(
             cfg,
             quorum,
             vault_keys,
-            storage,
-            rpc,
+            FedStorage::in_memory().unwrap(),
+            MockScrupleL1Rpc::new(network),
             TestDigestStarkVerifier,
         )
         .unwrap(),
@@ -649,8 +572,7 @@ async fn background_l1_sync_advances_consensus_clock_monotonically() {
     let mut caught_up = false;
     for _ in 0..30 {
         tokio::time::sleep(Duration::from_millis(40)).await;
-        let ts = engine.info().unwrap().epoch_timestamp;
-        if ts >= now_unix {
+        if engine.info().unwrap().epoch_timestamp >= now_unix {
             caught_up = true;
             break;
         }
@@ -668,43 +590,21 @@ async fn background_l1_sync_advances_consensus_clock_monotonically() {
 #[test]
 fn init_federation_dir_persists_no_cold_private_seeds_and_reloads_engine() {
     let dir = tempfile::tempdir().unwrap();
-    let out = init_federation_dir(
-        dir.path(),
-        InitFederationParams {
-            network: Network::Testnet,
-            mode: CustodyMode::FederatedXsl2Tiered,
-            threshold: 3,
-            guardians_total: 4,
-            base_url: "https://mint.testnet.scruple.money".into(),
-            hot_pool_cap_grains: 50_000_000_000,
-            hot_hourly_rate_limit_grains: 5_000_000_000,
-            hot_daily_rate_limit_grains: 25_000_000_000,
-            cold_pool_size: 16,
-            force: false,
-        },
-    )
-    .unwrap();
+    let params = default_init_params(
+        Network::Testnet,
+        CustodyMode::FederatedXsl2Tiered,
+        3,
+        4,
+        "https://mint.testnet.scruple.money",
+        16,
+    );
+    let out = init_federation_dir(dir.path(), params.clone()).unwrap();
     assert!(out.cold_vault_address.starts_with("txsl1z"));
     assert!(out.hot_pool_address.starts_with("txsl1z"));
     assert_eq!(out.cold_master_seeds_once_hex.len(), 4);
 
     // M4: Re-initializing without `force: true` MUST refuse to overwrite existing keys/config!
-    let overwrite_err = init_federation_dir(
-        dir.path(),
-        InitFederationParams {
-            network: Network::Testnet,
-            mode: CustodyMode::FederatedXsl2Tiered,
-            threshold: 3,
-            guardians_total: 4,
-            base_url: "https://mint.testnet.scruple.money".into(),
-            hot_pool_cap_grains: 50_000_000_000,
-            hot_hourly_rate_limit_grains: 5_000_000_000,
-            hot_daily_rate_limit_grains: 25_000_000_000,
-            cold_pool_size: 16,
-            force: false,
-        },
-    )
-    .unwrap_err();
+    let overwrite_err = init_federation_dir(dir.path(), params).unwrap_err();
     assert!(
         overwrite_err.to_string().contains("refusing to overwrite"),
         "unexpected overwrite error: {overwrite_err}"
@@ -724,17 +624,30 @@ fn init_federation_dir_persists_no_cold_private_seeds_and_reloads_engine() {
     assert!(cfg_text.contains("rbf_fee_step_grains"));
     assert!(cfg_text.contains("max_clock_step_secs"));
 
-    let rpc = MockScrupleL1Rpc::new(Network::Testnet);
-    let engine = load_federation_engine(dir.path(), rpc, Some(Network::Testnet), None).unwrap();
+    let engine = load_federation_engine(
+        dir.path(),
+        MockScrupleL1Rpc::new(Network::Testnet),
+        Some(Network::Testnet),
+        None,
+    )
+    .unwrap();
     assert_eq!(hex::encode(engine.federation_id()), out.federation_id);
     assert_eq!(engine.network(), Network::Testnet);
     drop(engine);
 
     // M14 backward-compat check: rename `mldsa65_seed_hex` -> legacy `mldsa65_sk_hex` and reload.
-    let legacy_keys = keys_text.replace("mldsa65_seed_hex", "mldsa65_sk_hex");
-    std::fs::write(dir.path().join("guardian_keys.json"), legacy_keys).unwrap();
-    let rpc2 = MockScrupleL1Rpc::new(Network::Testnet);
-    let engine2 = load_federation_engine(dir.path(), rpc2, Some(Network::Testnet), None).unwrap();
+    std::fs::write(
+        dir.path().join("guardian_keys.json"),
+        keys_text.replace("mldsa65_seed_hex", "mldsa65_sk_hex"),
+    )
+    .unwrap();
+    let engine2 = load_federation_engine(
+        dir.path(),
+        MockScrupleL1Rpc::new(Network::Testnet),
+        Some(Network::Testnet),
+        None,
+    )
+    .unwrap();
     assert_eq!(hex::encode(engine2.federation_id()), out.federation_id);
 }
 
@@ -752,18 +665,7 @@ fn init_and_load_federation_reject_unsafe_bft_quorums() {
         let dir = tempfile::tempdir().unwrap();
         let res = init_federation_dir(
             dir.path(),
-            InitFederationParams {
-                network: Network::Devnet,
-                mode,
-                threshold: m,
-                guardians_total: n,
-                base_url: "http://127.0.0.1:3338".into(),
-                hot_pool_cap_grains: 50_000_000_000,
-                hot_hourly_rate_limit_grains: 5_000_000_000,
-                hot_daily_rate_limit_grains: 25_000_000_000,
-                cold_pool_size: 4,
-                force: false,
-            },
+            default_init_params(Network::Devnet, mode, m, n, "http://127.0.0.1:3338", 4),
         );
         assert!(res.is_err(), "expected {mode:?} {m}-of-{n} to be rejected");
     }
@@ -773,18 +675,14 @@ fn init_and_load_federation_reject_unsafe_bft_quorums() {
     let dir = tempfile::tempdir().unwrap();
     let _ = init_federation_dir(
         dir.path(),
-        InitFederationParams {
-            network: Network::Devnet,
-            mode: CustodyMode::FederatedXsl2Tiered,
-            threshold: 3,
-            guardians_total: 4,
-            base_url: "http://127.0.0.1:3338".into(),
-            hot_pool_cap_grains: 50_000_000_000,
-            hot_hourly_rate_limit_grains: 5_000_000_000,
-            hot_daily_rate_limit_grains: 25_000_000_000,
-            cold_pool_size: 4,
-            force: false,
-        },
+        default_init_params(
+            Network::Devnet,
+            CustodyMode::FederatedXsl2Tiered,
+            3,
+            4,
+            "http://127.0.0.1:3338",
+            4,
+        ),
     )
     .unwrap();
     let cfg_path = dir.path().join("federation.json");
@@ -793,8 +691,12 @@ fn init_and_load_federation_reject_unsafe_bft_quorums() {
     cfg_val["threshold"] = serde_json::json!(2);
     std::fs::write(&cfg_path, serde_json::to_vec_pretty(&cfg_val).unwrap()).unwrap();
 
-    let rpc = MockScrupleL1Rpc::new(Network::Devnet);
-    let err = match load_federation_engine(dir.path(), rpc, Some(Network::Devnet), None) {
+    let err = match load_federation_engine(
+        dir.path(),
+        MockScrupleL1Rpc::new(Network::Devnet),
+        Some(Network::Devnet),
+        None,
+    ) {
         Ok(_) => panic!("expected tampered 2-of-4 federation.json to be rejected"),
         Err(e) => e,
     };
@@ -807,32 +709,19 @@ fn init_and_load_federation_reject_unsafe_bft_quorums() {
 #[tokio::test]
 async fn home_page_and_reserves_endpoint_show_funded_hot_and_cold_wallets_with_explorer_links() {
     let srv = spawn_test_server(ApiConfig::default()).await;
-    let client = reqwest::Client::new();
+    let client = TestHttpClient::new();
 
-    // Fund Cold Reserve vault address #0 as well so both Hot and Cold vaults have confirmed UTXOs.
-    let info: FederationInfo = client
-        .get(format!("{}/v1/info", srv.base_url))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
+    let info: FederationInfo = client.get_json(&format!("{}/v1/info", srv.base_url)).await;
     let cold_addr = info.custody.cold_vault_addrs[0].clone();
     let hot_addr = info.custody.hot_pool_addrs[0].clone();
-    let (_ver, cold_hash) = parse_bech32m_for_network(&cold_addr, Network::Devnet).unwrap();
-    let (cold_txid, cold_height) = srv
-        .rpc
-        .credit_confirmed_outputs(vec![Output::new_v2(cold_hash, 25_000_000)]);
-    srv.rpc.mine_empty_blocks(3);
+    let (cold_txid, cold_height) =
+        fund_address_on_rpc(&srv.rpc, &cold_addr, Network::Devnet, 25_000_000, 3);
     srv.engine.tick_l1_sync().unwrap();
 
     // 1. Verify GET /v1/reserves JSON returns both funded Cold and Hot UTXOs + solvency proof.
     let reserves_resp = client
-        .get(format!("{}/v1/reserves", srv.base_url))
-        .send()
-        .await
-        .unwrap();
+        .get_raw(&format!("{}/v1/reserves", srv.base_url))
+        .await;
     assert_eq!(reserves_resp.status(), 200);
     let reserves: VaultReservesSnapshot = reserves_resp.json().await.unwrap();
     assert!(reserves.solvency.is_solvent);
@@ -845,11 +734,7 @@ async fn home_page_and_reserves_endpoint_show_funded_hot_and_cold_wallets_with_e
     let hot_txid = reserves.hot_utxos[0].txid;
 
     // 2. Verify GET / renders minimal HTML home page with explorer.scruple.money links & /v1/info.
-    let home_resp = client
-        .get(format!("{}/", srv.base_url))
-        .send()
-        .await
-        .unwrap();
+    let home_resp = client.get_raw(&format!("{}/", srv.base_url)).await;
     assert_eq!(home_resp.status(), 200);
     let ct = home_resp
         .headers()
@@ -870,81 +755,64 @@ async fn home_page_and_reserves_endpoint_show_funded_hot_and_cold_wallets_with_e
     assert!(home_resp.headers().contains_key("content-security-policy"));
 
     let html = home_resp.text().await.unwrap();
-    assert!(html.contains("Proof of Reserves"));
-    assert!(html.contains("Cold Reserve Vault"));
-    assert!(html.contains("Hot Payout Pool"));
-    assert!(html.contains(&format!(
-        "https://explorer.scruple.money/address/{cold_addr}"
-    )));
-    assert!(html.contains(&format!(
-        "https://explorer.scruple.money/address/{hot_addr}"
-    )));
-    assert!(html.contains(&format!(
-        "https://explorer.scruple.money/tx/{}",
-        hex::encode(cold_txid)
-    )));
-    assert!(html.contains(&format!(
-        "https://explorer.scruple.money/tx/{}",
-        hex::encode(hot_txid)
-    )));
-    assert!(html.contains(&format!(
-        "https://explorer.scruple.money/block/{}",
-        reserves.cold_utxos[0].height
-    )));
-    assert!(html.contains(&hex::encode(info.federation_id)));
-    assert!(html.contains("3-of-4"));
-    assert!(html.contains("PQ-STARK-BLAKE3"));
-    assert!(html.contains("℈ 0.3 XSL"));
-    assert!(html.contains("℈ 0.25 XSL"));
-    assert!(html.contains("℈ 0.05 XSL"));
-
-    let _ = srv.shutdown_tx.send(true);
+    for expected in [
+        "Proof of Reserves".to_string(),
+        "Cold Reserve Vault".to_string(),
+        "Hot Payout Pool".to_string(),
+        format!("https://explorer.scruple.money/address/{cold_addr}"),
+        format!("https://explorer.scruple.money/address/{hot_addr}"),
+        format!(
+            "https://explorer.scruple.money/tx/{}",
+            hex::encode(cold_txid)
+        ),
+        format!(
+            "https://explorer.scruple.money/tx/{}",
+            hex::encode(hot_txid)
+        ),
+        format!(
+            "https://explorer.scruple.money/block/{}",
+            reserves.cold_utxos[0].height
+        ),
+        hex::encode(info.federation_id),
+        "3-of-4".to_string(),
+        "PQ-STARK-BLAKE3".to_string(),
+        "℈ 0.3 XSL".to_string(),
+        "℈ 0.25 XSL".to_string(),
+        "℈ 0.05 XSL".to_string(),
+    ] {
+        assert!(
+            html.contains(&expected),
+            "missing {expected:?} in home HTML"
+        );
+    }
 }
 
 #[tokio::test]
 async fn wave2_m1_xff_rightmost_ip_rate_limit_prevents_leftmost_spoofing() {
-    // Configure tight per-IP quote burst = 2 with `trust_forwarded_for = true`, `trusted_proxy_hops = 1`.
-    let cfg = ApiConfig {
+    let srv = spawn_test_server(ApiConfig {
         trust_forwarded_for: true,
         trusted_proxy_hops: 1,
-        rate_limit: RateLimitConfig {
-            quote: BucketPolicy {
-                burst: 2.0,
-                refill_per_sec: 0.01,
-            },
-            ..RateLimitConfig::permissive()
-        },
+        rate_limit: tight_quote_rate_limit(),
         ..ApiConfig::default()
-    };
-    let srv = spawn_test_server(cfg).await;
+    })
+    .await;
     let client = reqwest::Client::new();
 
-    // Attacker rotates the LEFTMOST spoofed IP while the single trusted proxy appends `198.51.100.42`.
-    // Rightmost IP (`198.51.100.42`) MUST be rate-limited after 2 requests -> 3rd returns 429!
-    for i in 1..=3u8 {
-        let resp = client
-            .post(format!("{}/v1/mint/quote/xsl", srv.base_url))
-            .header("x-forwarded-for", format!("10.0.0.{i}, 198.51.100.42"))
-            .json(&MintQuoteRequest {
-                amount_grains: 50_000,
-            })
-            .send()
-            .await
-            .unwrap();
-        if i <= 2 {
-            assert_eq!(
-                resp.status(),
-                200,
-                "request {i} should succeed within burst"
+    // Attacker rotates LEFTMOST spoofed IP while single trusted proxy appends `198.51.100.42`.
+    assert_quote_burst_2_ok_3rd_429(
+        &client,
+        &srv.base_url,
+        |i| {
+            let mut h = reqwest::header::HeaderMap::new();
+            h.insert(
+                "x-forwarded-for",
+                format!("10.0.0.{i}, 198.51.100.42").parse().unwrap(),
             );
-        } else {
-            assert_eq!(
-                resp.status(),
-                429,
-                "M1A: rotating leftmost X-Forwarded-For MUST NOT bypass rate limiter (rightmost IP 198.51.100.42 exhausted)"
-            );
-        }
-    }
+            h
+        },
+        "M1A: rotating leftmost X-Forwarded-For MUST NOT bypass rate limiter (rightmost IP 198.51.100.42 exhausted)",
+    )
+    .await;
 
     // A genuinely different rightmost client IP MUST still have its own fresh bucket.
     let other_resp = client
@@ -957,134 +825,79 @@ async fn wave2_m1_xff_rightmost_ip_rate_limit_prevents_leftmost_spoofing() {
         .await
         .unwrap();
     assert_eq!(other_resp.status(), 200);
-
-    let _ = srv.shutdown_tx.send(true);
 }
 
 #[tokio::test]
 async fn pentest_xff_multi_header_spoofing_untrusted_proxy_and_client_ip_header() {
-    use scruple_mint_api::IpCidr;
+    let client = reqwest::Client::new();
 
-    // 1. Multi-header X-Forwarded-For bypass prevention: when an attacker supplies a first
-    //    `X-Forwarded-For` header and the proxy appends a second `X-Forwarded-For` header,
-    //    `extract_client_ip` MUST aggregate ALL headers (`get_all`) and rate-limit the rightmost IP!
+    // 1. Multi-header X-Forwarded-For bypass prevention (`get_all`).
     let srv_multi = spawn_test_server(ApiConfig {
         trust_forwarded_for: true,
         trusted_proxy_hops: 1,
-        rate_limit: RateLimitConfig {
-            quote: BucketPolicy {
-                burst: 2.0,
-                refill_per_sec: 0.01,
-            },
-            ..RateLimitConfig::permissive()
-        },
+        rate_limit: tight_quote_rate_limit(),
         ..ApiConfig::default()
     })
     .await;
-    let client = reqwest::Client::new();
-    for i in 1..=3u8 {
-        let mut headers = reqwest::header::HeaderMap::new();
-        headers.append("x-forwarded-for", format!("10.20.30.{i}").parse().unwrap());
-        headers.append("x-forwarded-for", "198.51.100.77".parse().unwrap());
-        let resp = client
-            .post(format!("{}/v1/mint/quote/xsl", srv_multi.base_url))
-            .headers(headers)
-            .json(&MintQuoteRequest {
-                amount_grains: 50_000,
-            })
-            .send()
-            .await
-            .unwrap();
-        if i <= 2 {
-            assert_eq!(resp.status(), 200);
-        } else {
-            assert_eq!(
-                resp.status(),
-                429,
-                "rotating a first X-Forwarded-For header MUST NOT bypass rate limit when proxy appends a second header"
-            );
-        }
-    }
-    let _ = srv_multi.shutdown_tx.send(true);
+    assert_quote_burst_2_ok_3rd_429(
+        &client,
+        &srv_multi.base_url,
+        |i| {
+            let mut h = reqwest::header::HeaderMap::new();
+            h.append("x-forwarded-for", format!("10.20.30.{i}").parse().unwrap());
+            h.append("x-forwarded-for", "198.51.100.77".parse().unwrap());
+            h
+        },
+        "rotating a first X-Forwarded-For header MUST NOT bypass rate limit when proxy appends a second header",
+    )
+    .await;
+    drop(srv_multi);
 
-    // 2. Untrusted direct peer CIDR: when `trusted_proxy_cidrs` does NOT contain `127.0.0.1`,
-    //    ALL X-Forwarded-For headers MUST be ignored and the direct TCP peer rate-limited!
+    // 2. Untrusted direct peer CIDR: ignore ALL X-Forwarded-For headers.
     let srv_untrusted = spawn_test_server(ApiConfig {
         trust_forwarded_for: true,
         trusted_proxy_hops: 1,
         trusted_proxy_cidrs: vec![IpCidr::parse("10.99.0.0/16").unwrap()],
-        rate_limit: RateLimitConfig {
-            quote: BucketPolicy {
-                burst: 2.0,
-                refill_per_sec: 0.01,
-            },
-            ..RateLimitConfig::permissive()
-        },
+        rate_limit: tight_quote_rate_limit(),
         ..ApiConfig::default()
     })
     .await;
-    for i in 1..=3u8 {
-        let resp = client
-            .post(format!("{}/v1/mint/quote/xsl", srv_untrusted.base_url))
-            .header("x-forwarded-for", format!("203.0.113.{i}"))
-            .json(&MintQuoteRequest {
-                amount_grains: 50_000,
-            })
-            .send()
-            .await
-            .unwrap();
-        if i <= 2 {
-            assert_eq!(resp.status(), 200);
-        } else {
-            assert_eq!(
-                resp.status(),
-                429,
-                "untrusted direct peer MUST NOT spoof rate-limit key via X-Forwarded-For"
-            );
-        }
-    }
-    let _ = srv_untrusted.shutdown_tx.send(true);
+    assert_quote_burst_2_ok_3rd_429(
+        &client,
+        &srv_untrusted.base_url,
+        |i| {
+            let mut h = reqwest::header::HeaderMap::new();
+            h.insert("x-forwarded-for", format!("203.0.113.{i}").parse().unwrap());
+            h
+        },
+        "untrusted direct peer MUST NOT spoof rate-limit key via X-Forwarded-For",
+    )
+    .await;
+    drop(srv_untrusted);
 
-    // 3. Dedicated single-value `client_ip_header` (e.g. `cf-connecting-ip`): rotating
-    //    `X-Forwarded-For` is ignored completely and `cf-connecting-ip` is rate-limited.
+    // 3. Dedicated single-value `client_ip_header` (e.g. `cf-connecting-ip`).
     let srv_cf = spawn_test_server(ApiConfig {
         trust_forwarded_for: true,
         client_ip_header: Some("cf-connecting-ip".to_string()),
-        rate_limit: RateLimitConfig {
-            quote: BucketPolicy {
-                burst: 2.0,
-                refill_per_sec: 0.01,
-            },
-            ..RateLimitConfig::permissive()
-        },
+        rate_limit: tight_quote_rate_limit(),
         ..ApiConfig::default()
     })
     .await;
-    for i in 1..=3u8 {
-        let resp = client
-            .post(format!("{}/v1/mint/quote/xsl", srv_cf.base_url))
-            .header("x-forwarded-for", format!("192.0.2.{i}"))
-            .header("cf-connecting-ip", "198.51.100.88")
-            .json(&MintQuoteRequest {
-                amount_grains: 50_000,
-            })
-            .send()
-            .await
-            .unwrap();
-        if i <= 2 {
-            assert_eq!(resp.status(), 200);
-        } else {
-            assert_eq!(
-                resp.status(),
-                429,
-                "client_ip_header=cf-connecting-ip MUST ignore spoofed X-Forwarded-For"
-            );
-        }
-    }
-    let _ = srv_cf.shutdown_tx.send(true);
+    assert_quote_burst_2_ok_3rd_429(
+        &client,
+        &srv_cf.base_url,
+        |i| {
+            let mut h = reqwest::header::HeaderMap::new();
+            h.insert("x-forwarded-for", format!("192.0.2.{i}").parse().unwrap());
+            h.insert("cf-connecting-ip", "198.51.100.88".parse().unwrap());
+            h
+        },
+        "client_ip_header=cf-connecting-ip MUST ignore spoofed X-Forwarded-For",
+    )
+    .await;
+    drop(srv_cf);
 
-    // 4. Dual-stack IPv4-mapped IPv6 normalization: `::ffff:127.0.0.1` MUST match `127.0.0.0/8`,
-    //    while `::ffff:192.0.2.1` MUST NOT match `127.0.0.0/8`.
+    // 4. Dual-stack IPv4-mapped IPv6 normalization.
     let loopback_v4 = IpCidr::parse("127.0.0.0/8").unwrap();
     assert!(loopback_v4.contains("::ffff:127.0.0.1".parse().unwrap()));
     assert!(!loopback_v4.contains("::ffff:192.0.2.1".parse().unwrap()));
@@ -1153,10 +966,13 @@ async fn pentest_quote_cap_per_ip_limits_and_melt_quote_cap() {
     assert_eq!(r_b.status(), 200);
 
     // Paying & confirming one of IP A's quotes frees its per-IP slot immediately!
-    let (_, h0) = parse_bech32m_for_network(&ip_a_quotes[0].address, Network::Devnet).unwrap();
-    srv.rpc
-        .credit_confirmed_outputs(vec![Output::new_v2(h0, 50_000)]);
-    srv.rpc.mine_empty_blocks(3);
+    fund_address_on_rpc(
+        &srv.rpc,
+        &ip_a_quotes[0].address,
+        Network::Devnet,
+        50_000,
+        3,
+    );
     srv.engine.tick_l1_sync().unwrap();
 
     let r_a_after = client
@@ -1175,11 +991,7 @@ async fn pentest_quote_cap_per_ip_limits_and_melt_quote_cap() {
     );
 
     // Per-IP unpaid melt quote cap also enforces 429 on 3rd unpaid melt quote from IP A.
-    let dest = scruple_cash_core::format_address_bech32m(
-        Network::Devnet,
-        scruple_cash_core::ADDR_VERSION_SQISIGN_L1,
-        &[0x44; 32],
-    );
+    let dest = format_address_bech32m(Network::Devnet, ADDR_VERSION_SQISIGN_L1, &[0x44; 32]);
     for i in 1..=3 {
         let resp = client
             .post(format!("{}/v1/melt/quote/xsl", srv.base_url))
@@ -1202,8 +1014,6 @@ async fn pentest_quote_cap_per_ip_limits_and_melt_quote_cap() {
             );
         }
     }
-
-    let _ = srv.shutdown_tx.send(true);
 }
 
 #[tokio::test]
@@ -1221,48 +1031,24 @@ async fn concurrent_per_ip_quote_cap_toctou_is_strictly_enforced() {
     .await;
     let client = reqwest::Client::new();
 
-    // Seed 7 unpaid mint quotes from IP 203.0.113.9.
+    // Seed 7 unpaid mint quotes from IP 203.0.113.9, then fire 5 concurrent -> 1 OK, 4 get 429!
+    let mint_url = format!("{}/v1/mint/quote/xsl", srv.base_url);
+    let mint_body = MintQuoteRequest {
+        amount_grains: 50_000,
+    };
     for _ in 0..7 {
         let r = client
-            .post(format!("{}/v1/mint/quote/xsl", srv.base_url))
+            .post(&mint_url)
             .header("x-forwarded-for", "203.0.113.9")
-            .json(&MintQuoteRequest {
-                amount_grains: 50_000,
-            })
+            .json(&mint_body)
             .send()
             .await
             .unwrap();
         assert_eq!(r.status(), 200);
         let _: MintQuote = r.json().await.unwrap();
     }
-
-    // Fire 5 concurrent mint quote creations simultaneously -> strictly 1 succeeds (8/8), 4 get 429!
-    let mut set = tokio::task::JoinSet::new();
-    for _ in 0..5 {
-        let c = client.clone();
-        let url = format!("{}/v1/mint/quote/xsl", srv.base_url);
-        set.spawn(async move {
-            c.post(url)
-                .header("x-forwarded-for", "203.0.113.9")
-                .json(&MintQuoteRequest {
-                    amount_grains: 50_000,
-                })
-                .send()
-                .await
-                .unwrap()
-                .status()
-                .as_u16()
-        });
-    }
-    let mut ok_count = 0usize;
-    let mut rl_count = 0usize;
-    while let Some(res) = set.join_next().await {
-        match res.unwrap() {
-            200 => ok_count += 1,
-            429 => rl_count += 1,
-            other => panic!("unexpected status {other}"),
-        }
-    }
+    let (ok_count, rl_count) =
+        run_concurrent_post_burst(&client, mint_url, "203.0.113.9", 5, mint_body).await;
     assert_eq!(ok_count, 1, "at most 1 concurrent quote may pass 7/8 cap");
     assert_eq!(
         rl_count, 4,
@@ -1270,54 +1056,25 @@ async fn concurrent_per_ip_quote_cap_toctou_is_strictly_enforced() {
     );
 
     // Same concurrent TOCTOU check for melt quote cap (seed 3, fire 5 concurrent against 4/4 cap).
-    let dest = scruple_cash_core::format_address_bech32m(
-        Network::Devnet,
-        scruple_cash_core::ADDR_VERSION_SQISIGN_L1,
-        &[0x45; 32],
-    );
+    let dest = format_address_bech32m(Network::Devnet, ADDR_VERSION_SQISIGN_L1, &[0x45; 32]);
+    let melt_url = format!("{}/v1/melt/quote/xsl", srv.base_url);
+    let melt_body = MeltQuoteRequest {
+        address: dest,
+        amount_grains: 10_000,
+        speed: MeltSpeed::Batched,
+    };
     for _ in 0..3 {
         let r = client
-            .post(format!("{}/v1/melt/quote/xsl", srv.base_url))
+            .post(&melt_url)
             .header("x-forwarded-for", "203.0.113.9")
-            .json(&MeltQuoteRequest {
-                address: dest.clone(),
-                amount_grains: 10_000,
-                speed: MeltSpeed::Batched,
-            })
+            .json(&melt_body)
             .send()
             .await
             .unwrap();
         assert_eq!(r.status(), 200);
     }
-    let mut melt_set = tokio::task::JoinSet::new();
-    for _ in 0..5 {
-        let c = client.clone();
-        let url = format!("{}/v1/melt/quote/xsl", srv.base_url);
-        let d = dest.clone();
-        melt_set.spawn(async move {
-            c.post(url)
-                .header("x-forwarded-for", "203.0.113.9")
-                .json(&MeltQuoteRequest {
-                    address: d,
-                    amount_grains: 10_000,
-                    speed: MeltSpeed::Batched,
-                })
-                .send()
-                .await
-                .unwrap()
-                .status()
-                .as_u16()
-        });
-    }
-    let mut melt_ok = 0usize;
-    let mut melt_rl = 0usize;
-    while let Some(res) = melt_set.join_next().await {
-        match res.unwrap() {
-            200 => melt_ok += 1,
-            429 => melt_rl += 1,
-            other => panic!("unexpected melt status {other}"),
-        }
-    }
+    let (melt_ok, melt_rl) =
+        run_concurrent_post_burst(&client, melt_url, "203.0.113.9", 5, melt_body).await;
     assert_eq!(
         melt_ok, 1,
         "at most 1 concurrent melt quote may pass 3/4 cap"
@@ -1326,6 +1083,4 @@ async fn concurrent_per_ip_quote_cap_toctou_is_strictly_enforced() {
         melt_rl, 4,
         "remaining 4 concurrent melt quotes must receive 429"
     );
-
-    let _ = srv.shutdown_tx.send(true);
 }

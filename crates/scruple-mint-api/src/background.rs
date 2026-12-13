@@ -1,6 +1,7 @@
 //! Background `tokio` tasks running periodic `FederationEngine::tick_l1_sync` and
 //! `FederationEngine::tick_melt_batch` on configurable intervals with graceful shutdown.
 
+use std::future::Future;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -67,6 +68,47 @@ impl BackgroundTaskHandles {
     }
 }
 
+fn spawn_periodic_task<F, Fut>(
+    interval: Duration,
+    mut shutdown: watch::Receiver<bool>,
+    mut tick_fn: F,
+) -> JoinHandle<()>
+where
+    F: FnMut() -> Fut + Send + 'static,
+    Fut: Future<Output = ()> + Send,
+{
+    let period = interval.max(Duration::from_millis(50));
+    tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(period);
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tokio::select! {
+                _ = ticker.tick() => tick_fn().await,
+                changed = shutdown.changed() => {
+                    if changed.is_err() || *shutdown.borrow() {
+                        break;
+                    }
+                }
+            }
+        }
+    })
+}
+
+fn run_storage_prune<R: ScrupleL1Rpc, V: StarkVerifier>(
+    engine: &FederationEngine<R, V>,
+    config: &BackgroundTaskConfig,
+    label: &str,
+) {
+    if let Err(e) = engine.prune_storage_maintenance(
+        config.bft_log_retention_secs,
+        config.bft_log_min_keep_epochs,
+        config.swap_idempotency_retention_secs,
+        DEFAULT_STORAGE_PRUNE_BATCH_LIMIT,
+    ) {
+        eprintln!("[scruple-mint] {label} storage prune error: {e}");
+    }
+}
+
 /// Spawn periodic `tick_l1_sync` (preceded by clamped BFT consensus clock advancement) and
 /// `tick_melt_batch` background `tokio` tasks.
 ///
@@ -82,95 +124,48 @@ where
     V: StarkVerifier + 'static,
 {
     let sync_engine = Arc::clone(&engine);
-    let mut sync_shutdown = shutdown.clone();
-    let sync_interval = config.l1_sync_interval.max(Duration::from_millis(50));
-
-    let l1_sync = tokio::spawn(async move {
-        let mut ticker = tokio::time::interval(sync_interval);
-        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        let mut last_prune = Instant::now();
-        loop {
-            tokio::select! {
-                _ = ticker.tick() => {
-                    let eng = Arc::clone(&sync_engine);
-                    let run_prune = last_prune.elapsed() >= config.storage_prune_interval;
-                    let res = tokio::task::spawn_blocking(move || {
-                        let now_unix = SystemTime::now()
-                            .duration_since(UNIX_EPOCH)
-                            .map(|d| d.as_secs())
-                            .unwrap_or(0);
-                        if now_unix > 0 {
-                            let threshold = usize::from(eng.quorum().threshold).max(1);
-                            let votes = vec![now_unix; threshold];
-                            if let Err(e) = eng.advance_consensus_clock(&votes) {
-                                eprintln!(
-                                    "[scruple-mint] background advance_consensus_clock error: {e}"
-                                );
-                            }
-                        }
-                        let report = eng.tick_l1_sync()?;
-                        if run_prune {
-                            if let Err(e) = eng.prune_storage_maintenance(
-                                config.bft_log_retention_secs,
-                                config.bft_log_min_keep_epochs,
-                                config.swap_idempotency_retention_secs,
-                                DEFAULT_STORAGE_PRUNE_BATCH_LIMIT,
-                            ) {
-                                eprintln!("[scruple-mint] background storage prune error: {e}");
-                            }
-                        }
-                        Ok::<_, scruple_mint_fed::FedError>(report)
-                    })
-                    .await;
-                    if run_prune {
-                        last_prune = Instant::now();
-                    }
-                    match res {
-                        Ok(Ok(_report)) => {}
-                        Ok(Err(e)) => {
-                            eprintln!("[scruple-mint] background tick_l1_sync error: {e}");
-                        }
-                        Err(e) => {
-                            eprintln!("[scruple-mint] background tick_l1_sync join error: {e}");
-                        }
+    let mut last_prune = Instant::now();
+    let l1_sync = spawn_periodic_task(config.l1_sync_interval, shutdown.clone(), move || {
+        let eng = Arc::clone(&sync_engine);
+        let run_prune = last_prune.elapsed() >= config.storage_prune_interval;
+        if run_prune {
+            last_prune = Instant::now();
+        }
+        async move {
+            let res = tokio::task::spawn_blocking(move || {
+                let now_unix = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0);
+                if now_unix > 0 {
+                    let threshold = usize::from(eng.quorum().threshold).max(1);
+                    let votes = vec![now_unix; threshold];
+                    if let Err(e) = eng.advance_consensus_clock(&votes) {
+                        eprintln!("[scruple-mint] background advance_consensus_clock error: {e}");
                     }
                 }
-                changed = sync_shutdown.changed() => {
-                    if changed.is_err() || *sync_shutdown.borrow() {
-                        break;
-                    }
+                let report = eng.tick_l1_sync()?;
+                if run_prune {
+                    run_storage_prune(&eng, &config, "background");
                 }
+                Ok::<_, scruple_mint_fed::FedError>(report)
+            })
+            .await;
+            match res {
+                Ok(Ok(_report)) => {}
+                Ok(Err(e)) => eprintln!("[scruple-mint] background tick_l1_sync error: {e}"),
+                Err(e) => eprintln!("[scruple-mint] background tick_l1_sync join error: {e}"),
             }
         }
     });
 
-    let melt_engine = engine;
-    let mut melt_shutdown = shutdown;
-    let melt_interval = config.melt_batch_interval.max(Duration::from_millis(50));
-
-    let melt_batch = tokio::spawn(async move {
-        let mut ticker = tokio::time::interval(melt_interval);
-        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        loop {
-            tokio::select! {
-                _ = ticker.tick() => {
-                    let eng = Arc::clone(&melt_engine);
-                    let res = tokio::task::spawn_blocking(move || eng.tick_melt_batch()).await;
-                    match res {
-                        Ok(Ok(_report)) => {}
-                        Ok(Err(e)) => {
-                            eprintln!("[scruple-mint] background tick_melt_batch error: {e}");
-                        }
-                        Err(e) => {
-                            eprintln!("[scruple-mint] background tick_melt_batch join error: {e}");
-                        }
-                    }
-                }
-                changed = melt_shutdown.changed() => {
-                    if changed.is_err() || *melt_shutdown.borrow() {
-                        break;
-                    }
-                }
+    let melt_batch = spawn_periodic_task(config.melt_batch_interval, shutdown, move || {
+        let eng = Arc::clone(&engine);
+        async move {
+            match tokio::task::spawn_blocking(move || eng.tick_melt_batch()).await {
+                Ok(Ok(_report)) => {}
+                Ok(Err(e)) => eprintln!("[scruple-mint] background tick_melt_batch error: {e}"),
+                Err(e) => eprintln!("[scruple-mint] background tick_melt_batch join error: {e}"),
             }
         }
     });
@@ -199,96 +194,60 @@ where
     V: StarkVerifier + 'static,
 {
     let sync_driver = Arc::clone(&driver);
-    let mut sync_shutdown = shutdown.clone();
-    let sync_interval = config.l1_sync_interval.max(Duration::from_millis(50));
+    let mut last_prune = Instant::now();
+    let l1_sync = spawn_periodic_task(config.l1_sync_interval, shutdown.clone(), move || {
+        let drv = Arc::clone(&sync_driver);
+        let run_prune = last_prune.elapsed() >= config.storage_prune_interval;
+        if run_prune {
+            last_prune = Instant::now();
+        }
+        async move {
+            if let Err(e) = drv.sync_from_peers().await {
+                eprintln!("[scruple-mint] distributed sync_from_peers error: {e}");
+            }
+            // Always keep local vault UTXO view refreshed for /v1/reserves and leader handoff.
+            let eng = Arc::clone(drv.engine());
+            let _ = tokio::task::spawn_blocking(move || {
+                let _ = eng.sync_vault_utxos_from_l1();
+                if run_prune {
+                    run_storage_prune(&eng, &config, "distributed");
+                }
+            })
+            .await;
 
-    let l1_sync = tokio::spawn(async move {
-        let mut ticker = tokio::time::interval(sync_interval);
-        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        let mut last_prune = Instant::now();
-        loop {
-            tokio::select! {
-                _ = ticker.tick() => {
-                    if let Err(e) = sync_driver.sync_from_peers().await {
-                        eprintln!("[scruple-mint] distributed sync_from_peers error: {e}");
-                    }
-                    // Always keep local vault UTXO view refreshed for /v1/reserves and leader handoff.
-                    let eng = Arc::clone(sync_driver.engine());
-                    let _ = tokio::task::spawn_blocking(move || eng.sync_vault_utxos_from_l1()).await;
-
-                    if last_prune.elapsed() >= config.storage_prune_interval {
-                        last_prune = Instant::now();
-                        let eng_prune = Arc::clone(sync_driver.engine());
-                        let _ = tokio::task::spawn_blocking(move || {
-                            if let Err(e) = eng_prune.prune_storage_maintenance(
-                                config.bft_log_retention_secs,
-                                config.bft_log_min_keep_epochs,
-                                config.swap_idempotency_retention_secs,
-                                DEFAULT_STORAGE_PRUNE_BATCH_LIMIT,
-                            ) {
-                                eprintln!("[scruple-mint] distributed storage prune error: {e}");
-                            }
-                        })
-                        .await;
-                    }
-
-                    if sync_driver.is_current_leader().await {
-                        let _ = sync_driver
-                            .tick_distributed_l1_sync_leader(DEFAULT_CLOCK_MAX_LAG_SECS)
-                            .await;
-                        // Dispatch Immediate melts on the fast l1_sync cadence instead of waiting
-                        // for the full `melt_batch_interval` (e.g. 120s).
-                        if sync_driver.is_current_leader().await {
-                            let eng_imm = Arc::clone(sync_driver.engine());
-                            let has_imm = tokio::task::spawn_blocking(move || {
-                                eng_imm.has_pending_immediate_melt()
-                            })
+            if drv.is_current_leader().await {
+                let _ = drv
+                    .tick_distributed_l1_sync_leader(DEFAULT_CLOCK_MAX_LAG_SECS)
+                    .await;
+                // Dispatch Immediate melts on the fast l1_sync cadence instead of waiting
+                // for the full `melt_batch_interval` (e.g. 120s).
+                if drv.is_current_leader().await {
+                    let eng_imm = Arc::clone(drv.engine());
+                    let has_imm =
+                        tokio::task::spawn_blocking(move || eng_imm.has_pending_immediate_melt())
                             .await
                             .ok()
                             .and_then(Result::ok)
                             .unwrap_or(false);
-                            if has_imm {
-                                if let Err(e) = sync_driver.tick_distributed_melts().await {
-                                    eprintln!(
-                                        "[scruple-mint] distributed immediate melt batch error: {e}"
-                                    );
-                                }
-                            }
+                    if has_imm {
+                        if let Err(e) = drv.tick_distributed_melts().await {
+                            eprintln!("[scruple-mint] distributed immediate melt batch error: {e}");
                         }
-                    } else if let Err(e) = sync_driver.check_leader_watchdog().await {
-                        eprintln!("[scruple-mint] distributed leader watchdog error: {e}");
                     }
                 }
-                changed = sync_shutdown.changed() => {
-                    if changed.is_err() || *sync_shutdown.borrow() {
-                        break;
-                    }
-                }
+            } else if let Err(e) = drv.check_leader_watchdog().await {
+                eprintln!("[scruple-mint] distributed leader watchdog error: {e}");
             }
         }
     });
 
-    let melt_driver = driver;
-    let mut melt_shutdown = shutdown;
-    let melt_interval = config.melt_batch_interval.max(Duration::from_millis(50));
-
-    let melt_batch = tokio::spawn(async move {
-        let mut ticker = tokio::time::interval(melt_interval);
-        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        loop {
-            tokio::select! {
-                _ = ticker.tick() => {
-                    let _ = melt_driver.sync_from_peers().await;
-                    if melt_driver.is_current_leader().await {
-                        if let Err(e) = melt_driver.tick_distributed_melts().await {
-                            eprintln!("[scruple-mint] distributed melt batch error: {e}");
-                        }
-                    }
-                }
-                changed = melt_shutdown.changed() => {
-                    if changed.is_err() || *melt_shutdown.borrow() {
-                        break;
-                    }
+    let melt_batch = spawn_periodic_task(config.melt_batch_interval, shutdown, move || {
+        let drv = Arc::clone(&driver);
+        async move {
+            let _ = drv.sync_from_peers().await;
+            if drv.is_current_leader().await {
+                if let Err(e) = drv.tick_distributed_melts().await {
+                    eprintln!("[scruple-mint] distributed melt batch error: {e}");
                 }
             }
         }
