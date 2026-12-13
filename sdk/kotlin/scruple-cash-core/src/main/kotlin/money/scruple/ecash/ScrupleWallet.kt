@@ -1,0 +1,611 @@
+package money.scruple.ecash
+
+import java.io.Closeable
+import java.io.File
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.isActive
+import kotlin.time.Duration
+import kotlin.time.Duration.Companion.minutes
+import kotlin.time.Duration.Companion.seconds
+import money.scruple.ecash.ffi.FfiWallet
+import money.scruple.ecash.ffi.createWallet
+import money.scruple.ecash.ffi.openWallet
+import money.scruple.ecash.ffi.restoreWallet
+import money.scruple.ecash.ffi.walletExists
+import money.scruple.ecash.ffi.walletFromMnemonic
+
+/**
+ * High-level, coroutine-native, reactive Kotlin SDK for SIP-0002 Post-Quantum Scruple eCash wallets.
+ *
+ * Wraps the pure-Rust `scruple-cash-wallet` engine (Winterfell FRI STARKs, SQIsign Round-3 Level 1,
+ * NIST FIPS-204 ML-DSA-65 attestations, 1,024-leaf privacy subtrees, write-ahead crash recovery)
+ * behind an ergonomic Kotlin API:
+ *
+ * - All disk crypto, network I/O, and STARK proving run off the calling thread (safe from Android Main).
+ * - [state] exposes a live [StateFlow]<[WalletSnapshot]> automatically refreshed after every mutation.
+ * - Single-federation wallets can omit `federationId`; multi-federation wallets can pass it explicitly.
+ * - [watchMintQuote] and [watchMelt] stream real-time deposit & withdrawal progress as Kotlin [Flow]s.
+ */
+class ScrupleWallet private constructor(
+    private val ffi: FfiWallet,
+    initialSnapshot: WalletSnapshot,
+) : Closeable {
+
+    private val _state = MutableStateFlow(initialSnapshot)
+
+    /** Reactive wallet state for Jetpack Compose (`collectAsState()`) or ViewModel observers. */
+    val state: StateFlow<WalletSnapshot> = _state.asStateFlow()
+
+    /** Active Scruple network (`MAINNET`, `TESTNET`, or `DEVNET`). */
+    val network: ScrupleNetwork = ScrupleNetwork.fromFfi(ffi.network())
+
+    /** This wallet's 83-byte SQIsign Round-3 Level 1 public key (166 lowercase hex chars). */
+    val sqisignPubkeyHex: String = ffi.sqisignPubkeyHex()
+
+    /** Refresh [state] from the underlying wallet store and return the latest [WalletSnapshot]. */
+    suspend fun refresh(): WalletSnapshot {
+        val snap = ffi.snapshot().toDomain()
+        _state.value = snap
+        return snap
+    }
+
+    /** Retrieve the 24-word BIP-39 recovery mnemonic for secure offline backup. */
+    suspend fun mnemonic(): String = ffi.mnemonic()
+
+    /** Return current per-federation balances. */
+    suspend fun balances(): List<FederationBalance> = ffi.balances().map { it.toDomain() }
+
+    /** Return total unspent balance for a specific federation (or the sole joined federation). */
+    suspend fun balance(federationId: String? = null): Grains = mapFfiErrors {
+        val fedId = resolveFederationId(federationId)
+        Grains.of(ffi.balanceForFederation(fedId))
+    }
+
+    /** Update the configurable per-federation soft balance cap. */
+    suspend fun setSoftBalanceCap(cap: Grains, federationId: String? = null) = mapFfiErrors {
+        val fedId = resolveFederationId(federationId)
+        ffi.setSoftBalanceCap(fedId, cap.toULong())
+        refresh()
+    }
+
+    /** Highest ML-DSA-65 quorum-attested BFT consensus timestamp observed for a federation. */
+    suspend fun attestedEpochTimestamp(federationId: String? = null): Long = mapFfiErrors {
+        val fedId = resolveFederationId(federationId)
+        ffi.attestedEpochTimestamp(fedId).toLong()
+    }
+
+    // -----------------------------------------------------------------------
+    // Federation Management
+    // -----------------------------------------------------------------------
+
+    /** Join a federation using a single bootstrap guardian URL (auto-discovers all N guardians). */
+    suspend fun joinFederation(
+        guardianUrl: String,
+        softBalanceCap: Grains? = null,
+    ): FederationInfo = joinFederation(listOf(guardianUrl), softBalanceCap)
+
+    /**
+     * Join a federation using one or more bootstrap guardian URLs.
+     * Enforces network match, normative `3M > 2N` quorum safety, deterministic `federation_id`,
+     * and `M-of-N` ML-DSA-65 root attestation before persisting.
+     */
+    suspend fun joinFederation(
+        bootstrapUrls: List<String>,
+        softBalanceCap: Grains? = null,
+    ): FederationInfo = mapFfiErrors {
+        val info = ffi.joinFederation(bootstrapUrls, softBalanceCap?.toULong()).toDomain()
+        refresh()
+        info
+    }
+
+    /** Refresh federation metadata, fee policy, retired trees, and ML-DSA-65 attested root. */
+    suspend fun syncFederation(federationId: String? = null): FederationInfo = mapFfiErrors {
+        val fedId = resolveFederationId(federationId)
+        val info = ffi.syncFederation(fedId).toDomain()
+        refresh()
+        info
+    }
+
+    /**
+     * Sync metadata and reconcile note states across every joined federation.
+     * Returns a map of `federationId -> Result<FederationInfo>` so one offline mint never blocks others.
+     */
+    suspend fun syncAllFederations(): Map<String, Result<FederationInfo>> {
+        val fedIds = _state.value.federations.map { it.federationId }
+        val results = LinkedHashMap<String, Result<FederationInfo>>(fedIds.size)
+        for (fedId in fedIds) {
+            results[fedId] = runCatching {
+                mapFfiErrors {
+                    ffi.syncNoteStates(fedId)
+                    ffi.syncFederation(fedId).toDomain()
+                }
+            }
+        }
+        refresh()
+        return results
+    }
+
+    /** Reconcile local note states against the federation via privacy-padded `/v1/checkstate`. */
+    suspend fun syncNoteStates(federationId: String? = null): Long = mapFfiErrors {
+        val fedId = resolveFederationId(federationId)
+        val changed = ffi.syncNoteStates(fedId).toLong()
+        refresh()
+        changed
+    }
+
+    /** Migrate unspent notes from retired trees into the active tree via cross-tree STARK swap. */
+    suspend fun migrateRetiredNotes(federationId: String? = null): Long = mapFfiErrors {
+        val fedId = resolveFederationId(federationId)
+        val count = ffi.migrateRetiredNotes(fedId).toLong()
+        refresh()
+        count
+    }
+
+    // -----------------------------------------------------------------------
+    // Deposit / Mint (Scruple L1 XSL -> eCash)
+    // -----------------------------------------------------------------------
+
+    /** Request an L1 `xsl2:` multisig deposit quote to mint eCash. */
+    suspend fun requestMintQuote(
+        amount: Grains,
+        federationId: String? = null,
+    ): MintQuote = mapFfiErrors {
+        val fedId = resolveFederationId(federationId)
+        val quote = ffi.mintQuote(fedId, amount.toULong()).toDomain()
+        refresh()
+        quote
+    }
+
+    /** Poll an L1 deposit quote, verifying its `M-of-N` ML-DSA-65 guardian signatures. */
+    suspend fun pollMintQuote(
+        quoteId: String,
+        federationId: String? = null,
+    ): MintQuote = mapFfiErrors {
+        val fedId = resolveFederationId(federationId)
+        val quote = ffi.pollMintQuote(fedId, quoteId).toDomain()
+        refresh()
+        quote
+    }
+
+    /** Claim eCash notes for a `PAID` deposit quote (zero STARK required; idempotent). */
+    suspend fun mint(
+        quoteId: String,
+        federationId: String? = null,
+    ): MintReceipt = mapFfiErrors {
+        val fedId = resolveFederationId(federationId)
+        val receipt = ffi.mint(fedId, quoteId).toDomain()
+        refresh()
+        receipt
+    }
+
+    /** Poll a deposit quote until `PAID` and immediately mint the resulting eCash note. */
+    suspend fun mintAndWait(
+        quoteId: String,
+        federationId: String? = null,
+        pollInterval: Duration = 5.seconds,
+        timeout: Duration = 30.minutes,
+    ): MintReceipt = mapFfiErrors {
+        val fedId = resolveFederationId(federationId)
+        val receipt = ffi.mintWait(
+            fedId,
+            quoteId,
+            pollInterval.inWholeMilliseconds.coerceAtLeast(100L).toULong(),
+            timeout.inWholeMilliseconds.coerceAtLeast(1_000L).toULong(),
+        ).toDomain()
+        refresh()
+        receipt
+    }
+
+    /**
+     * Stream live L1 deposit confirmation progress as a cold Kotlin [Flow].
+     *
+     * When [autoMint] is `true` (default), automatically claims the eCash note as soon as the
+     * quote reaches [MintQuoteState.PAID] and emits [MintProgress.Minted].
+     */
+    fun watchMintQuote(
+        quoteId: String,
+        federationId: String? = null,
+        pollInterval: Duration = 5.seconds,
+        autoMint: Boolean = true,
+    ): Flow<MintProgress> = flow {
+        val fedId = resolveFederationId(federationId)
+        while (currentCoroutineContext().isActive) {
+            val quote = pollMintQuote(quoteId, fedId)
+            when (quote.state) {
+                MintQuoteState.UNPAID -> {
+                    emit(MintProgress.WaitingForPayment(quote))
+                }
+                MintQuoteState.SEEN_MEMPOOL -> {
+                    if (quote.confirmations > 0) {
+                        emit(
+                            MintProgress.Confirming(
+                                confirmations = quote.confirmations,
+                                requiredConfirmations = quote.requiredConfirmations,
+                                quote = quote,
+                            ),
+                        )
+                    } else {
+                        emit(MintProgress.SeenInMempool(quote))
+                    }
+                }
+                MintQuoteState.PAID -> {
+                    emit(MintProgress.Paid(quote))
+                    if (autoMint) {
+                        emit(MintProgress.Minting(quote))
+                        val receipt = mint(quoteId, fedId)
+                        emit(MintProgress.Minted(receipt))
+                    }
+                    return@flow
+                }
+                MintQuoteState.ISSUED -> {
+                    emit(MintProgress.AlreadyIssued(quote))
+                    return@flow
+                }
+                MintQuoteState.EXPIRED -> {
+                    emit(MintProgress.Expired(quote))
+                    return@flow
+                }
+                MintQuoteState.DOUBLE_SPEND_DETECTED -> {
+                    emit(MintProgress.DoubleSpendDetected(quote))
+                    return@flow
+                }
+            }
+            delay(pollInterval)
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Send & Receive (`scashA...` Bearer Notes + P2PK)
+    // -----------------------------------------------------------------------
+
+    /**
+     * Send an exact [amount] as a portable `scashA...` bearer note (generates a Winterfell FRI STARK
+     * `/v1/swap` proof off-thread and persists a write-ahead recovery record before broadcast).
+     */
+    suspend fun send(
+        amount: Grains,
+        memo: String = "",
+        federationId: String? = null,
+    ): SendReceipt = mapFfiErrors {
+        val fedId = resolveFederationId(federationId)
+        val res = ffi.send(fedId, amount.toULong(), memo).toDomain()
+        refresh()
+        res
+    }
+
+    /**
+     * Send an exact [amount] locked to a recipient's 83-byte SQIsign public key (166 hex chars).
+     * If [locktimeOffsetSecs] is provided (`> 0`), the sender can reclaim via [refundHtlc] after
+     * `attestedEpochTimestamp + locktimeOffsetSecs`.
+     */
+    suspend fun sendP2pk(
+        amount: Grains,
+        receiverPubkeyHex: String,
+        locktimeOffsetSecs: Long? = null,
+        memo: String = "",
+        federationId: String? = null,
+    ): SendReceipt = mapFfiErrors {
+        val fedId = resolveFederationId(federationId)
+        val res = ffi.sendP2pk(
+            fedId,
+            amount.toULong(),
+            receiverPubkeyHex.trim(),
+            locktimeOffsetSecs?.toULong(),
+            memo,
+        ).toDomain()
+        refresh()
+        res
+    }
+
+    /** Resume an interrupted write-ahead send by its `requestId`. */
+    suspend fun resumePendingSend(requestId: String): SendReceipt = mapFfiErrors {
+        val res = ffi.resumePendingSend(requestId).toDomain()
+        refresh()
+        res
+    }
+
+    /**
+     * Receive an incoming `scashA...` bearer (or P2PK) token with **mandatory swap-on-receipt**.
+     * Automatically joins and cryptographically verifies the federation if not yet joined, then
+     * swaps into a fresh seed-derived note with an encrypted recovery hint.
+     */
+    suspend fun receive(token: String): ReceiveReceipt = mapFfiErrors {
+        val res = ffi.receive(token.trim()).toDomain()
+        refresh()
+        res
+    }
+
+    // -----------------------------------------------------------------------
+    // Withdraw / Melt (eCash -> Scruple L1 Address)
+    // -----------------------------------------------------------------------
+
+    /**
+     * Withdraw eCash to a Scruple L1 Bech32m address (`xsl1...` / `txsl1...` / `dxsl1...`).
+     *
+     * Uses confirmation-atomic melting: nullifiers stay `PENDING` until L1 confirmation, and
+     * timed-out melts safely refund via Path A clean un-spend (`useRefundNote = false`, default)
+     * or Path B refund-note mint (`useRefundNote = true`).
+     */
+    suspend fun melt(
+        address: String,
+        amount: Grains,
+        speed: MeltSpeed = MeltSpeed.BATCHED,
+        useRefundNote: Boolean = false,
+        federationId: String? = null,
+    ): MeltSubmission = mapFfiErrors {
+        val fedId = resolveFederationId(federationId)
+        val sub = ffi.melt(
+            fedId,
+            address.trim(),
+            amount.toULong(),
+            speed.toFfi(),
+            useRefundNote,
+        ).toDomain()
+        refresh()
+        sub
+    }
+
+    /** Poll an active melt quote; automatically reconciles local notes on `CONFIRMED` or `REFUNDED`. */
+    suspend fun pollMelt(
+        quoteId: String,
+        federationId: String? = null,
+    ): MeltQuote = mapFfiErrors {
+        val fedId = resolveFederationId(federationId)
+        val quote = ffi.pollMelt(fedId, quoteId).toDomain()
+        refresh()
+        quote
+    }
+
+    /** Execute/retry an unsubmitted write-ahead pending melt by its `quoteId`. */
+    suspend fun executePendingMelt(quoteId: String): MeltSubmission = mapFfiErrors {
+        val sub = ffi.executePendingMelt(quoteId).toDomain()
+        refresh()
+        sub
+    }
+
+    /** Stream confirmation-atomic L1 withdrawal progress as a cold Kotlin [Flow]. */
+    fun watchMelt(
+        quoteId: String,
+        federationId: String? = null,
+        pollInterval: Duration = 5.seconds,
+    ): Flow<MeltProgress> = flow {
+        val fedId = resolveFederationId(federationId)
+        while (currentCoroutineContext().isActive) {
+            val quote = pollMelt(quoteId, fedId)
+            when (quote.state) {
+                MeltState.UNPAID, MeltState.PENDING -> emit(MeltProgress.Pending(quote))
+                MeltState.AWAITING_REFILL -> emit(MeltProgress.AwaitingRefill(quote))
+                MeltState.BROADCAST -> emit(
+                    MeltProgress.Broadcast(
+                        l1Txid = quote.l1Txid,
+                        confirmations = quote.confirmations,
+                        requiredConfirmations = quote.requiredConfirmations,
+                        quote = quote,
+                    ),
+                )
+                MeltState.CONFIRMED -> {
+                    emit(MeltProgress.Confirmed(quote.l1Txid, quote))
+                    return@flow
+                }
+                MeltState.REFUNDED -> {
+                    emit(MeltProgress.Refunded(quote.refundLeafIndex, quote))
+                    return@flow
+                }
+                MeltState.EXPIRED -> {
+                    emit(MeltProgress.Expired(quote))
+                    return@flow
+                }
+            }
+            delay(pollInterval)
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Crash Recovery & Seed Restore
+    // -----------------------------------------------------------------------
+
+    /** Resume all interrupted sends, receives, mints, and melts persisted on disk. */
+    suspend fun recoverPending(): RecoverySummary = mapFfiErrors {
+        val summary = ffi.recoverPending().toDomain()
+        refresh()
+        summary
+    }
+
+    /** Scan a joined federation using privacy-padded `/v1/restore` + `/v1/checkstate`. */
+    suspend fun restoreFederation(
+        federationId: String? = null,
+        gapLimit: Int? = null,
+    ): RestoreSummary = mapFfiErrors {
+        val fedId = resolveFederationId(federationId)
+        val summary = ffi.restoreFederation(fedId, gapLimit?.toUInt()).toDomain()
+        refresh()
+        summary
+    }
+
+    // -----------------------------------------------------------------------
+    // Post-Quantum Cross-Federation HTLC Swaps (BLAKE3 + SQIsign)
+    // -----------------------------------------------------------------------
+
+    /** Generate a post-quantum HTLC invoice and persist its 32-byte preimage locally. */
+    suspend fun createHtlcInvoice(
+        amount: Grains,
+        federationId: String? = null,
+    ): HtlcInvoice = mapFfiErrors {
+        val invoice = ffi.htlcCreateInvoice(amount.toULong(), federationId).toDomain()
+        refresh()
+        invoice
+    }
+
+    /** Lock an HTLC `scashA...` note evaluated strictly against BFT consensus `epoch_timestamp`. */
+    suspend fun createHtlcNote(
+        amount: Grains,
+        htlcDigestHex: String,
+        receiverPubkeyHex: String,
+        locktimeOffsetSecs: Long,
+        memo: String = "",
+        federationId: String? = null,
+    ): HtlcNoteReceipt = mapFfiErrors {
+        val fedId = resolveFederationId(federationId)
+        val receipt = ffi.htlcCreateNote(
+            fedId,
+            amount.toULong(),
+            htlcDigestHex.trim(),
+            receiverPubkeyHex.trim(),
+            locktimeOffsetSecs.toULong(),
+            memo,
+        ).toDomain()
+        refresh()
+        receipt
+    }
+
+    /** Claim an incoming HTLC `scashA...` note by supplying its 32-byte preimage hex. */
+    suspend fun claimHtlc(token: String, preimageHex: String): ReceiveReceipt = mapFfiErrors {
+        val res = ffi.htlcClaim(token.trim(), preimageHex.trim()).toDomain()
+        refresh()
+        res
+    }
+
+    /** Reclaim an expired HTLC or P2PK `scashA...` note after consensus `epoch_timestamp >= locktime`. */
+    suspend fun refundHtlc(token: String): ReceiveReceipt = mapFfiErrors {
+        val res = ffi.htlcRefund(token.trim()).toDomain()
+        refresh()
+        res
+    }
+
+    override fun close() {
+        ffi.close()
+    }
+
+    private fun resolveFederationId(explicit: String?): String {
+        if (!explicit.isNullOrBlank()) return explicit.trim()
+        val feds = _state.value.federations
+        return when (feds.size) {
+            0 -> throw ScrupleError.NoFederationJoined()
+            1 -> feds[0].federationId
+            else -> throw ScrupleError.AmbiguousFederation(feds.map { it.federationId })
+        }
+    }
+
+    companion object {
+        /** Return `true` if a persisted wallet already exists in [walletDir]. */
+        fun exists(walletDir: File): Boolean = walletExists(walletDir.absolutePath)
+
+        /** Return `true` if a persisted wallet already exists at [walletDirPath]. */
+        fun exists(walletDirPath: String): Boolean = walletExists(walletDirPath)
+
+        /**
+         * Create a brand-new 24-word BIP-39 wallet on disk.
+         * Optionally encrypts `wallet.json` with Argon2id + ChaCha20-Poly1305 when [passphrase] is non-null.
+         */
+        suspend fun create(
+            walletDir: File,
+            network: ScrupleNetwork,
+            passphrase: String? = null,
+            defaultSoftCap: Grains? = null,
+        ): CreatedWallet = mapFfiErrors {
+            val created = createWallet(
+                walletDir.absolutePath,
+                network.toFfi(),
+                passphrase,
+                defaultSoftCap?.toULong(),
+            )
+            val snap = created.wallet.snapshot().toDomain()
+            CreatedWallet(
+                wallet = ScrupleWallet(created.wallet, snap),
+                mnemonic = created.mnemonic,
+            )
+        }
+
+        /** Initialize a new wallet from an existing 24-word BIP-39 mnemonic without scanning federations yet. */
+        suspend fun fromMnemonic(
+            walletDir: File,
+            network: ScrupleNetwork,
+            mnemonic: String,
+            passphrase: String? = null,
+            defaultSoftCap: Grains? = null,
+        ): ScrupleWallet = mapFfiErrors {
+            val ffi = walletFromMnemonic(
+                walletDir.absolutePath,
+                network.toFfi(),
+                mnemonic.trim(),
+                passphrase,
+                defaultSoftCap?.toULong(),
+            )
+            val snap = ffi.snapshot().toDomain()
+            ScrupleWallet(ffi, snap)
+        }
+
+        /**
+         * Open an existing persisted wallet and enforce [network] match.
+         * Set [autoRecover] to `true` to automatically resume any interrupted sends/receives/melts on startup.
+         */
+        suspend fun open(
+            walletDir: File,
+            network: ScrupleNetwork,
+            passphrase: String? = null,
+            autoRecover: Boolean = false,
+        ): ScrupleWallet = mapFfiErrors {
+            val ffi = openWallet(walletDir.absolutePath, network.toFfi(), passphrase)
+            val snap = ffi.snapshot().toDomain()
+            val wallet = ScrupleWallet(ffi, snap)
+            if (autoRecover && snap.hasPendingOperations) {
+                wallet.recoverPending()
+            }
+            wallet
+        }
+
+        /**
+         * One-liner app startup helper: opens an existing wallet in [walletDir] if present,
+         * or creates a new 24-word wallet if not.
+         */
+        suspend fun openOrCreate(
+            walletDir: File,
+            network: ScrupleNetwork,
+            passphrase: String? = null,
+            defaultSoftCap: Grains? = null,
+            autoRecover: Boolean = false,
+        ): OpenOrCreateResult {
+            return if (exists(walletDir)) {
+                OpenOrCreateResult.Opened(
+                    open(walletDir, network, passphrase, autoRecover = autoRecover),
+                )
+            } else {
+                val created = create(walletDir, network, passphrase, defaultSoftCap)
+                OpenOrCreateResult.Created(created.wallet, created.mnemonic)
+            }
+        }
+
+        /**
+         * Restore a wallet from a 24-word BIP-39 mnemonic across one or more federation URLs
+         * using privacy-padded `/v1/restore` + `/v1/checkstate` while preserving monotonic HD counters.
+         */
+        suspend fun restore(
+            walletDir: File,
+            network: ScrupleNetwork,
+            mnemonic: String,
+            federationUrls: List<String>,
+            passphrase: String? = null,
+            gapLimit: Int? = null,
+        ): RestoredWallet = mapFfiErrors {
+            val restored = restoreWallet(
+                walletDir.absolutePath,
+                network.toFfi(),
+                mnemonic.trim(),
+                passphrase,
+                federationUrls,
+                gapLimit?.toUInt(),
+            )
+            val snap = restored.wallet.snapshot().toDomain()
+            RestoredWallet(
+                wallet = ScrupleWallet(restored.wallet, snap),
+                summaries = restored.summaries.map { it.toDomain() },
+            )
+        }
+    }
+}

@@ -6,6 +6,7 @@ members = [
     "crates/scruple-mint-fed",
     "crates/scruple-mint-api",
     "crates/scruple-cash-wallet",
+    "crates/scruple-cash-ffi",
 ]
 
 [workspace.package]
@@ -38,3 +39,4 @@ scruple-cash-core = { path = "crates/scruple-cash-core" }
 scruple-cash-zk = { path = "crates/scruple-cash-zk" }
 scruple-mint-fed = { path = "crates/scruple-mint-fed" }
 scruple-mint-api = { path = "crates/scruple-mint-api" }
+scruple-cash-wallet = { path = "crates/scruple-cash-wallet" }

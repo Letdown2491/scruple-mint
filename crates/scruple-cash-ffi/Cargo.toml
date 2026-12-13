@@ -1,0 +1,34 @@
+[package]
+name = "scruple-cash-ffi"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+description = "UniFFI bindings for SIP-0002 Scruple eCash multi-federation wallet (Kotlin/Android/JVM)"
+
+[lib]
+name = "scruple_cash_ffi"
+crate-type = ["lib", "cdylib", "staticlib"]
+
+[[bin]]
+name = "uniffi-bindgen"
+path = "src/bin/uniffi-bindgen.rs"
+required-features = ["bindgen"]
+
+[features]
+default = []
+bindgen = ["uniffi/cli"]
+
+[dependencies]
+scruple-cash-core.workspace = true
+scruple-cash-wallet.workspace = true
+hex.workspace = true
+thiserror.workspace = true
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "time"] }
+uniffi = { version = "0.29", features = ["tokio"] }
+
+[dev-dependencies]
+scruple-mint-api.workspace = true
+scruple-mint-fed.workspace = true
+tempfile = "3"
+tokio = { version = "1", features = ["rt-multi-thread", "macros"] }

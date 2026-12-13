@@ -76,6 +76,7 @@ Every crate is **100% pure Rust** with **zero C/C++ build dependencies**, **zero
 | [`crates/scruple-mint-fed`](crates/scruple-mint-fed) | — | ACID `redb` federation engine, Hot/Cold `xsl2:` vault custody & `IsolatedHotSigner` circuit breaker, canonical Scruple L1 tx/FSS-RBF/QR builder, ML-DSA-65 BFT quorum & consensus clock, confirmation-gated melt state machine, Scruple L1 JSON-RPC client |
 | [`crates/scruple-mint-api`](crates/scruple-mint-api) | `scruple-mint` | `axum` HTTP/JSON guardian gateway (`/v1/*`), parallel off-lock STARK pre-verification (`<= 64 KB` proof cap), per-IP rate limiting, background L1 sync & batched melt tasks |
 | [`crates/scruple-cash-wallet`](crates/scruple-cash-wallet) | `scruple-cash` | Multi-federation wallet SDK & CLI with guardian failover, ML-DSA-65 root attestation & `3M > 2N` quorum enforcement, per-federation soft caps, mandatory swap-on-receipt, privacy-padded sync/restore, and cross-federation PQ HTLC swaps |
+| [`crates/scruple-cash-ffi`](crates/scruple-cash-ffi) | `uniffi-bindgen` | Mozilla UniFFI bindings (`cdylib`/`staticlib`) exposing `scruple-cash-wallet` to mobile and JVM runtimes, backing the [Kotlin / Android SDK (`sdk/kotlin`)](sdk/kotlin/README.md) |
 
 > **Building a wallet or payment app?** See the complete [**Wallet Developer Integration Guide (`docs/WALLET_INTEGRATION.md`)**](docs/WALLET_INTEGRATION.md) for copy-pasteable Rust SDK snippets, full HTTP/JSON payloads, error codes, and privacy/security checklists.
 
