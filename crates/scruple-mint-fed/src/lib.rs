@@ -18,15 +18,15 @@ pub use bft::{
     MLDSA65_SIG_LEN, MLDSA65_SK_LEN,
 };
 pub use distributed::{
-    bft_msg_digest, clock_sample_digest, compute_epoch_chain_hash, genesis_epoch_hash,
-    verify_view_change_quorum, BftAction, BftActionOutcome, BftLogEntry, BftProposal,
-    BftReplicaState, CommitQc, CommitVote, DepositObservation, FastConfReorgObservation,
-    GovernanceActionKind, GovernanceCert, GovernanceSig, MeltPartialSig, PreCommitQc,
-    PreCommitRequest, PreCommitVote, PrepareQc, PrepareVote, TxConfirmObservation, VerifiedHighQc,
-    ViewChangeMsg, BFT_TAG_ACTION, BFT_TAG_CLOCK_SAMPLE, BFT_TAG_COMMIT_VOTE, BFT_TAG_DEPOSIT_OBS,
-    BFT_TAG_EPOCH_CHAIN, BFT_TAG_MELT_PARTIAL_SIG, BFT_TAG_PREPARE_VOTE, BFT_TAG_PROPOSAL,
-    BFT_TAG_TX_CONFIRM_OBS, BFT_TAG_VIEW_CHANGE, DOMAIN_BFT_FAST_REORG, DOMAIN_BFT_MSG,
-    DOMAIN_BFT_PRECOMMIT, DOMAIN_GOV_CERT, MAX_VIEW_JUMP,
+    b64_bytes, b64_opt_bytes, bft_msg_digest, clock_sample_digest, compute_epoch_chain_hash,
+    genesis_epoch_hash, verify_view_change_quorum, BftAction, BftActionOutcome, BftLogEntry,
+    BftProposal, BftReplicaState, CommitQc, CommitVote, DepositObservation,
+    FastConfReorgObservation, GovernanceActionKind, GovernanceCert, GovernanceSig, MeltPartialSig,
+    PreCommitQc, PreCommitRequest, PreCommitVote, PrepareQc, PrepareVote, TxConfirmObservation,
+    VerifiedHighQc, ViewChangeMsg, BFT_TAG_ACTION, BFT_TAG_CLOCK_SAMPLE, BFT_TAG_COMMIT_VOTE,
+    BFT_TAG_DEPOSIT_OBS, BFT_TAG_EPOCH_CHAIN, BFT_TAG_MELT_PARTIAL_SIG, BFT_TAG_PREPARE_VOTE,
+    BFT_TAG_PROPOSAL, BFT_TAG_TX_CONFIRM_OBS, BFT_TAG_VIEW_CHANGE, DOMAIN_BFT_FAST_REORG,
+    DOMAIN_BFT_MSG, DOMAIN_BFT_PRECOMMIT, DOMAIN_GOV_CERT, MAX_VIEW_JUMP,
 };
 pub use engine::{
     FederationConfig, FederationEngine, L1SyncReport, MeltBatchReport, SolvencySnapshot,
@@ -49,12 +49,15 @@ pub use rpc_client::{
     SpendableUtxo, SubmitTxResult, TxInfo,
 };
 pub use storage::{
-    FedStorage, MeltBatchState, PrunedTreeSnapshot, StoredDepositQuote, StoredEpochHeader,
-    StoredFederationState, StoredMeltBatch, StoredMeltIdempotency, StoredMeltRecord,
-    StoredRecoveryHint, StoredSwapIdempotency, StoredTreeMeta, StoredVaultTransfer,
-    VaultTransferKind, VaultTransferState, BFT_LOCK_TABLE, BFT_LOG_TABLE, EPOCHS_TABLE,
-    FED_DEPOSITS_TABLE, FED_META_TABLE, MELTS_TABLE, MELT_IDEMPOTENCY_TABLE, MERKLE_TREES_TABLE,
-    MERKLE_TREE_META_TABLE, PENDING_NULLIFIERS_TABLE, RECOVERY_HINTS_TABLE, SPENT_NULLIFIERS_TABLE,
+    FedStorage, MeltBatchState, PrunedTreeSnapshot, StoragePruneReport, StoredDepositQuote,
+    StoredEpochHeader, StoredFederationState, StoredMeltBatch, StoredMeltIdempotency,
+    StoredMeltRecord, StoredRecoveryHint, StoredSwapIdempotency, StoredTreeMeta,
+    StoredVaultTransfer, VaultTransferKind, VaultTransferState, BFT_LOCK_TABLE, BFT_LOG_TABLE,
+    DEFAULT_BFT_LOG_MIN_KEEP_EPOCHS, DEFAULT_BFT_LOG_RETENTION_SECS,
+    DEFAULT_STORAGE_PRUNE_BATCH_LIMIT, DEFAULT_SWAP_IDEMPOTENCY_RETENTION_SECS, EPOCHS_TABLE,
+    EPOCHS_TABLE_KEEP_TAIL, FED_DEPOSITS_TABLE, FED_META_TABLE, MELTS_TABLE,
+    MELT_IDEMPOTENCY_TABLE, MERKLE_TREES_TABLE, MERKLE_TREE_META_TABLE, PENDING_NULLIFIERS_TABLE,
+    RECOVERY_HINTS_TABLE, SPENT_NULLIFIERS_TABLE, SWAP_IDEMPOTENCY_EXPIRY_TABLE,
     SWAP_IDEMPOTENCY_TABLE, USED_GOV_CERTS_TABLE, VAULT_UTXOS_TABLE,
 };
 pub use vault::{

@@ -40,10 +40,10 @@ use crate::error::{FedError, FedResult};
 use crate::l1_tx::{MultisigDescriptor, OutPoint, Output, PartialInput, Transaction, Utxo};
 use crate::rpc_client::ScrupleL1Rpc;
 use crate::storage::{
-    FedStorage, MeltBatchState, PrunedTreeSnapshot, StoredDepositQuote, StoredEpochHeader,
-    StoredFederationState, StoredMeltBatch, StoredMeltIdempotency, StoredMeltRecord,
-    StoredSwapIdempotency, StoredTreeMeta, StoredVaultTransfer, VaultTransferKind,
-    VaultTransferState,
+    FedStorage, MeltBatchState, PrunedTreeSnapshot, StoragePruneReport, StoredDepositQuote,
+    StoredEpochHeader, StoredFederationState, StoredMeltBatch, StoredMeltIdempotency,
+    StoredMeltRecord, StoredSwapIdempotency, StoredTreeMeta, StoredVaultTransfer,
+    VaultTransferKind, VaultTransferState, EPOCHS_TABLE_KEEP_TAIL,
 };
 use crate::vault::{
     export_cold_to_hot_refill, ApprovedMeltPayout, ColdRefillExport, ConservationInputs,
@@ -1128,6 +1128,12 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
                 guardian_sigs,
             },
         )?;
+        FedStorage::prune_superseded_epochs_in_wtx(
+            &wtx,
+            state.epoch_id,
+            usize::from(self.quorum.threshold),
+            EPOCHS_TABLE_KEEP_TAIL,
+        )?;
 
         self.maybe_rotate_tree_in_wtx(&wtx, &mut state, &tree_meta, false)?;
         FedStorage::write_fed_state(&wtx, &state)?;
@@ -1524,6 +1530,12 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
                 guardian_sigs,
             },
         )?;
+        FedStorage::prune_superseded_epochs_in_wtx(
+            &wtx,
+            state.epoch_id,
+            usize::from(self.quorum.threshold),
+            EPOCHS_TABLE_KEEP_TAIL,
+        )?;
         FedStorage::write_swap_idempotency_in_wtx(
             &wtx,
             &req.request_id,
@@ -1903,6 +1915,12 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
                 anchor_root: active_meta.current_root,
                 guardian_sigs,
             },
+        )?;
+        FedStorage::prune_superseded_epochs_in_wtx(
+            &wtx,
+            state.epoch_id,
+            usize::from(self.quorum.threshold),
+            EPOCHS_TABLE_KEEP_TAIL,
         )?;
         FedStorage::write_fed_state(&wtx, &state)?;
         wtx.commit().map_err(|e| FedError::Storage(e.to_string()))?;
@@ -4700,6 +4718,12 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
                 guardian_sigs: att_sigs.clone(),
             },
         )?;
+        FedStorage::prune_superseded_epochs_in_wtx(
+            &wtx,
+            commit_qc.result_epoch_id,
+            usize::from(self.quorum.threshold),
+            EPOCHS_TABLE_KEEP_TAIL,
+        )?;
         self.patch_persisted_action_sigs_in_wtx(
             &wtx,
             &entry.proposal.action,
@@ -4807,12 +4831,10 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
         // Idempotent check if already applied at or past `entry.epoch_seq`.
         let cur_replica = self.bft_replica_state()?;
         if entry.epoch_seq <= cur_replica.current_epoch_seq {
-            let existing = self
-                .storage
-                .load_bft_log_entry(entry.epoch_seq)?
-                .ok_or_else(|| {
-                    FedError::Storage(format!("missing local bft log entry {}", entry.epoch_seq))
-                })?;
+            let Some(existing) = self.storage.load_bft_log_entry(entry.epoch_seq)? else {
+                // Already committed and pruned past the local BFT log retention window.
+                return Ok(());
+            };
             if existing.proposal.envelope_digest() != prop_hash
                 || existing.result_anchor_root != entry.result_anchor_root
             {
@@ -4926,6 +4948,12 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
                 guardian_sigs: att_sigs,
             },
         )?;
+        FedStorage::prune_superseded_epochs_in_wtx(
+            &wtx,
+            state.epoch_id,
+            usize::from(self.quorum.threshold),
+            EPOCHS_TABLE_KEEP_TAIL,
+        )?;
         FedStorage::write_bft_log_entry_in_wtx(&wtx, entry)?;
         FedStorage::write_bft_replica_state_in_wtx(&wtx, &replica)?;
         FedStorage::write_hot_signer_in_wtx(&wtx, &guard.hot_signer)?;
@@ -4934,6 +4962,75 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
 
         guard.clock.epoch_timestamp = state.epoch_timestamp;
         Ok(())
+    }
+
+    /// Run bounded, `O(expired)` storage retention maintenance pruning across `EPOCHS_TABLE`,
+    /// `BFT_LOG_TABLE`, and `SWAP_IDEMPOTENCY_TABLE` using the monotonic BFT consensus clock
+    /// (`state.epoch_timestamp`).
+    ///
+    /// Pass `0` for `bft_log_retention_secs` or `swap_idempotency_retention_secs` to disable
+    /// pruning for that table.
+    pub fn prune_storage_maintenance(
+        &self,
+        bft_log_retention_secs: u64,
+        bft_log_min_keep_epochs: u64,
+        swap_idempotency_retention_secs: u64,
+        max_delete_per_table: usize,
+    ) -> FedResult<StoragePruneReport> {
+        let state = self.load_state()?;
+        let replica = self.bft_replica_state()?;
+        let now_ts = state.epoch_timestamp;
+
+        let epochs_pruned = {
+            let _guard = self.inner.lock().unwrap();
+            let wtx = self.storage.begin_write()?;
+            let n = FedStorage::prune_superseded_epochs_in_wtx(
+                &wtx,
+                state.epoch_id,
+                usize::from(self.quorum.threshold),
+                EPOCHS_TABLE_KEEP_TAIL,
+            )?;
+            if n > 0 {
+                wtx.commit().map_err(|e| FedError::Storage(e.to_string()))?;
+            }
+            n
+        };
+
+        let bft_log_pruned = if bft_log_retention_secs > 0 && now_ts > bft_log_retention_secs {
+            let cutoff_ts = now_ts - bft_log_retention_secs;
+            self.storage.prune_bft_log_older_than(
+                replica.current_epoch_seq,
+                cutoff_ts,
+                bft_log_min_keep_epochs,
+                max_delete_per_table,
+            )?
+        } else {
+            0
+        };
+
+        let swap_idempotency_pruned =
+            if swap_idempotency_retention_secs > 0 && now_ts > swap_idempotency_retention_secs {
+                let cutoff_ts = now_ts - swap_idempotency_retention_secs;
+                self.storage
+                    .prune_swap_idempotency_older_than(cutoff_ts, max_delete_per_table)?
+            } else {
+                0
+            };
+
+        Ok(StoragePruneReport {
+            epochs_pruned,
+            bft_log_pruned,
+            swap_idempotency_pruned,
+        })
+    }
+
+    /// Return `(epoch_rows, bft_log_rows, swap_idempotency_rows)` currently stored in `redb`.
+    pub fn storage_table_counts(&self) -> FedResult<(usize, usize, usize)> {
+        Ok((
+            self.storage.epoch_count()?,
+            self.storage.bft_log_count()?,
+            self.storage.swap_idempotency_count()?,
+        ))
     }
 
     /// Return up to `limit` committed [`BftLogEntry`] records starting at `from_seq` for peer
@@ -16518,5 +16615,301 @@ mod tests {
             ),
             "#5: verify_mint_quote_sigs must reject guardian_sigs.len() > guardians.len()"
         );
+    }
+
+    #[test]
+    fn storage_compaction_b64_compat_and_bounded_retention_pruning() {
+        // 1. Verify b64_bytes / b64_opt_bytes compact encoding AND backwards-compatible
+        //    deserialization of legacy JSON `[u8]` byte arrays!
+        let fake_sig = vec![0xABu8; crate::MLDSA65_SIG_LEN];
+        let pv = PrepareVote {
+            federation_id: [1u8; 32],
+            epoch_seq: 7,
+            view: 0,
+            proposal_hash: [2u8; 32],
+            action_digest: [3u8; 32],
+            voter_id: 1,
+            sig: fake_sig.clone(),
+        };
+        let compact_json = serde_json::to_vec(&pv).unwrap();
+        assert!(
+            compact_json.len() < 5_000,
+            "base64-encoded ML-DSA-65 PrepareVote should be ~4.6 KB (not ~12 KB), got {}",
+            compact_json.len()
+        );
+        let decoded: PrepareVote = serde_json::from_slice(&compact_json).unwrap();
+        assert_eq!(decoded, pv);
+
+        // Legacy JSON array `[u8]` must still deserialize seamlessly.
+        let legacy_json = serde_json::json!({
+            "federation_id": pv.federation_id,
+            "epoch_seq": pv.epoch_seq,
+            "view": pv.view,
+            "proposal_hash": pv.proposal_hash,
+            "action_digest": pv.action_digest,
+            "voter_id": pv.voter_id,
+            "sig": fake_sig,
+        });
+        let decoded_legacy: PrepareVote = serde_json::from_value(legacy_json).unwrap();
+        assert_eq!(decoded_legacy, pv);
+
+        // 2. Verify EPOCHS_TABLE auto-pruning, SWAP_IDEMPOTENCY_TABLE pointer deduplication & TTL
+        //    pruning, BFT_LOG_TABLE rolling retention pruning, and on-disk redb compaction!
+        let tmp = tempfile::tempdir().unwrap();
+        let db_path = tmp.path().join("prune_test.redb");
+        let _rpc = MockScrupleL1Rpc::new(Network::Devnet);
+        let nodes = build_distributed_cluster(
+            Network::Devnet,
+            3,
+            4,
+            _rpc.clone(),
+            TestDigestStarkVerifier,
+            None,
+        );
+        let all = [0usize, 1, 2, 3];
+        let mut ts = nodes[0].info().unwrap().epoch_timestamp;
+
+        // Run 80 distributed BFT epochs (past EPOCHS_TABLE_KEEP_TAIL = 64) including a mint,
+        // swaps, and a tree rotation so we verify BOTH active & retired tree headers survive!
+        let mq_act = nodes[0]
+            .build_create_mint_quote_action(&MintQuoteRequest {
+                amount_grains: 500_000,
+            })
+            .unwrap();
+        let (mq, _) = match run_bft_round(&nodes, &all, 0, ts, mq_act) {
+            (BftActionOutcome::MintQuote(q), cqc) => (q, cqc),
+            other => panic!("expected MintQuote, got {other:?}"),
+        };
+        let (_v, dep_hash) = parse_bech32m_for_network(&mq.address, Network::Devnet).unwrap();
+        _rpc.credit_confirmed_outputs(vec![Output::new_v2(dep_hash, 500_000)]);
+        _rpc.mine_empty_blocks(3);
+        let obs: Vec<DepositObservation> = all
+            .iter()
+            .flat_map(|&i| nodes[i].collect_local_deposit_observations().unwrap())
+            .collect();
+        let l1_txid = obs[0].l1_txid;
+        let outpoints = obs[0].credited_outpoints.clone();
+        run_bft_round(
+            &nodes,
+            &all,
+            0,
+            ts,
+            BftAction::ConfirmDeposit {
+                quote_id: mq.quote_id.clone(),
+                l1_txid,
+                confirmed_grains: 500_000,
+                confirmations: 3,
+                credited_outpoints: outpoints,
+                observations: obs,
+            },
+        );
+
+        let secret0 = [0x11u8; 32];
+        let note_id0 = compute_note_id(&secret0);
+        let cm0 = compute_commitment(
+            &nodes[0].federation_id(),
+            0,
+            500_000,
+            &BEARER_LOCK_HASH,
+            &note_id0,
+        )
+        .unwrap();
+        let nf0 =
+            scruple_cash_core::compute_nullifier(&nodes[0].federation_id(), 0, &cm0, &secret0);
+        let mint_req = MintRequest {
+            quote_id: mq.quote_id.clone(),
+            tree_id: 0,
+            outputs: vec![MintOutputSpec {
+                amount: 500_000,
+                lock_hash: BEARER_LOCK_HASH,
+                note_id: note_id0,
+                recovery_hint: None,
+            }],
+        };
+        let (mint_resp, _) =
+            match run_bft_round(&nodes, &all, 0, ts, BftAction::Mint { req: mint_req }) {
+                (BftActionOutcome::MintResponse(r), cqc) => (r, cqc),
+                other => panic!("expected MintResponse, got {other:?}"),
+            };
+
+        // Perform a swap at timestamp `ts`, verify deduplicated idempotency lookup by BOTH
+        // request_id AND (in_tree_id, nf0)!
+        let swap_fee = nodes[0].config().fees.swap_fee_grains;
+        let secret1 = [0x22u8; 32];
+        let note_id1 = compute_note_id(&secret1);
+        let cm1 = compute_commitment(
+            &nodes[0].federation_id(),
+            0,
+            500_000 - swap_fee,
+            &BEARER_LOCK_HASH,
+            &note_id1,
+        )
+        .unwrap();
+        let bind1 = compute_swap_bind_digest("swap_prune_1", &[]);
+        let stmt1 = SwapMeltStatement {
+            federation_id: nodes[0].federation_id(),
+            in_tree_id: 0,
+            out_tree_id: 0,
+            anchor_root: mint_resp.new_root,
+            nullifiers: vec![nf0],
+            out_commitments: vec![cm1],
+            in_lock_hashes: vec![BEARER_LOCK_HASH],
+            melt_amount: 0,
+            fee: swap_fee,
+            bind_digest: bind1,
+        };
+        let swap_req1 = SwapRequest {
+            request_id: "swap_prune_1".into(),
+            in_tree_id: 0,
+            out_tree_id: 0,
+            anchor_root: mint_resp.new_root,
+            nullifiers: vec![nf0],
+            out_commitments: vec![cm1],
+            in_lock_hashes: vec![BEARER_LOCK_HASH],
+            fee: swap_fee,
+            bind_digest: bind1,
+            stark_proof_b64: BASE64_STD.encode(TestDigestStarkVerifier::make_test_proof(&stmt1)),
+            lock_witnesses: Vec::new(),
+            recovery_hints: Vec::new(),
+        };
+        let (swap_resp1, _) = match run_bft_round(
+            &nodes,
+            &all,
+            0,
+            ts,
+            BftAction::Swap {
+                req: swap_req1.clone(),
+            },
+        ) {
+            (BftActionOutcome::SwapResponse(r), cqc) => (r, cqc),
+            other => panic!("expected SwapResponse, got {other:?}"),
+        };
+        // Lookup by request_id AND by nullifier pointer both succeed and match!
+        let by_req = nodes[0]
+            .cached_swap_response(&swap_req1)
+            .unwrap()
+            .expect("swap idempotency lookup by request_id must hit");
+        assert_eq!(by_req, swap_resp1);
+        let mut alt_req = swap_req1.clone();
+        alt_req.request_id = "different_req_id".into();
+        let by_nf_ptr = nodes[0]
+            .cached_swap_response(&alt_req)
+            .unwrap()
+            .expect("secondary nf pointer must resolve cached SwapResponse");
+        assert_eq!(by_nf_ptr, swap_resp1);
+        alt_req.out_commitments[0][0] ^= 0xFF;
+        assert!(
+            matches!(
+                nodes[0].cached_swap_response(&alt_req),
+                Err(FedError::Conflict(_))
+            ),
+            "secondary nf pointer must detect parameter mismatch under different request_id"
+        );
+
+        // Save the earliest log entry before advancing 75+ epochs & advancing clock past retention.
+        let earliest_log_entry = nodes[0].bft_log_from(1, 1).unwrap().remove(0);
+
+        // Force-rotate tree 0 -> RETIRED (tree 1 -> ACTIVE), then run 75 clock ticks advancing
+        // time by +15 days (> 7-day BFT log retention & > 14-day swap idempotency retention).
+        let rot_cert = GovernanceCert::sign_with_quorums(
+            nodes[0].federation_id(),
+            GovernanceActionKind::ForceRotateTree,
+            GovernanceCert::payload_hash_force_rotate_tree(),
+            999,
+            nodes[0].bft_replica_state().unwrap().current_epoch_seq + 10,
+            &[nodes[0].quorum(), nodes[1].quorum(), nodes[2].quorum()],
+        )
+        .unwrap();
+        run_bft_round(
+            &nodes,
+            &all,
+            0,
+            ts,
+            BftAction::RotateTree {
+                force: true,
+                gov_cert: Some(rot_cert),
+            },
+        );
+
+        for _ in 0..75 {
+            // Advance clock by 300s each tick (`DEFAULT_MAX_CLOCK_STEP_SECS`) -> +22,500s total.
+            ts += 300;
+            let next_seq = nodes[0].bft_replica_state().unwrap().current_epoch_seq + 1;
+            let samples: Vec<(u8, u64, Vec<u8>)> = all
+                .iter()
+                .map(|&i| {
+                    nodes[i]
+                        .sign_local_clock_sample_for_epoch(next_seq, ts)
+                        .unwrap()
+                })
+                .collect();
+            run_bft_round(
+                &nodes,
+                &all,
+                0,
+                ts,
+                BftAction::AdvanceClock {
+                    epoch_timestamp: ts,
+                    samples,
+                },
+            );
+        }
+
+        // EPOCHS_TABLE was auto-pruned on every commit: rows stay bounded near EPOCHS_TABLE_KEEP_TAIL!
+        let (epoch_rows, log_rows_before, idem_rows_before) =
+            nodes[0].storage_table_counts().unwrap();
+        assert!(
+            epoch_rows <= (EPOCHS_TABLE_KEEP_TAIL as usize) + 4,
+            "EPOCHS_TABLE should stay bounded by EPOCHS_TABLE_KEEP_TAIL, got {epoch_rows}"
+        );
+        assert!(log_rows_before >= 78);
+        assert!(idem_rows_before >= 2);
+
+        // Retired tree 0 AND active tree 1 MUST both still serve full M-of-N attested roots!
+        let root0 = nodes[0].merkle_root(0).unwrap();
+        assert!(
+            root0.guardian_sigs.len() >= 3,
+            "retired tree 0 must preserve its finalized M-of-N quorum epoch header"
+        );
+        let root1 = nodes[0].merkle_root(1).unwrap();
+        assert!(
+            root1.guardian_sigs.len() >= 3,
+            "active tree 1 must serve its finalized M-of-N quorum epoch header"
+        );
+
+        // Run bounded retention maintenance pruning with min_keep_epochs = 10, 10,000s BFT log
+        // retention, and 15,000s swap idempotency retention (clock advanced +22,500s).
+        let report = nodes[0]
+            .prune_storage_maintenance(10_000, 10, 15_000, 500)
+            .unwrap();
+        assert!(
+            report.bft_log_pruned > 0,
+            "old BFT_LOG_TABLE entries past retention cutoff must be pruned"
+        );
+        assert_eq!(
+            report.swap_idempotency_pruned, 1,
+            "expired SWAP_IDEMPOTENCY_TABLE entry past retention cutoff must be pruned"
+        );
+
+        let (_ep2, log_rows_after, idem_rows_after) = nodes[0].storage_table_counts().unwrap();
+        assert!(log_rows_after < log_rows_before && log_rows_after >= 10);
+        assert_eq!(
+            idem_rows_after, 0,
+            "both req: and nf: pointer rows must be removed"
+        );
+
+        // Querying pruned from_seq = 1 must cleanly return empty (not a gapped sequence).
+        assert!(
+            nodes[0].bft_log_from(1, 10).unwrap().is_empty(),
+            "pruned from_seq=1 must return empty so lagging peers fall back cleanly"
+        );
+        // Replaying an already-committed & pruned historical BftLogEntry must be idempotently Ok(()).
+        nodes[0]
+            .replay_committed_entry(&earliest_log_entry)
+            .expect("replaying an already-committed pruned entry must succeed idempotently");
+
+        // Verify on-disk FedStorage::compact() succeeds cleanly.
+        let mut disk_store = FedStorage::open(&db_path).unwrap();
+        let _ = disk_store.compact().unwrap();
     }
 }

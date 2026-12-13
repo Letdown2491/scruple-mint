@@ -4,11 +4,11 @@
 //! crash-atomic updates across Merkle tree nodes, nullifier partitions, deposits, melts,
 //! idempotency caches, recovery hints, and Hot/Cold vault UTXOs.
 
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::Path;
 
 use redb::backends::InMemoryBackend;
-use redb::{Database, ReadableTable, TableDefinition, WriteTransaction};
+use redb::{Database, ReadableTable, ReadableTableMetadata, TableDefinition, WriteTransaction};
 use serde::{Deserialize, Serialize};
 
 use scruple_cash_core::{
@@ -18,7 +18,7 @@ use scruple_cash_core::{
     MAX_TREE_LEAVES, ROLLING_ROOT_WINDOW, TREE_DEPTH,
 };
 
-use crate::distributed::{BftLogEntry, BftReplicaState};
+use crate::distributed::{b64_bytes, BftLogEntry, BftReplicaState};
 use crate::error::{FedError, FedResult};
 use crate::l1_tx::{MultisigDescriptor, OutPoint, PartialInput, Transaction};
 use crate::vault::{IsolatedHotSigner, VaultTier, VaultUtxoRecord};
@@ -39,6 +39,10 @@ pub const PENDING_NULLIFIERS_TABLE: TableDefinition<(u32, &[u8]), &str> =
 pub const MELTS_TABLE: TableDefinition<&str, &[u8]> = TableDefinition::new("MELTS_TABLE");
 pub const SWAP_IDEMPOTENCY_TABLE: TableDefinition<&str, &[u8]> =
     TableDefinition::new("SWAP_IDEMPOTENCY_TABLE");
+/// Time-ordered secondary index `(epoch_timestamp, request_id) -> in_tree_id(4B) || nf0(32B)`
+/// enabling `O(expired)` TTL pruning of `SWAP_IDEMPOTENCY_TABLE` without scanning live entries.
+pub const SWAP_IDEMPOTENCY_EXPIRY_TABLE: TableDefinition<(u64, &str), &[u8]> =
+    TableDefinition::new("SWAP_IDEMPOTENCY_EXPIRY_TABLE");
 pub const MELT_IDEMPOTENCY_TABLE: TableDefinition<&str, &[u8]> =
     TableDefinition::new("MELT_IDEMPOTENCY_TABLE");
 pub const RECOVERY_HINTS_TABLE: TableDefinition<(u32, &[u8]), &[u8]> =
@@ -60,6 +64,135 @@ pub const USED_GOV_CERTS_TABLE: TableDefinition<&[u8; 32], u64> =
 const META_KEY_STATE: &str = "federation_state";
 const VAULT_KEY_HOT_SIGNER: &str = "signer:hot";
 const BFT_LOCK_KEY: &str = "lock";
+const IDEMPOTENCY_PTR_PREFIX: &[u8] = b"ptr:";
+
+/// Number of recent `EPOCHS_TABLE` rows retained behind the latest epoch in addition to the
+/// latest finalized quorum header for every active/retired Merkle tree.
+pub const EPOCHS_TABLE_KEEP_TAIL: u64 = 64;
+
+/// Default retention window for `BFT_LOG_TABLE` catch-up entries (7 days). Set to `0` to disable
+/// rolling pruning.
+pub const DEFAULT_BFT_LOG_RETENTION_SECS: u64 = 7 * 86_400;
+
+/// Minimum number of most recent `BFT_LOG_TABLE` epochs always retained regardless of age so
+/// quiet testnets/devnets never prune recent catch-up history.
+pub const DEFAULT_BFT_LOG_MIN_KEEP_EPOCHS: u64 = 1_000;
+
+/// Default retention window for `SWAP_IDEMPOTENCY_TABLE` receipts (14 days) so crashed wallets
+/// running `resume_pending_send` have a generous recovery window while disk remains bounded.
+pub const DEFAULT_SWAP_IDEMPOTENCY_RETENTION_SECS: u64 = 14 * 86_400;
+
+/// Maximum rows deleted per table in a single background storage maintenance pass (bounds write
+/// lock hold time on cheap VPS disks).
+pub const DEFAULT_STORAGE_PRUNE_BATCH_LIMIT: usize = 500;
+
+/// Summary returned by periodic storage retention pruning (`prune_storage_maintenance`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StoragePruneReport {
+    pub epochs_pruned: usize,
+    pub bft_log_pruned: usize,
+    pub swap_idempotency_pruned: usize,
+}
+
+/// Compact internal serde representation for `Vec<GuardianSignature>` in `redb` tables:
+/// serializes ML-DSA-65 signatures as base64 (`{"g": id, "s": "<b64>"}`, ~33% smaller than hex)
+/// while transparently deserializing legacy hex `GuardianSignature` rows on upgrade.
+mod b64_guardian_sigs {
+    use super::*;
+    use serde::{Deserializer, Serializer};
+
+    #[derive(Serialize)]
+    struct CompactSigRef<'a> {
+        g: u8,
+        #[serde(with = "b64_bytes")]
+        s: &'a [u8],
+    }
+
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum CompatSig {
+        Compact {
+            g: u8,
+            #[serde(with = "b64_bytes")]
+            s: Vec<u8>,
+        },
+        Legacy(GuardianSignature),
+    }
+
+    pub fn serialize<S: Serializer>(sigs: &[GuardianSignature], s: S) -> Result<S::Ok, S::Error> {
+        let compact: Vec<CompactSigRef<'_>> = sigs
+            .iter()
+            .map(|gs| CompactSigRef {
+                g: gs.guardian_id,
+                s: gs.signature.as_slice(),
+            })
+            .collect();
+        compact.serialize(s)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(
+        d: D,
+    ) -> Result<Vec<GuardianSignature>, D::Error> {
+        let items = Vec::<CompatSig>::deserialize(d)?;
+        Ok(items
+            .into_iter()
+            .map(|item| match item {
+                CompatSig::Compact { g, s } => GuardianSignature {
+                    guardian_id: g,
+                    signature: s,
+                },
+                CompatSig::Legacy(gs) => gs,
+            })
+            .collect())
+    }
+}
+
+/// Compact on-disk `SwapResponse` encoding using base64 ML-DSA-65 signatures inside `redb`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct CompactSwapResponse {
+    request_id: String,
+    out_tree_id: u32,
+    leaf_indices: Vec<u32>,
+    new_root: Hash32,
+    epoch_id: u64,
+    epoch_timestamp: u64,
+    #[serde(with = "b64_guardian_sigs")]
+    guardian_sigs: Vec<GuardianSignature>,
+}
+
+impl From<&SwapResponse> for CompactSwapResponse {
+    fn from(r: &SwapResponse) -> Self {
+        Self {
+            request_id: r.request_id.clone(),
+            out_tree_id: r.out_tree_id,
+            leaf_indices: r.leaf_indices.clone(),
+            new_root: r.new_root,
+            epoch_id: r.epoch_id,
+            epoch_timestamp: r.epoch_timestamp,
+            guardian_sigs: r.guardian_sigs.clone(),
+        }
+    }
+}
+
+impl From<CompactSwapResponse> for SwapResponse {
+    fn from(c: CompactSwapResponse) -> Self {
+        Self {
+            request_id: c.request_id,
+            out_tree_id: c.out_tree_id,
+            leaf_indices: c.leaf_indices,
+            new_root: c.new_root,
+            epoch_id: c.epoch_id,
+            epoch_timestamp: c.epoch_timestamp,
+            guardian_sigs: c.guardian_sigs,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct CompactStoredSwapIdempotency {
+    request_hash: Hash32,
+    response: CompactSwapResponse,
+}
 
 /// Persisted global federation counters, active tree pointer, consensus clock, and solvency state.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -91,6 +224,7 @@ pub struct StoredEpochHeader {
     pub tree_id: u32,
     pub leaf_count: u32,
     pub anchor_root: Hash32,
+    #[serde(with = "b64_guardian_sigs")]
     pub guardian_sigs: Vec<GuardianSignature>,
 }
 
@@ -453,6 +587,9 @@ impl FedStorage {
                 .open_table(SWAP_IDEMPOTENCY_TABLE)
                 .map_err(|e| FedError::Storage(e.to_string()))?;
             let _ = wtx
+                .open_table(SWAP_IDEMPOTENCY_EXPIRY_TABLE)
+                .map_err(|e| FedError::Storage(e.to_string()))?;
+            let _ = wtx
                 .open_table(MELT_IDEMPOTENCY_TABLE)
                 .map_err(|e| FedError::Storage(e.to_string()))?;
             let _ = wtx
@@ -485,6 +622,49 @@ impl FedStorage {
         self.db
             .begin_write()
             .map_err(|e| FedError::Storage(e.to_string()))
+    }
+
+    /// Compact the underlying `redb` database file in place to return freed pages to the OS.
+    pub fn compact(&mut self) -> FedResult<bool> {
+        self.db
+            .compact()
+            .map_err(|e| FedError::Storage(e.to_string()))
+    }
+
+    /// Count currently stored rows in `EPOCHS_TABLE`.
+    pub fn epoch_count(&self) -> FedResult<usize> {
+        let rtx = self
+            .db
+            .begin_read()
+            .map_err(|e| FedError::Storage(e.to_string()))?;
+        let tbl = rtx
+            .open_table(EPOCHS_TABLE)
+            .map_err(|e| FedError::Storage(e.to_string()))?;
+        Ok(tbl.len().map_err(|e| FedError::Storage(e.to_string()))? as usize)
+    }
+
+    /// Count currently stored rows in `BFT_LOG_TABLE`.
+    pub fn bft_log_count(&self) -> FedResult<usize> {
+        let rtx = self
+            .db
+            .begin_read()
+            .map_err(|e| FedError::Storage(e.to_string()))?;
+        let tbl = rtx
+            .open_table(BFT_LOG_TABLE)
+            .map_err(|e| FedError::Storage(e.to_string()))?;
+        Ok(tbl.len().map_err(|e| FedError::Storage(e.to_string()))? as usize)
+    }
+
+    /// Count currently stored rows in `SWAP_IDEMPOTENCY_TABLE`.
+    pub fn swap_idempotency_count(&self) -> FedResult<usize> {
+        let rtx = self
+            .db
+            .begin_read()
+            .map_err(|e| FedError::Storage(e.to_string()))?;
+        let tbl = rtx
+            .open_table(SWAP_IDEMPOTENCY_TABLE)
+            .map_err(|e| FedError::Storage(e.to_string()))?;
+        Ok(tbl.len().map_err(|e| FedError::Storage(e.to_string()))? as usize)
     }
 
     // --- Federation metadata ---
@@ -584,6 +764,105 @@ impl FedStorage {
             }
         }
         Ok(None)
+    }
+
+    /// Prune superseded `EPOCHS_TABLE` rows inside `wtx`, keeping:
+    /// - all epochs within `latest_epoch_id.saturating_sub(keep_tail)..=latest_epoch_id`, AND
+    /// - the highest-epoch finalized quorum header (`guardian_sigs.len() >= min_quorum_sigs`,
+    ///   falling back to the highest header if none reached `min_quorum_sigs`) for every
+    ///   non-pruned (`Active | Retired`) Merkle tree.
+    pub fn prune_superseded_epochs_in_wtx(
+        wtx: &WriteTransaction,
+        latest_epoch_id: u64,
+        min_quorum_sigs: usize,
+        keep_tail: u64,
+    ) -> FedResult<usize> {
+        let min_tail_epoch = latest_epoch_id.saturating_sub(keep_tail);
+
+        // Identify all non-pruned trees whose latest quorum epoch header must remain queryable.
+        let mut live_trees = BTreeSet::new();
+        {
+            let tree_tbl = wtx
+                .open_table(MERKLE_TREE_META_TABLE)
+                .map_err(|e| FedError::Storage(e.to_string()))?;
+            for item in tree_tbl
+                .iter()
+                .map_err(|e| FedError::Storage(e.to_string()))?
+            {
+                let (k, val) = item.map_err(|e| FedError::Storage(e.to_string()))?;
+                let meta: StoredTreeMeta = serde_json::from_slice(val.value())
+                    .map_err(|e| FedError::Storage(format!("decode tree meta: {e}")))?;
+                if meta.state != TreeState::Pruned {
+                    live_trees.insert(k.value());
+                }
+            }
+        }
+
+        let mut keep_ids: BTreeSet<u64> = BTreeSet::new();
+        let mut best_quorum_for_tree: BTreeMap<u32, u64> = BTreeMap::new();
+        let mut best_any_for_tree: BTreeMap<u32, u64> = BTreeMap::new();
+        let mut candidate_old_ids: Vec<u64> = Vec::new();
+
+        {
+            let tbl = wtx
+                .open_table(EPOCHS_TABLE)
+                .map_err(|e| FedError::Storage(e.to_string()))?;
+            let total_rows = tbl.len().map_err(|e| FedError::Storage(e.to_string()))?;
+            if total_rows
+                <= keep_tail
+                    .saturating_add(live_trees.len() as u64)
+                    .saturating_add(2)
+            {
+                return Ok(0);
+            }
+            for item in tbl
+                .iter()
+                .map_err(|e| FedError::Storage(e.to_string()))?
+                .rev()
+            {
+                let (k, val) = item.map_err(|e| FedError::Storage(e.to_string()))?;
+                let eid = k.value();
+                let hdr: StoredEpochHeader = serde_json::from_slice(val.value())
+                    .map_err(|e| FedError::Storage(format!("decode epoch: {e}")))?;
+                if live_trees.contains(&hdr.tree_id) {
+                    best_any_for_tree.entry(hdr.tree_id).or_insert(eid);
+                    if hdr.guardian_sigs.len() >= min_quorum_sigs {
+                        best_quorum_for_tree.entry(hdr.tree_id).or_insert(eid);
+                    }
+                }
+                if eid >= min_tail_epoch {
+                    keep_ids.insert(eid);
+                } else {
+                    candidate_old_ids.push(eid);
+                }
+            }
+        }
+
+        for tree_id in &live_trees {
+            if let Some(&eid) = best_quorum_for_tree
+                .get(tree_id)
+                .or_else(|| best_any_for_tree.get(tree_id))
+            {
+                keep_ids.insert(eid);
+            }
+        }
+
+        let to_remove: Vec<u64> = candidate_old_ids
+            .into_iter()
+            .filter(|eid| !keep_ids.contains(eid))
+            .collect();
+        if to_remove.is_empty() {
+            return Ok(0);
+        }
+
+        let mut tbl = wtx
+            .open_table(EPOCHS_TABLE)
+            .map_err(|e| FedError::Storage(e.to_string()))?;
+        for eid in &to_remove {
+            tbl.remove(*eid)
+                .map_err(|e| FedError::Storage(e.to_string()))?;
+        }
+        Ok(to_remove.len())
     }
 
     // --- Distributed BFT Log (`BFT_LOG_TABLE`) & Safety Lock (`BFT_LOCK_TABLE`) ---
@@ -721,7 +1000,12 @@ impl FedStorage {
             if out.len() >= max_entries {
                 break;
             }
-            let (_, val) = item.map_err(|e| FedError::Storage(e.to_string()))?;
+            let (key, val) = item.map_err(|e| FedError::Storage(e.to_string()))?;
+            if out.is_empty() && from_seq >= 1 && key.value() != from_seq {
+                // `from_seq` was pruned on this replica (first available entry is higher).
+                // Return an empty page so lagging peers cleanly fall back to another peer.
+                return Ok(Vec::new());
+            }
             let entry_len = val.value().len().saturating_add(1); // comma separator
             if !out.is_empty() && total_bytes.saturating_add(entry_len) > max_bytes {
                 break;
@@ -732,6 +1016,70 @@ impl FedStorage {
             out.push(entry);
         }
         Ok(out)
+    }
+
+    /// Prune committed `BFT_LOG_TABLE` entries whose `proposal.epoch_timestamp <= cutoff_ts`,
+    /// always preserving at least the most recent `min_keep_epochs` committed epochs.
+    ///
+    /// Runs in `O(expired)` time because `BFT_LOG_TABLE` is ordered by monotonic `epoch_seq`
+    /// and the BFT consensus clock (`proposal.epoch_timestamp`) is monotonically non-decreasing.
+    pub fn prune_bft_log_older_than(
+        &self,
+        current_epoch_seq: u64,
+        cutoff_ts: u64,
+        min_keep_epochs: u64,
+        max_delete: usize,
+    ) -> FedResult<usize> {
+        if max_delete == 0 {
+            return Ok(0);
+        }
+        let max_prune_seq = current_epoch_seq.saturating_sub(min_keep_epochs);
+        if max_prune_seq == 0 {
+            return Ok(0);
+        }
+
+        let mut to_delete: Vec<u64> = Vec::new();
+        {
+            let rtx = self
+                .db
+                .begin_read()
+                .map_err(|e| FedError::Storage(e.to_string()))?;
+            let tbl = rtx
+                .open_table(BFT_LOG_TABLE)
+                .map_err(|e| FedError::Storage(e.to_string()))?;
+            for item in tbl
+                .range(1u64..=max_prune_seq)
+                .map_err(|e| FedError::Storage(e.to_string()))?
+            {
+                if to_delete.len() >= max_delete {
+                    break;
+                }
+                let (k, val) = item.map_err(|e| FedError::Storage(e.to_string()))?;
+                let entry: BftLogEntry = serde_json::from_slice(val.value())
+                    .map_err(|e| FedError::Storage(format!("decode bft log entry: {e}")))?;
+                if entry.proposal.epoch_timestamp > cutoff_ts {
+                    break;
+                }
+                to_delete.push(k.value());
+            }
+        }
+
+        if to_delete.is_empty() {
+            return Ok(0);
+        }
+
+        let wtx = self.begin_write()?;
+        {
+            let mut tbl = wtx
+                .open_table(BFT_LOG_TABLE)
+                .map_err(|e| FedError::Storage(e.to_string()))?;
+            for seq in &to_delete {
+                tbl.remove(*seq)
+                    .map_err(|e| FedError::Storage(e.to_string()))?;
+            }
+        }
+        wtx.commit().map_err(|e| FedError::Storage(e.to_string()))?;
+        Ok(to_delete.len())
     }
 
     // --- Merkle trees (sparse ACID depth-28 trees) ---
@@ -1560,6 +1908,37 @@ impl FedStorage {
         format!("nf:{in_tree_id}:{}", hex::encode(nf0))
     }
 
+    fn encode_swap_idempotency(entry: &StoredSwapIdempotency) -> FedResult<Vec<u8>> {
+        let compact = CompactStoredSwapIdempotency {
+            request_hash: entry.request_hash,
+            response: CompactSwapResponse::from(&entry.response),
+        };
+        serde_json::to_vec(&compact)
+            .map_err(|e| FedError::Storage(format!("encode swap idempotency: {e}")))
+    }
+
+    fn decode_swap_idempotency(bytes: &[u8]) -> FedResult<StoredSwapIdempotency> {
+        let compact: CompactStoredSwapIdempotency = serde_json::from_slice(bytes)
+            .map_err(|e| FedError::Storage(format!("decode swap idempotency: {e}")))?;
+        Ok(StoredSwapIdempotency {
+            request_hash: compact.request_hash,
+            response: compact.response.into(),
+        })
+    }
+
+    fn encode_idempotency_ptr(request_id: &str) -> Vec<u8> {
+        let mut buf = Vec::with_capacity(IDEMPOTENCY_PTR_PREFIX.len() + request_id.len());
+        buf.extend_from_slice(IDEMPOTENCY_PTR_PREFIX);
+        buf.extend_from_slice(request_id.as_bytes());
+        buf
+    }
+
+    fn decode_idempotency_ptr(bytes: &[u8]) -> Option<&str> {
+        bytes
+            .strip_prefix(IDEMPOTENCY_PTR_PREFIX)
+            .and_then(|rest| std::str::from_utf8(rest).ok())
+    }
+
     pub fn load_swap_idempotency_in_wtx(
         wtx: &WriteTransaction,
         request_id: &str,
@@ -1569,18 +1948,27 @@ impl FedStorage {
         let tbl = wtx
             .open_table(SWAP_IDEMPOTENCY_TABLE)
             .map_err(|e| FedError::Storage(e.to_string()))?;
-        for key in [
-            Self::swap_req_key(request_id),
-            Self::swap_nf_key(in_tree_id, nf0),
-        ] {
-            if let Some(guard) = tbl
-                .get(key.as_str())
-                .map_err(|e| FedError::Storage(e.to_string()))?
-            {
-                let entry: StoredSwapIdempotency = serde_json::from_slice(guard.value())
-                    .map_err(|e| FedError::Storage(format!("decode swap idempotency: {e}")))?;
-                return Ok(Some(entry));
+        if let Some(guard) = tbl
+            .get(Self::swap_req_key(request_id).as_str())
+            .map_err(|e| FedError::Storage(e.to_string()))?
+        {
+            return Ok(Some(Self::decode_swap_idempotency(guard.value())?));
+        }
+        if let Some(guard) = tbl
+            .get(Self::swap_nf_key(in_tree_id, nf0).as_str())
+            .map_err(|e| FedError::Storage(e.to_string()))?
+        {
+            if let Some(target_req_id) = Self::decode_idempotency_ptr(guard.value()) {
+                let target_key = Self::swap_req_key(target_req_id);
+                if let Some(target_guard) = tbl
+                    .get(target_key.as_str())
+                    .map_err(|e| FedError::Storage(e.to_string()))?
+                {
+                    return Ok(Some(Self::decode_swap_idempotency(target_guard.value())?));
+                }
+                return Ok(None);
             }
+            return Ok(Some(Self::decode_swap_idempotency(guard.value())?));
         }
         Ok(None)
     }
@@ -1598,18 +1986,27 @@ impl FedStorage {
         let tbl = rtx
             .open_table(SWAP_IDEMPOTENCY_TABLE)
             .map_err(|e| FedError::Storage(e.to_string()))?;
-        for key in [
-            Self::swap_req_key(request_id),
-            Self::swap_nf_key(in_tree_id, nf0),
-        ] {
-            if let Some(guard) = tbl
-                .get(key.as_str())
-                .map_err(|e| FedError::Storage(e.to_string()))?
-            {
-                let entry: StoredSwapIdempotency = serde_json::from_slice(guard.value())
-                    .map_err(|e| FedError::Storage(format!("decode swap idempotency: {e}")))?;
-                return Ok(Some(entry));
+        if let Some(guard) = tbl
+            .get(Self::swap_req_key(request_id).as_str())
+            .map_err(|e| FedError::Storage(e.to_string()))?
+        {
+            return Ok(Some(Self::decode_swap_idempotency(guard.value())?));
+        }
+        if let Some(guard) = tbl
+            .get(Self::swap_nf_key(in_tree_id, nf0).as_str())
+            .map_err(|e| FedError::Storage(e.to_string()))?
+        {
+            if let Some(target_req_id) = Self::decode_idempotency_ptr(guard.value()) {
+                let target_key = Self::swap_req_key(target_req_id);
+                if let Some(target_guard) = tbl
+                    .get(target_key.as_str())
+                    .map_err(|e| FedError::Storage(e.to_string()))?
+                {
+                    return Ok(Some(Self::decode_swap_idempotency(target_guard.value())?));
+                }
+                return Ok(None);
             }
+            return Ok(Some(Self::decode_swap_idempotency(guard.value())?));
         }
         Ok(None)
     }
@@ -1621,19 +2018,111 @@ impl FedStorage {
         nf0: &Hash32,
         entry: &StoredSwapIdempotency,
     ) -> FedResult<()> {
-        let bytes = serde_json::to_vec(entry)
-            .map_err(|e| FedError::Storage(format!("encode swap idempotency: {e}")))?;
-        let mut tbl = wtx
-            .open_table(SWAP_IDEMPOTENCY_TABLE)
-            .map_err(|e| FedError::Storage(e.to_string()))?;
-        tbl.insert(Self::swap_req_key(request_id).as_str(), bytes.as_slice())
-            .map_err(|e| FedError::Storage(e.to_string()))?;
-        tbl.insert(
-            Self::swap_nf_key(in_tree_id, nf0).as_str(),
-            bytes.as_slice(),
-        )
-        .map_err(|e| FedError::Storage(e.to_string()))?;
+        let bytes = Self::encode_swap_idempotency(entry)?;
+        let ptr = Self::encode_idempotency_ptr(request_id);
+        {
+            let mut tbl = wtx
+                .open_table(SWAP_IDEMPOTENCY_TABLE)
+                .map_err(|e| FedError::Storage(e.to_string()))?;
+            tbl.insert(Self::swap_req_key(request_id).as_str(), bytes.as_slice())
+                .map_err(|e| FedError::Storage(e.to_string()))?;
+            // Store only a compact `ptr:<request_id>` under the secondary nullifier key instead
+            // of duplicating the full SwapResponse + ML-DSA-65 signatures twice on disk.
+            tbl.insert(Self::swap_nf_key(in_tree_id, nf0).as_str(), ptr.as_slice())
+                .map_err(|e| FedError::Storage(e.to_string()))?;
+        }
+        {
+            let mut exp_val = [0u8; 36];
+            exp_val[..4].copy_from_slice(&in_tree_id.to_le_bytes());
+            exp_val[4..].copy_from_slice(nf0);
+            let mut exp_tbl = wtx
+                .open_table(SWAP_IDEMPOTENCY_EXPIRY_TABLE)
+                .map_err(|e| FedError::Storage(e.to_string()))?;
+            exp_tbl
+                .insert((entry.response.epoch_timestamp, request_id), &exp_val[..])
+                .map_err(|e| FedError::Storage(e.to_string()))?;
+        }
         Ok(())
+    }
+
+    /// Prune expired `SWAP_IDEMPOTENCY_TABLE` entries whose `epoch_timestamp <= cutoff_ts` in
+    /// `O(expired)` time via `SWAP_IDEMPOTENCY_EXPIRY_TABLE`, deleting each `req:<id>`, its
+    /// `nf:<tree>:<nf0>` pointer (when still pointing to `<id>`), and its expiry index row.
+    pub fn prune_swap_idempotency_older_than(
+        &self,
+        cutoff_ts: u64,
+        max_delete: usize,
+    ) -> FedResult<usize> {
+        if max_delete == 0 {
+            return Ok(0);
+        }
+        let mut expired: Vec<(u64, String, u32, Hash32)> = Vec::new();
+        {
+            let rtx = self
+                .db
+                .begin_read()
+                .map_err(|e| FedError::Storage(e.to_string()))?;
+            let exp_tbl = rtx
+                .open_table(SWAP_IDEMPOTENCY_EXPIRY_TABLE)
+                .map_err(|e| FedError::Storage(e.to_string()))?;
+            for item in exp_tbl
+                .range((0u64, "")..=(cutoff_ts, "\u{10ffff}"))
+                .map_err(|e| FedError::Storage(e.to_string()))?
+            {
+                if expired.len() >= max_delete {
+                    break;
+                }
+                let (k, val) = item.map_err(|e| FedError::Storage(e.to_string()))?;
+                let (ts, req_id) = k.value();
+                if ts > cutoff_ts {
+                    break;
+                }
+                let raw = val.value();
+                if raw.len() == 36 {
+                    let in_tree_id = u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]);
+                    let mut nf0 = [0u8; 32];
+                    nf0.copy_from_slice(&raw[4..36]);
+                    expired.push((ts, req_id.to_string(), in_tree_id, nf0));
+                }
+            }
+        }
+
+        if expired.is_empty() {
+            return Ok(0);
+        }
+
+        let wtx = self.begin_write()?;
+        {
+            let mut tbl = wtx
+                .open_table(SWAP_IDEMPOTENCY_TABLE)
+                .map_err(|e| FedError::Storage(e.to_string()))?;
+            let mut exp_tbl = wtx
+                .open_table(SWAP_IDEMPOTENCY_EXPIRY_TABLE)
+                .map_err(|e| FedError::Storage(e.to_string()))?;
+            for (ts, req_id, in_tree_id, nf0) in &expired {
+                tbl.remove(Self::swap_req_key(req_id).as_str())
+                    .map_err(|e| FedError::Storage(e.to_string()))?;
+                let nf_key = Self::swap_nf_key(*in_tree_id, nf0);
+                let remove_nf = tbl
+                    .get(nf_key.as_str())
+                    .map_err(|e| FedError::Storage(e.to_string()))?
+                    .map(|g| {
+                        Self::decode_idempotency_ptr(g.value())
+                            .map(|ptr_id| ptr_id == req_id.as_str())
+                            .unwrap_or(true)
+                    })
+                    .unwrap_or(false);
+                if remove_nf {
+                    tbl.remove(nf_key.as_str())
+                        .map_err(|e| FedError::Storage(e.to_string()))?;
+                }
+                exp_tbl
+                    .remove((*ts, req_id.as_str()))
+                    .map_err(|e| FedError::Storage(e.to_string()))?;
+            }
+        }
+        wtx.commit().map_err(|e| FedError::Storage(e.to_string()))?;
+        Ok(expired.len())
     }
 
     pub fn load_melt_idempotency(
@@ -1649,18 +2138,33 @@ impl FedStorage {
         let tbl = rtx
             .open_table(MELT_IDEMPOTENCY_TABLE)
             .map_err(|e| FedError::Storage(e.to_string()))?;
-        for key in [
-            Self::swap_req_key(request_id),
-            Self::swap_nf_key(in_tree_id, nf0),
-        ] {
-            if let Some(guard) = tbl
-                .get(key.as_str())
-                .map_err(|e| FedError::Storage(e.to_string()))?
-            {
-                let entry: StoredMeltIdempotency = serde_json::from_slice(guard.value())
-                    .map_err(|e| FedError::Storage(format!("decode melt idempotency: {e}")))?;
-                return Ok(Some(entry));
+        if let Some(guard) = tbl
+            .get(Self::swap_req_key(request_id).as_str())
+            .map_err(|e| FedError::Storage(e.to_string()))?
+        {
+            let entry: StoredMeltIdempotency = serde_json::from_slice(guard.value())
+                .map_err(|e| FedError::Storage(format!("decode melt idempotency: {e}")))?;
+            return Ok(Some(entry));
+        }
+        if let Some(guard) = tbl
+            .get(Self::swap_nf_key(in_tree_id, nf0).as_str())
+            .map_err(|e| FedError::Storage(e.to_string()))?
+        {
+            if let Some(target_req_id) = Self::decode_idempotency_ptr(guard.value()) {
+                let target_key = Self::swap_req_key(target_req_id);
+                if let Some(target_guard) = tbl
+                    .get(target_key.as_str())
+                    .map_err(|e| FedError::Storage(e.to_string()))?
+                {
+                    let entry: StoredMeltIdempotency = serde_json::from_slice(target_guard.value())
+                        .map_err(|e| FedError::Storage(format!("decode melt idempotency: {e}")))?;
+                    return Ok(Some(entry));
+                }
+                return Ok(None);
             }
+            let entry: StoredMeltIdempotency = serde_json::from_slice(guard.value())
+                .map_err(|e| FedError::Storage(format!("decode melt idempotency: {e}")))?;
+            return Ok(Some(entry));
         }
         Ok(None)
     }
@@ -1674,16 +2178,14 @@ impl FedStorage {
     ) -> FedResult<()> {
         let bytes = serde_json::to_vec(entry)
             .map_err(|e| FedError::Storage(format!("encode melt idempotency: {e}")))?;
+        let ptr = Self::encode_idempotency_ptr(request_id);
         let mut tbl = wtx
             .open_table(MELT_IDEMPOTENCY_TABLE)
             .map_err(|e| FedError::Storage(e.to_string()))?;
         tbl.insert(Self::swap_req_key(request_id).as_str(), bytes.as_slice())
             .map_err(|e| FedError::Storage(e.to_string()))?;
-        tbl.insert(
-            Self::swap_nf_key(in_tree_id, nf0).as_str(),
-            bytes.as_slice(),
-        )
-        .map_err(|e| FedError::Storage(e.to_string()))?;
+        tbl.insert(Self::swap_nf_key(in_tree_id, nf0).as_str(), ptr.as_slice())
+            .map_err(|e| FedError::Storage(e.to_string()))?;
         Ok(())
     }
 

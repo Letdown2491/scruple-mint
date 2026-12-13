@@ -20,11 +20,12 @@ use scruple_mint_api::{
     serve_listener, spawn_background_tasks, spawn_distributed_background_tasks, ApiConfig,
     ApiState, AssembleFederationParams, BackgroundTaskConfig, DistributedBftDriver,
     InitFederationParams, InitGuardianParams, IpCidr, PolicyOverrides, DEFAULT_EXPLORER_BASE_URL,
-    FEDERATION_CONFIG_FILE,
+    FEDERATION_CONFIG_FILE, STATE_DB_FILE,
 };
 use scruple_mint_fed::{
-    HttpScrupleL1Rpc, RpcCookieSource, ScrupleCashZkVerifier, DEFAULT_COLD_HD_COUNT,
-    DEFAULT_HOT_HD_COUNT,
+    FedStorage, HttpScrupleL1Rpc, RpcCookieSource, ScrupleCashZkVerifier,
+    DEFAULT_BFT_LOG_MIN_KEEP_EPOCHS, DEFAULT_BFT_LOG_RETENTION_SECS, DEFAULT_COLD_HD_COUNT,
+    DEFAULT_HOT_HD_COUNT, DEFAULT_SWAP_IDEMPOTENCY_RETENTION_SECS,
 };
 
 const DEFAULT_HOT_CAP_GRAINS: u64 = 50_000_000_000;
@@ -220,6 +221,29 @@ enum Commands {
         /// when `--peer-bind` is omitted (not recommended; prefer a private WireGuard `--peer-bind`).
         #[arg(long, default_value_t = false)]
         allow_public_peer_routes: bool,
+        /// Rolling retention window in seconds for `BFT_LOG_TABLE` catch-up entries (default 7 days;
+        /// pass `0` to disable BFT log pruning).
+        #[arg(long, default_value_t = DEFAULT_BFT_LOG_RETENTION_SECS)]
+        bft_log_retention_secs: u64,
+        /// Minimum number of most-recent `BFT_LOG_TABLE` epochs always retained regardless of age.
+        #[arg(long, default_value_t = DEFAULT_BFT_LOG_MIN_KEEP_EPOCHS)]
+        bft_log_min_keep_epochs: u64,
+        /// Retention window in seconds for `SWAP_IDEMPOTENCY_TABLE` receipts (default 14 days;
+        /// pass `0` to disable idempotency pruning).
+        #[arg(long, default_value_t = DEFAULT_SWAP_IDEMPOTENCY_RETENTION_SECS)]
+        swap_idempotency_retention_secs: u64,
+    },
+    /// Run offline storage retention pruning and compact `federation.redb` to reclaim freed disk pages.
+    CompactDb {
+        /// Rolling retention window in seconds for `BFT_LOG_TABLE` (`0` to skip BFT log pruning).
+        #[arg(long, default_value_t = DEFAULT_BFT_LOG_RETENTION_SECS)]
+        bft_log_retention_secs: u64,
+        /// Minimum most-recent `BFT_LOG_TABLE` epochs always retained.
+        #[arg(long, default_value_t = DEFAULT_BFT_LOG_MIN_KEEP_EPOCHS)]
+        bft_log_min_keep_epochs: u64,
+        /// Retention window in seconds for `SWAP_IDEMPOTENCY_TABLE` (`0` to skip idempotency pruning).
+        #[arg(long, default_value_t = DEFAULT_SWAP_IDEMPOTENCY_RETENTION_SECS)]
+        swap_idempotency_retention_secs: u64,
     },
     /// Print local federation info and solvency snapshot from --data-dir.
     Status,
@@ -452,9 +476,16 @@ async fn run(cli: Cli) -> Result<(), String> {
                 .map_err(|e| e.to_string())?;
             let info = engine.info().map_err(|e| e.to_string())?;
             let solvency = engine.solvency_snapshot().map_err(|e| e.to_string())?;
+            let (epoch_rows, bft_log_rows, swap_idempotency_rows) =
+                engine.storage_table_counts().map_err(|e| e.to_string())?;
             let payload = serde_json::json!({
                 "info": info,
                 "solvency": solvency,
+                "storage": {
+                    "epoch_rows": epoch_rows,
+                    "bft_log_rows": bft_log_rows,
+                    "swap_idempotency_rows": swap_idempotency_rows,
+                },
             });
             println!(
                 "{}",
@@ -581,6 +612,50 @@ async fn run(cli: Cli) -> Result<(), String> {
             );
             Ok(())
         }
+        Commands::CompactDb {
+            bft_log_retention_secs,
+            bft_log_min_keep_epochs,
+            swap_idempotency_retention_secs,
+        } => {
+            let db_path = cli.data_dir.join(STATE_DB_FILE);
+            if !db_path.exists() {
+                return Err(format!("database file not found at {}", db_path.display()));
+            }
+            let bytes_before = fs::metadata(&db_path).map(|m| m.len()).unwrap_or(0);
+            let prune_report = {
+                let rpc = HttpScrupleL1Rpc::with_cookie_source(rpc_url, rpc_cookie);
+                let loaded = load_federation_auto(&cli.data_dir, rpc, Some(network), None)
+                    .map_err(|e| e.to_string())?;
+                loaded
+                    .engine
+                    .prune_storage_maintenance(
+                        *bft_log_retention_secs,
+                        *bft_log_min_keep_epochs,
+                        *swap_idempotency_retention_secs,
+                        usize::MAX,
+                    )
+                    .map_err(|e| e.to_string())?
+            };
+            let compacted = {
+                let mut store = FedStorage::open(&db_path).map_err(|e| e.to_string())?;
+                store.compact().map_err(|e| e.to_string())?
+            };
+            let bytes_after = fs::metadata(&db_path).map(|m| m.len()).unwrap_or(0);
+            let out = serde_json::json!({
+                "db_path": db_path.display().to_string(),
+                "epochs_pruned": prune_report.epochs_pruned,
+                "bft_log_pruned": prune_report.bft_log_pruned,
+                "swap_idempotency_pruned": prune_report.swap_idempotency_pruned,
+                "compacted": compacted,
+                "bytes_before": bytes_before,
+                "bytes_after": bytes_after,
+            });
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&out).map_err(|e| e.to_string())?
+            );
+            Ok(())
+        }
         Commands::Serve {
             l1_sync_interval_secs,
             melt_batch_interval_secs,
@@ -592,6 +667,9 @@ async fn run(cli: Cli) -> Result<(), String> {
             explorer_url,
             peer_bind,
             allow_public_peer_routes,
+            bft_log_retention_secs,
+            bft_log_min_keep_epochs,
+            swap_idempotency_retention_secs,
         } => {
             if *auto_init && !cli.data_dir.join(FEDERATION_CONFIG_FILE).exists() {
                 let (threshold, guardians_total) =
@@ -669,6 +747,10 @@ async fn run(cli: Cli) -> Result<(), String> {
             let bg_cfg = BackgroundTaskConfig {
                 l1_sync_interval: Duration::from_secs(*l1_sync_interval_secs),
                 melt_batch_interval: Duration::from_secs(*melt_batch_interval_secs),
+                bft_log_retention_secs: *bft_log_retention_secs,
+                bft_log_min_keep_epochs: *bft_log_min_keep_epochs,
+                swap_idempotency_retention_secs: *swap_idempotency_retention_secs,
+                ..BackgroundTaskConfig::default()
             };
 
             let (router, peer_task, bg) = if loaded.distributed {

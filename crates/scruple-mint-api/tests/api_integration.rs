@@ -556,6 +556,7 @@ async fn per_ip_rate_limiting_returns_429_and_background_sync_marks_paid() {
         BackgroundTaskConfig {
             l1_sync_interval: Duration::from_millis(50),
             melt_batch_interval: Duration::from_millis(50),
+            ..BackgroundTaskConfig::default()
         },
         bg_rx,
     );
@@ -640,6 +641,7 @@ async fn background_l1_sync_advances_consensus_clock_monotonically() {
         BackgroundTaskConfig {
             l1_sync_interval: Duration::from_millis(50),
             melt_batch_interval: Duration::from_secs(60),
+            ..BackgroundTaskConfig::default()
         },
         bg_rx,
     );

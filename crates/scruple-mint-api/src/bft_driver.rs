@@ -14,7 +14,7 @@
 //!   partial SQIsign sweep -> `RefundMeltBatch`, C3);
 //! - Epoch-bound BFT median consensus clock advancement (`GET /internal/v1/bft/clock-sample`, C4).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -30,13 +30,13 @@ use scruple_cash_core::{
     GuardianSignature, Hash32, MeltQuoteRequest, MintQuote, MintQuoteRequest, MintQuoteState,
 };
 use scruple_mint_fed::{
-    bft_msg_digest, clock_sample_digest, verify_view_change_quorum, BftAction, BftActionOutcome,
-    BftLogEntry, BftProposal, CommitQc, CommitVote, ConsensusClock, DepositObservation,
-    FastConfReorgObservation, FedError, FedResult, FederationEngine, GovernanceActionKind,
-    GovernanceCert, GuardianQuorum, MeltBatchState, MeltPartialSig, PreCommitQc, PreCommitRequest,
-    PreCommitVote, PrepareQc, PrepareVote, ScrupleL1Rpc, StarkVerifier, StoredMeltBatch,
-    Transaction, TxConfirmObservation, VerifiedHighQc, ViewChangeMsg,
-    DEFAULT_MAX_DEPOSIT_OBS_PER_POLL, MAX_VIEW_JUMP,
+    b64_bytes, bft_msg_digest, clock_sample_digest, verify_view_change_quorum, BftAction,
+    BftActionOutcome, BftLogEntry, BftProposal, CommitQc, CommitVote, ConsensusClock,
+    DepositObservation, FastConfReorgObservation, FedError, FedResult, FederationEngine,
+    GovernanceActionKind, GovernanceCert, GuardianQuorum, MeltBatchState, MeltPartialSig,
+    PreCommitQc, PreCommitRequest, PreCommitVote, PrepareQc, PrepareVote, ScrupleL1Rpc,
+    StarkVerifier, StoredMeltBatch, Transaction, TxConfirmObservation, VerifiedHighQc,
+    ViewChangeMsg, DEFAULT_MAX_DEPOSIT_OBS_PER_POLL, MAX_VIEW_JUMP,
 };
 
 use crate::error::{codes, ErrorBody};
@@ -60,6 +60,10 @@ pub const PEER_REPLAY_WINDOW_SECS: u64 = 60;
 
 /// Maximum tracked replay nonces in memory (bounded against memory DoS).
 const MAX_REPLAY_CACHE_ENTRIES: usize = 16_384;
+
+/// Maximum validated Phase-1 `BftProposal`s cached in memory per guardian so Phases 2 & 3
+/// (`PreCommit` and `Commit`) can omit re-transmitting the 60 KB STARK proof over the peer mesh.
+const MAX_CACHED_PROPOSALS: usize = 64;
 
 /// Default peer TCP connect timeout (fast failure on offline/blackholed hosts, M4).
 pub const DEFAULT_PEER_CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
@@ -237,6 +241,7 @@ pub struct ForwardActionRequest {
     #[serde(default)]
     pub view_change_msgs: Vec<ViewChangeMsg>,
     pub action: BftAction,
+    #[serde(with = "b64_bytes")]
     pub sig: Vec<u8>,
 }
 
@@ -260,11 +265,13 @@ impl ForwardActionRequest {
     }
 }
 
-/// Phase-3 Commit request carrying the leader's `BftProposal`, verified Phase-1 `PrepareQc`,
+/// Phase-3 Commit request carrying an optional `BftProposal` (omitted when the target peer
+/// already received and cached the proposal in Phase 1/2), verified Phase-1 `PrepareQc`,
 /// and verified Phase-2 `PreCommitQc` proving `>= M` guardians durably locked in `redb` (C1).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CommitRequest {
-    pub proposal: BftProposal,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proposal: Option<BftProposal>,
     pub prepare_qc: PrepareQc,
     pub pre_commit_qc: PreCommitQc,
 }
@@ -287,6 +294,7 @@ pub struct TxObsRequest {
     pub timestamp_unix: u64,
     pub nonce: [u8; 16],
     pub txids: Vec<Hash32>,
+    #[serde(with = "b64_bytes")]
     pub sig: Vec<u8>,
 }
 
@@ -321,6 +329,7 @@ pub struct MeltSigRequest {
     /// When `true`, requests `sign_local_anti_zombie_sweep(&batch_id)` instead of `sign_local_melt_batch`.
     #[serde(default)]
     pub is_anti_zombie: bool,
+    #[serde(with = "b64_bytes")]
     pub sig: Vec<u8>,
 }
 
@@ -348,6 +357,7 @@ pub struct ClockSampleResponse {
     pub epoch_seq: u64,
     pub guardian_id: u8,
     pub timestamp_unix: u64,
+    #[serde(with = "b64_bytes")]
     pub sig: Vec<u8>,
 }
 
@@ -424,6 +434,32 @@ impl Default for LeaderProgressState {
     }
 }
 
+/// Bounded FIFO cache of recent Phase-1 verified `BftProposal`s keyed by `proposal_hash`.
+#[derive(Debug, Default)]
+struct ProposalCache {
+    entries: VecDeque<(Hash32, BftProposal)>,
+}
+
+impl ProposalCache {
+    fn insert(&mut self, hash: Hash32, proposal: BftProposal) {
+        if self.entries.iter().any(|(h, _)| h == &hash) {
+            return;
+        }
+        if self.entries.len() >= MAX_CACHED_PROPOSALS {
+            self.entries.pop_front();
+        }
+        self.entries.push_back((hash, proposal));
+    }
+
+    fn get(&self, hash: &Hash32) -> Option<BftProposal> {
+        self.entries
+            .iter()
+            .rev()
+            .find(|(h, _)| h == hash)
+            .map(|(_, p)| p.clone())
+    }
+}
+
 /// v0.2 Distributed Multi-Server BFT Peer Coordinator & HTTP Driver.
 pub struct DistributedBftDriver<R: ScrupleL1Rpc, V: StarkVerifier> {
     engine: Arc<FederationEngine<R, V>>,
@@ -438,6 +474,7 @@ pub struct DistributedBftDriver<R: ScrupleL1Rpc, V: StarkVerifier> {
     view_change_votes: Mutex<BTreeMap<(u64, u64), BTreeMap<u8, ViewChangeMsg>>>,
     replay_cache: Mutex<ReplayCache>,
     progress_state: Mutex<LeaderProgressState>,
+    proposal_cache: Mutex<ProposalCache>,
 }
 
 impl<R, V> DistributedBftDriver<R, V>
@@ -501,7 +538,19 @@ where
                 stalled_views: BTreeMap::new(),
                 last_lazy_sync_at: None,
             }),
+            proposal_cache: Mutex::new(ProposalCache::default()),
         })
+    }
+
+    /// Cache a verified Phase-1 `BftProposal` keyed by its `envelope_digest()` so Phases 2 & 3
+    /// (`PreCommit` and `Commit`) can reference it by hash without re-sending STARK proofs.
+    pub async fn cache_proposal(&self, prop_hash: Hash32, proposal: BftProposal) {
+        self.proposal_cache.lock().await.insert(prop_hash, proposal);
+    }
+
+    /// Look up a recently cached Phase-1 `BftProposal` by its `envelope_digest()`.
+    pub async fn get_cached_proposal(&self, prop_hash: &Hash32) -> Option<BftProposal> {
+        self.proposal_cache.lock().await.get(prop_hash)
     }
 
     /// Override the leader-inactivity timeout used by the censoring-leader view-change watchdog (H5).
@@ -1699,23 +1748,43 @@ where
             pre_commit_votes.push(local_pc);
         }
 
-        let pc_req = PreCommitRequest {
-            proposal: proposal.clone(),
+        let pc_req_compact = PreCommitRequest {
+            proposal: None,
+            prepare_qc: prepare_qc.clone(),
+        };
+        let pc_req_full = PreCommitRequest {
+            proposal: Some(proposal.clone()),
             prepare_qc: prepare_qc.clone(),
         };
         let mut pc_set = JoinSet::new();
-        for (_gid, url) in &peers {
+        for (gid, url) in &peers {
             let client = self.http.clone();
-            let req_clone = pc_req.clone();
+            let peer_already_has_proposal = seen_prep_voters.contains(gid);
+            let req_first = if peer_already_has_proposal {
+                pc_req_compact.clone()
+            } else {
+                pc_req_full.clone()
+            };
+            let req_fallback = pc_req_full.clone();
             let endpoint = format!("{url}/internal/v1/bft/pre-commit");
             pc_set.spawn(async move {
-                let resp = client
-                    .post(endpoint)
+                let mut resp = client
+                    .post(&endpoint)
                     .timeout(sub_timeout)
-                    .json(&req_clone)
+                    .json(&req_first)
                     .send()
                     .await
                     .ok()?;
+                if peer_already_has_proposal && resp.status() == reqwest::StatusCode::NOT_FOUND {
+                    // Follower evicted its in-memory proposal cache; transparently resend full proposal.
+                    resp = client
+                        .post(&endpoint)
+                        .timeout(sub_timeout)
+                        .json(&req_fallback)
+                        .send()
+                        .await
+                        .ok()?;
+                }
                 if !resp.status().is_success() {
                     return None;
                 }
@@ -1777,8 +1846,13 @@ where
         let local_commit_handle =
             tokio::task::spawn_blocking(move || eng_commit.handle_commit(&prop_c, &pqc_c, &pcqc_c));
 
-        let commit_req = CommitRequest {
-            proposal: proposal.clone(),
+        let commit_req_compact = CommitRequest {
+            proposal: None,
+            prepare_qc: prepare_qc.clone(),
+            pre_commit_qc: pre_commit_qc.clone(),
+        };
+        let commit_req_full = CommitRequest {
+            proposal: Some(proposal.clone()),
             prepare_qc: prepare_qc.clone(),
             pre_commit_qc: pre_commit_qc.clone(),
         };
@@ -1786,21 +1860,39 @@ where
         let mut commit_votes: Vec<CommitVote> = Vec::with_capacity(threshold);
         let mut seen_commit_voters: BTreeSet<u8> = BTreeSet::new();
 
-        // Fan out first Phase-3 round concurrently with local commit.
+        // Fan out first Phase-3 round concurrently with local commit, omitting the 60 KB STARK
+        // proposal body for peers that already voted in Phase 1 or Phase 2 (with automatic 404
+        // fallback to the full proposal if a peer restarted or evicted its cache).
         let mut commit_set = JoinSet::new();
         for (gid, url) in &peers {
             let client = self.http.clone();
-            let req_clone = commit_req.clone();
+            let peer_already_has_proposal =
+                seen_prep_voters.contains(gid) || seen_pc_voters.contains(gid);
+            let req_first = if peer_already_has_proposal {
+                commit_req_compact.clone()
+            } else {
+                commit_req_full.clone()
+            };
+            let req_fallback = commit_req_full.clone();
             let endpoint = format!("{url}/internal/v1/bft/commit");
             let peer_gid = *gid;
             commit_set.spawn(async move {
-                let resp = client
-                    .post(endpoint)
+                let mut resp = client
+                    .post(&endpoint)
                     .timeout(sub_timeout)
-                    .json(&req_clone)
+                    .json(&req_first)
                     .send()
                     .await
                     .ok()?;
+                if peer_already_has_proposal && resp.status() == reqwest::StatusCode::NOT_FOUND {
+                    resp = client
+                        .post(&endpoint)
+                        .timeout(sub_timeout)
+                        .json(&req_fallback)
+                        .send()
+                        .await
+                        .ok()?;
+                }
                 if !resp.status().is_success() {
                     return None;
                 }
@@ -1872,7 +1964,7 @@ where
                     continue;
                 }
                 let client = self.http.clone();
-                let req_clone = commit_req.clone();
+                let req_clone = commit_req_full.clone();
                 let endpoint = format!("{url}/internal/v1/bft/commit");
                 let peer_gid = *gid;
                 commit_set.spawn(async move {

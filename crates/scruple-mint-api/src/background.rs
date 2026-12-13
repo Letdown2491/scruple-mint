@@ -2,20 +2,36 @@
 //! `FederationEngine::tick_melt_batch` on configurable intervals with graceful shutdown.
 
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
-use scruple_mint_fed::{FederationEngine, ScrupleL1Rpc, StarkVerifier};
+use scruple_mint_fed::{
+    FederationEngine, ScrupleL1Rpc, StarkVerifier, DEFAULT_BFT_LOG_MIN_KEEP_EPOCHS,
+    DEFAULT_BFT_LOG_RETENTION_SECS, DEFAULT_STORAGE_PRUNE_BATCH_LIMIT,
+    DEFAULT_SWAP_IDEMPOTENCY_RETENTION_SECS,
+};
 
 use crate::bft_driver::{DistributedBftDriver, DEFAULT_CLOCK_MAX_LAG_SECS};
 
-/// Intervals governing background L1 deposit/confirmation sync and batched melt broadcast.
+/// Default interval between bounded background `redb` retention pruning passes (5 minutes).
+pub const DEFAULT_STORAGE_PRUNE_INTERVAL: Duration = Duration::from_secs(300);
+
+/// Intervals & storage retention settings governing background L1 sync, melt batching, and
+/// bounded `redb` maintenance pruning (`EPOCHS_TABLE`, `BFT_LOG_TABLE`, `SWAP_IDEMPOTENCY_TABLE`).
 #[derive(Debug, Clone, Copy)]
 pub struct BackgroundTaskConfig {
     pub l1_sync_interval: Duration,
     pub melt_batch_interval: Duration,
+    /// Interval between bounded `prune_storage_maintenance` passes.
+    pub storage_prune_interval: Duration,
+    /// Rolling retention window (seconds) for `BFT_LOG_TABLE` (`0` disables pruning).
+    pub bft_log_retention_secs: u64,
+    /// Minimum most-recent `BFT_LOG_TABLE` epochs always kept regardless of age.
+    pub bft_log_min_keep_epochs: u64,
+    /// Retention window (seconds) for `SWAP_IDEMPOTENCY_TABLE` (`0` disables pruning).
+    pub swap_idempotency_retention_secs: u64,
 }
 
 impl Default for BackgroundTaskConfig {
@@ -23,6 +39,10 @@ impl Default for BackgroundTaskConfig {
         Self {
             l1_sync_interval: Duration::from_secs(10),
             melt_batch_interval: Duration::from_secs(120),
+            storage_prune_interval: DEFAULT_STORAGE_PRUNE_INTERVAL,
+            bft_log_retention_secs: DEFAULT_BFT_LOG_RETENTION_SECS,
+            bft_log_min_keep_epochs: DEFAULT_BFT_LOG_MIN_KEEP_EPOCHS,
+            swap_idempotency_retention_secs: DEFAULT_SWAP_IDEMPOTENCY_RETENTION_SECS,
         }
     }
 }
@@ -68,10 +88,12 @@ where
     let l1_sync = tokio::spawn(async move {
         let mut ticker = tokio::time::interval(sync_interval);
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut last_prune = Instant::now();
         loop {
             tokio::select! {
                 _ = ticker.tick() => {
                     let eng = Arc::clone(&sync_engine);
+                    let run_prune = last_prune.elapsed() >= config.storage_prune_interval;
                     let res = tokio::task::spawn_blocking(move || {
                         let now_unix = SystemTime::now()
                             .duration_since(UNIX_EPOCH)
@@ -86,9 +108,23 @@ where
                                 );
                             }
                         }
-                        eng.tick_l1_sync()
+                        let report = eng.tick_l1_sync()?;
+                        if run_prune {
+                            if let Err(e) = eng.prune_storage_maintenance(
+                                config.bft_log_retention_secs,
+                                config.bft_log_min_keep_epochs,
+                                config.swap_idempotency_retention_secs,
+                                DEFAULT_STORAGE_PRUNE_BATCH_LIMIT,
+                            ) {
+                                eprintln!("[scruple-mint] background storage prune error: {e}");
+                            }
+                        }
+                        Ok::<_, scruple_mint_fed::FedError>(report)
                     })
                     .await;
+                    if run_prune {
+                        last_prune = Instant::now();
+                    }
                     match res {
                         Ok(Ok(_report)) => {}
                         Ok(Err(e)) => {
@@ -169,6 +205,7 @@ where
     let l1_sync = tokio::spawn(async move {
         let mut ticker = tokio::time::interval(sync_interval);
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut last_prune = Instant::now();
         loop {
             tokio::select! {
                 _ = ticker.tick() => {
@@ -178,6 +215,22 @@ where
                     // Always keep local vault UTXO view refreshed for /v1/reserves and leader handoff.
                     let eng = Arc::clone(sync_driver.engine());
                     let _ = tokio::task::spawn_blocking(move || eng.sync_vault_utxos_from_l1()).await;
+
+                    if last_prune.elapsed() >= config.storage_prune_interval {
+                        last_prune = Instant::now();
+                        let eng_prune = Arc::clone(sync_driver.engine());
+                        let _ = tokio::task::spawn_blocking(move || {
+                            if let Err(e) = eng_prune.prune_storage_maintenance(
+                                config.bft_log_retention_secs,
+                                config.bft_log_min_keep_epochs,
+                                config.swap_idempotency_retention_secs,
+                                DEFAULT_STORAGE_PRUNE_BATCH_LIMIT,
+                            ) {
+                                eprintln!("[scruple-mint] distributed storage prune error: {e}");
+                            }
+                        })
+                        .await;
+                    }
 
                     if sync_driver.is_current_leader().await {
                         let _ = sync_driver
