@@ -13,13 +13,14 @@ use common::{
     build_test_melt_request, build_test_swap_request, fund_address_on_rpc, TestHttpClient,
 };
 use scruple_cash_core::{
-    compute_commitment, compute_note_id, compute_nullifier, derive_multisig_pubkey,
-    encrypt_recovery_hint, format_address_bech32m, CheckStateRequest, CheckStateResponse,
-    CustodyMode, FederationInfo, GuardianDescriptor, Hash32, MeltQuoteRequest, MeltResponse,
-    MeltSpeed, MeltState, MerklePathResponse, MerkleRootResponse, MerkleSubtreeResponse,
-    MintOutputSpec, MintQuote, MintQuoteRequest, MintQuoteState, MintRequest, MintResponse,
-    Network, NullifierState, RestoreRequest, RestoreResponse, SwapResponse,
-    ADDR_VERSION_SQISIGN_L1, BEARER_LOCK_HASH, MAX_STARK_PROOF_BYTES,
+    compute_commitment, compute_melt_bind_digest, compute_note_id, compute_nullifier,
+    compute_swap_bind_digest, derive_multisig_pubkey, encrypt_recovery_hint,
+    format_address_bech32m, parse_bech32m_for_network, CheckStateRequest, CheckStateResponse,
+    CustodyMode, FederationInfo, GuardianDescriptor, Hash32, MeltQuote, MeltQuoteRequest,
+    MeltRequest, MeltResponse, MeltSpeed, MeltState, MerklePathResponse, MerkleRootResponse,
+    MerkleSubtreeResponse, MintOutputSpec, MintQuote, MintQuoteRequest, MintQuoteState,
+    MintRequest, MintResponse, Network, NullifierState, RestoreRequest, RestoreResponse,
+    SwapRequest, SwapResponse, ADDR_VERSION_SQISIGN_L1, BEARER_LOCK_HASH, MAX_STARK_PROOF_BYTES,
 };
 use scruple_mint_api::{
     build_router, error_codes, init_federation_dir, load_federation_engine, serve_listener,
@@ -28,8 +29,8 @@ use scruple_mint_api::{
 };
 use scruple_mint_fed::{
     FedStorage, FederationConfig, FederationEngine, GuardianBftKeypair, GuardianQuorum,
-    MockScrupleL1Rpc, Output, TestDigestStarkVerifier, VaultKeyManager, VaultReservesSnapshot,
-    VaultTier, COLD_VAULT_ACCOUNT, HOT_POOL_ACCOUNT,
+    MockScrupleL1Rpc, Output, SwapMeltStatement, TestDigestStarkVerifier, VaultKeyManager,
+    VaultReservesSnapshot, VaultTier, COLD_VAULT_ACCOUNT, HOT_POOL_ACCOUNT,
 };
 
 struct TestServer {
@@ -1083,4 +1084,552 @@ async fn concurrent_per_ip_quote_cap_toctou_is_strictly_enforced() {
         melt_rl, 4,
         "remaining 4 concurrent melt quotes must receive 429"
     );
+}
+
+#[tokio::test]
+async fn routing_and_path_errors_return_canonical_json_envelope() {
+    let srv = spawn_test_server(ApiConfig {
+        rate_limit: RateLimitConfig::permissive(),
+        ..ApiConfig::default()
+    })
+    .await;
+    let client = reqwest::Client::new();
+
+    // 404 unknown route -> canonical JSON envelope with code 3001 (NOT_FOUND).
+    let resp_404 = client
+        .get(format!("{}/v1/does-not-exist", srv.base_url))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp_404.status(), 404);
+    let body_404: ErrorBody = resp_404.json().await.unwrap();
+    assert_eq!(body_404.code, error_codes::NOT_FOUND);
+    assert!(!body_404.detail.is_empty());
+
+    // 405 wrong HTTP method on known route -> canonical JSON envelope with code 1000.
+    let resp_405 = client
+        .post(format!("{}/v1/info", srv.base_url))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp_405.status(), 405);
+    let body_405: ErrorBody = resp_405.json().await.unwrap();
+    assert_eq!(body_405.code, error_codes::INVALID_REQUEST);
+    assert!(!body_405.detail.is_empty());
+
+    // 400 path-extractor deserialization failure -> canonical JSON envelope with code 1000.
+    let resp_path = client
+        .get(format!("{}/v1/merkle/root/not-a-number", srv.base_url))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp_path.status(), 400);
+    let body_path: ErrorBody = resp_path.json().await.unwrap();
+    assert_eq!(body_path.code, error_codes::INVALID_REQUEST);
+    assert!(!body_path.detail.is_empty());
+
+    let resp_path2 = client
+        .get(format!("{}/v1/merkle/path/0/abc", srv.base_url))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp_path2.status(), 400);
+    let body_path2: ErrorBody = resp_path2.json().await.unwrap();
+    assert_eq!(body_path2.code, error_codes::INVALID_REQUEST);
+
+    let _ = srv.shutdown_tx.send(true);
+}
+
+#[tokio::test]
+async fn conflicting_nullifier_spend_returns_spent_or_pending_not_generic_conflict() {
+    let srv = spawn_test_server(ApiConfig {
+        rate_limit: RateLimitConfig::permissive(),
+        ..ApiConfig::default()
+    })
+    .await;
+    let client = reqwest::Client::new();
+    let fed_id = srv.engine.federation_id();
+
+    // Fund and mint two notes (note A for swap conflict, note B for melt conflict).
+    let quote: MintQuote = client
+        .post(format!("{}/v1/mint/quote/xsl", srv.base_url))
+        .json(&MintQuoteRequest {
+            amount_grains: 200_000,
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let (_v, dep_hash) = parse_bech32m_for_network(&quote.address, Network::Devnet).unwrap();
+    srv.rpc
+        .credit_confirmed_outputs(vec![Output::new_v2(dep_hash, 200_000)]);
+    srv.rpc.mine_empty_blocks(3);
+    srv.engine.tick_l1_sync().unwrap();
+
+    let secret_a = [0x11u8; 32];
+    let secret_b = [0x22u8; 32];
+    let note_id_a = compute_note_id(&secret_a);
+    let note_id_b = compute_note_id(&secret_b);
+    let mint_resp: MintResponse = client
+        .post(format!("{}/v1/mint/xsl", srv.base_url))
+        .json(&MintRequest {
+            quote_id: quote.quote_id.clone(),
+            tree_id: 0,
+            outputs: vec![
+                MintOutputSpec {
+                    amount: 100_000,
+                    lock_hash: BEARER_LOCK_HASH,
+                    note_id: note_id_a,
+                    recovery_hint: None,
+                },
+                MintOutputSpec {
+                    amount: 100_000,
+                    lock_hash: BEARER_LOCK_HASH,
+                    note_id: note_id_b,
+                    recovery_hint: None,
+                },
+            ],
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    let cm_a = compute_commitment(&fed_id, 0, 100_000, &BEARER_LOCK_HASH, &note_id_a).unwrap();
+    let cm_b = compute_commitment(&fed_id, 0, 100_000, &BEARER_LOCK_HASH, &note_id_b).unwrap();
+    let nf_a = compute_nullifier(&fed_id, 0, &cm_a, &secret_a);
+    let nf_b = compute_nullifier(&fed_id, 0, &cm_b, &secret_b);
+    let out_cm1 = compute_commitment(&fed_id, 0, 99_999, &BEARER_LOCK_HASH, &[0x31; 32]).unwrap();
+    let out_cm2 = compute_commitment(&fed_id, 0, 99_999, &BEARER_LOCK_HASH, &[0x32; 32]).unwrap();
+
+    let make_swap = |req_id: &str, nf: Hash32, out_cm: Hash32, root: Hash32| {
+        let bind_digest = compute_swap_bind_digest(req_id, &[]);
+        let stmt = SwapMeltStatement {
+            federation_id: fed_id,
+            in_tree_id: 0,
+            out_tree_id: 0,
+            anchor_root: root,
+            nullifiers: vec![nf],
+            out_commitments: vec![out_cm],
+            in_lock_hashes: vec![BEARER_LOCK_HASH],
+            melt_amount: 0,
+            fee: 1,
+            bind_digest,
+        };
+        SwapRequest {
+            request_id: req_id.to_string(),
+            in_tree_id: 0,
+            out_tree_id: 0,
+            anchor_root: root,
+            nullifiers: vec![nf],
+            out_commitments: vec![out_cm],
+            in_lock_hashes: vec![BEARER_LOCK_HASH],
+            fee: 1,
+            bind_digest,
+            stark_proof_b64: BASE64_STD.encode(TestDigestStarkVerifier::make_test_proof(&stmt)),
+            lock_witnesses: vec![],
+            recovery_hints: vec![],
+        }
+    };
+
+    // 1. Commit swap on note A under req_swap_1.
+    let swap1 = make_swap("req_swap_1", nf_a, out_cm1, mint_resp.new_root);
+    let r1 = client
+        .post(format!("{}/v1/swap", srv.base_url))
+        .json(&swap1)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r1.status(), 200);
+    let swap1_resp: SwapResponse = r1.json().await.unwrap();
+
+    // 2. Same request_id with altered output -> 409 / 4001 CONFLICT.
+    let swap1_mutated = make_swap("req_swap_1", nf_a, out_cm2, mint_resp.new_root);
+    let r_conflict = client
+        .post(format!("{}/v1/swap", srv.base_url))
+        .json(&swap1_mutated)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_conflict.status(), 409);
+    let conflict_body: ErrorBody = r_conflict.json().await.unwrap();
+    assert_eq!(conflict_body.code, error_codes::CONFLICT);
+
+    // 3. DIFFERENT request_id spending the same nullifier nf_a -> 409 / 4002 NULLIFIER_ALREADY_SPENT.
+    let swap2_double_spend = make_swap("req_swap_2", nf_a, out_cm2, swap1_resp.new_root);
+    let r_spent = client
+        .post(format!("{}/v1/swap", srv.base_url))
+        .json(&swap2_double_spend)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_spent.status(), 409);
+    let spent_body: ErrorBody = r_spent.json().await.unwrap();
+    assert_eq!(spent_body.code, error_codes::NULLIFIER_ALREADY_SPENT);
+
+    // 4. Commit a PENDING melt on note B under req_melt_1.
+    let dest = format_address_bech32m(Network::Devnet, ADDR_VERSION_SQISIGN_L1, &[0x55; 32]);
+    let mq1: MeltQuote = client
+        .post(format!("{}/v1/melt/quote/xsl", srv.base_url))
+        .json(&MeltQuoteRequest {
+            address: dest.clone(),
+            amount_grains: 50_000,
+            speed: MeltSpeed::Batched,
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let mq2: MeltQuote = client
+        .post(format!("{}/v1/melt/quote/xsl", srv.base_url))
+        .json(&MeltQuoteRequest {
+            address: dest.clone(),
+            amount_grains: 50_000,
+            speed: MeltSpeed::Batched,
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let (addr_ver, addr_hash) = parse_bech32m_for_network(&dest, Network::Devnet).unwrap();
+    let change_cm1 =
+        compute_commitment(&fed_id, 0, 44_999, &BEARER_LOCK_HASH, &[0x61; 32]).unwrap();
+    let change_cm2 =
+        compute_commitment(&fed_id, 0, 44_999, &BEARER_LOCK_HASH, &[0x62; 32]).unwrap();
+
+    let make_melt = |req_id: &str, quote: &MeltQuote, change_cm: Hash32| {
+        let bind_digest = compute_melt_bind_digest(
+            req_id,
+            &quote.quote_id,
+            addr_ver,
+            &addr_hash,
+            quote.amount_grains,
+            &[0u8; 32],
+            &BEARER_LOCK_HASH,
+            &[],
+        );
+        let stmt = SwapMeltStatement {
+            federation_id: fed_id,
+            in_tree_id: 0,
+            out_tree_id: 0,
+            anchor_root: swap1_resp.new_root,
+            nullifiers: vec![nf_b],
+            out_commitments: vec![change_cm],
+            in_lock_hashes: vec![BEARER_LOCK_HASH],
+            melt_amount: quote.amount_grains + quote.fee_reserve_grains,
+            fee: 1,
+            bind_digest,
+        };
+        MeltRequest {
+            request_id: req_id.to_string(),
+            quote_id: quote.quote_id.clone(),
+            in_tree_id: 0,
+            out_tree_id: 0,
+            anchor_root: swap1_resp.new_root,
+            nullifiers: vec![nf_b],
+            out_commitments: vec![change_cm],
+            in_lock_hashes: vec![BEARER_LOCK_HASH],
+            fee: 1,
+            bind_digest,
+            stark_proof_b64: BASE64_STD.encode(TestDigestStarkVerifier::make_test_proof(&stmt)),
+            lock_witnesses: vec![],
+            recovery_hints: vec![],
+            refund_note_id: None,
+            refund_lock_hash: None,
+            refund_recovery_hint: None,
+        }
+    };
+
+    let m1 = make_melt("req_melt_1", &mq1, change_cm1);
+    let mr1 = client
+        .post(format!("{}/v1/melt/xsl", srv.base_url))
+        .json(&m1)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(mr1.status(), 200);
+
+    // Same request_id with different change commitment -> 409 / 4001 CONFLICT.
+    let m1_mutated = make_melt("req_melt_1", &mq1, change_cm2);
+    let mr_conflict = client
+        .post(format!("{}/v1/melt/xsl", srv.base_url))
+        .json(&m1_mutated)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(mr_conflict.status(), 409);
+    let mr_conflict_body: ErrorBody = mr_conflict.json().await.unwrap();
+    assert_eq!(mr_conflict_body.code, error_codes::CONFLICT);
+
+    // DIFFERENT request_id attempting to melt the same PENDING nullifier -> 409 / 4003 NULLIFIER_PENDING.
+    let m2_race = make_melt("req_melt_2", &mq2, change_cm2);
+    let mr_pending = client
+        .post(format!("{}/v1/melt/xsl", srv.base_url))
+        .json(&m2_race)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(mr_pending.status(), 409);
+    let mr_pending_body: ErrorBody = mr_pending.json().await.unwrap();
+    assert_eq!(mr_pending_body.code, error_codes::NULLIFIER_PENDING);
+
+    let _ = srv.shutdown_tx.send(true);
+}
+
+#[tokio::test]
+async fn read_endpoints_are_rate_limited_and_reserves_cache_invalidates_on_write() {
+    let srv = spawn_test_server(ApiConfig {
+        rate_limit: RateLimitConfig {
+            read: BucketPolicy {
+                burst: 4.0,
+                refill_per_sec: 0.01,
+            },
+            ..RateLimitConfig::permissive()
+        },
+        read_cache_ttl: Duration::from_secs(30),
+        ..ApiConfig::default()
+    })
+    .await;
+    let client = reqwest::Client::new();
+
+    // 1. First GET /v1/reserves populates the 30s cache (initial Hot vault = 5_000_000).
+    let r1: VaultReservesSnapshot = client
+        .get(format!("{}/v1/reserves", srv.base_url))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(r1.solvency.confirmed_hot_utxos_grains, 5_000_000);
+    assert_eq!(r1.solvency.confirmed_cold_utxos_grains, 0);
+
+    // 2. Credit a Cold vault UTXO and run tick_l1_sync() -> storage write_revision bumps,
+    //    so the very next GET /v1/reserves MUST immediately return the fresh snapshot even
+    //    though the 30s TTL has not elapsed.
+    let info: FederationInfo = client
+        .get(format!("{}/v1/info", srv.base_url))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let (_v, cold_hash) =
+        parse_bech32m_for_network(&info.custody.cold_vault_addrs[0], Network::Devnet).unwrap();
+    srv.rpc
+        .credit_confirmed_outputs(vec![Output::new_v2(cold_hash, 12_000_000)]);
+    srv.rpc.mine_empty_blocks(3);
+    srv.engine.tick_l1_sync().unwrap();
+
+    let r2: VaultReservesSnapshot = client
+        .get(format!("{}/v1/reserves", srv.base_url))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(r2.solvency.confirmed_cold_utxos_grains, 12_000_000);
+
+    // 3. 4th read call succeeds (uses final token), 5th triggers 429 RATE_LIMITED,
+    //    while /health remains unthrottled (200).
+    let r4 = client
+        .get(format!("{}/v1/reserves", srv.base_url))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r4.status(), 200);
+
+    let r5 = client
+        .get(format!("{}/v1/reserves", srv.base_url))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r5.status(), 429);
+    let rl_body: ErrorBody = r5.json().await.unwrap();
+    assert_eq!(rl_body.code, error_codes::RATE_LIMITED);
+
+    let health = client
+        .get(format!("{}/health", srv.base_url))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(health.status(), 200);
+
+    let _ = srv.shutdown_tx.send(true);
+}
+
+#[tokio::test]
+async fn recovery_hint_ciphertext_length_enforced_across_mint_swap_and_melt() {
+    let srv = spawn_test_server(ApiConfig {
+        rate_limit: RateLimitConfig::permissive(),
+        ..ApiConfig::default()
+    })
+    .await;
+    let client = reqwest::Client::new();
+    let fed_id = srv.engine.federation_id();
+
+    let quote: MintQuote = client
+        .post(format!("{}/v1/mint/quote/xsl", srv.base_url))
+        .json(&MintQuoteRequest {
+            amount_grains: 100_000,
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let (_v, dep_hash) = parse_bech32m_for_network(&quote.address, Network::Devnet).unwrap();
+    srv.rpc
+        .credit_confirmed_outputs(vec![Output::new_v2(dep_hash, 100_000)]);
+    srv.rpc.mine_empty_blocks(3);
+    srv.engine.tick_l1_sync().unwrap();
+
+    let secret = [0x77u8; 32];
+    let note_id = compute_note_id(&secret);
+    let valid_v2_hint = encrypt_recovery_hint(&secret, 100_000, &BEARER_LOCK_HASH).unwrap();
+    assert_eq!(valid_v2_hint.ciphertext.len(), 68);
+
+    // 1. Mint with oversized (200 B) recovery_hint ciphertext -> 400 INVALID_REQUEST.
+    let bad_hint = scruple_cash_core::RecoveryHintEnvelope {
+        tag: [0xAB; 16],
+        ciphertext: vec![0xCD; 200],
+    };
+    let r_bad_mint = client
+        .post(format!("{}/v1/mint/xsl", srv.base_url))
+        .json(&MintRequest {
+            quote_id: quote.quote_id.clone(),
+            tree_id: 0,
+            outputs: vec![MintOutputSpec {
+                amount: 100_000,
+                lock_hash: BEARER_LOCK_HASH,
+                note_id,
+                recovery_hint: Some(bad_hint.clone()),
+            }],
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_bad_mint.status(), 400);
+    let err_mint: ErrorBody = r_bad_mint.json().await.unwrap();
+    assert_eq!(err_mint.code, error_codes::INVALID_REQUEST);
+
+    // Mint with valid 68 B v2 ciphertext succeeds.
+    let r_ok_mint = client
+        .post(format!("{}/v1/mint/xsl", srv.base_url))
+        .json(&MintRequest {
+            quote_id: quote.quote_id.clone(),
+            tree_id: 0,
+            outputs: vec![MintOutputSpec {
+                amount: 100_000,
+                lock_hash: BEARER_LOCK_HASH,
+                note_id,
+                recovery_hint: Some(valid_v2_hint),
+            }],
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_ok_mint.status(), 200);
+    let mint_resp: MintResponse = r_ok_mint.json().await.unwrap();
+
+    // 2. Swap with undersized (12 B) recovery_hint ciphertext -> 400 INVALID_REQUEST.
+    let short_hint = scruple_cash_core::RecoveryHintEnvelope {
+        tag: [0x12; 16],
+        ciphertext: vec![0x34; 12],
+    };
+    let cm = compute_commitment(&fed_id, 0, 100_000, &BEARER_LOCK_HASH, &note_id).unwrap();
+    let nf = compute_nullifier(&fed_id, 0, &cm, &secret);
+    let out_cm = compute_commitment(&fed_id, 0, 99_999, &BEARER_LOCK_HASH, &[0x88; 32]).unwrap();
+    let swap_bind =
+        compute_swap_bind_digest("req_bad_hint_swap", std::slice::from_ref(&short_hint));
+    let swap_stmt = SwapMeltStatement {
+        federation_id: fed_id,
+        in_tree_id: 0,
+        out_tree_id: 0,
+        anchor_root: mint_resp.new_root,
+        nullifiers: vec![nf],
+        out_commitments: vec![out_cm],
+        in_lock_hashes: vec![BEARER_LOCK_HASH],
+        melt_amount: 0,
+        fee: 1,
+        bind_digest: swap_bind,
+    };
+    let r_bad_swap = client
+        .post(format!("{}/v1/swap", srv.base_url))
+        .json(&SwapRequest {
+            request_id: "req_bad_hint_swap".to_string(),
+            in_tree_id: 0,
+            out_tree_id: 0,
+            anchor_root: mint_resp.new_root,
+            nullifiers: vec![nf],
+            out_commitments: vec![out_cm],
+            in_lock_hashes: vec![BEARER_LOCK_HASH],
+            fee: 1,
+            bind_digest: swap_bind,
+            stark_proof_b64: BASE64_STD
+                .encode(TestDigestStarkVerifier::make_test_proof(&swap_stmt)),
+            lock_witnesses: vec![],
+            recovery_hints: vec![short_hint],
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_bad_swap.status(), 400);
+    let err_swap: ErrorBody = r_bad_swap.json().await.unwrap();
+    assert_eq!(err_swap.code, error_codes::INVALID_REQUEST);
+
+    // 3. Melt with oversized refund_recovery_hint ciphertext -> 400 INVALID_REQUEST.
+    let dest = format_address_bech32m(Network::Devnet, ADDR_VERSION_SQISIGN_L1, &[0x99; 32]);
+    let mq: MeltQuote = client
+        .post(format!("{}/v1/melt/quote/xsl", srv.base_url))
+        .json(&MeltQuoteRequest {
+            address: dest.clone(),
+            amount_grains: 50_000,
+            speed: MeltSpeed::Batched,
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let r_bad_melt = client
+        .post(format!("{}/v1/melt/xsl", srv.base_url))
+        .json(&MeltRequest {
+            request_id: "req_bad_hint_melt".to_string(),
+            quote_id: mq.quote_id.clone(),
+            in_tree_id: 0,
+            out_tree_id: 0,
+            anchor_root: mint_resp.new_root,
+            nullifiers: vec![nf],
+            out_commitments: vec![out_cm],
+            in_lock_hashes: vec![BEARER_LOCK_HASH],
+            fee: 1,
+            bind_digest: [0u8; 32],
+            stark_proof_b64: BASE64_STD.encode([0u8; 32]),
+            lock_witnesses: vec![],
+            recovery_hints: vec![],
+            refund_note_id: Some([0xAA; 32]),
+            refund_lock_hash: Some(BEARER_LOCK_HASH),
+            refund_recovery_hint: Some(bad_hint),
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_bad_melt.status(), 400);
+    let err_melt: ErrorBody = r_bad_melt.json().await.unwrap();
+    assert_eq!(err_melt.code, error_codes::INVALID_REQUEST);
+
+    let _ = srv.shutdown_tx.send(true);
 }

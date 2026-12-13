@@ -22,6 +22,20 @@ pub const HINT_LEGACY_CIPHERTEXT_LEN: usize = HINT_PLAINTEXT_LEN + 16;
 /// Current v2 ciphertext byte size (`12 B nonce || 40 B plaintext + 16 B Poly1305 tag` = 68 B).
 pub const HINT_CIPHERTEXT_LEN: usize = HINT_NONCE_LEN + HINT_PLAINTEXT_LEN + 16;
 
+/// Validate that a `RecoveryHintEnvelope.ciphertext` has an exact SIP-0002 AEAD length
+/// (`68` bytes for v2 `nonce_12 || aead_ct_56`, or `56` bytes for legacy v1 `aead_ct_56`).
+pub fn validate_recovery_hint_ciphertext(ciphertext: &[u8]) -> CoreResult<()> {
+    if ciphertext.len() != HINT_CIPHERTEXT_LEN && ciphertext.len() != HINT_LEGACY_CIPHERTEXT_LEN {
+        return Err(CoreError::OutOfBounds(format!(
+            "recovery_hint ciphertext length {} must be {} (v2) or {} (legacy v1) bytes",
+            ciphertext.len(),
+            HINT_CIPHERTEXT_LEN,
+            HINT_LEGACY_CIPHERTEXT_LEN,
+        )));
+    }
+    Ok(())
+}
+
 /// Domain separation sub-tag for deriving the 32-byte ChaCha20-Poly1305 `hint_key`.
 const HINT_SUBTAG_KEY: u8 = 0x01;
 /// Domain separation sub-tag for deriving the 16-byte unlinkable `hint_tag`.

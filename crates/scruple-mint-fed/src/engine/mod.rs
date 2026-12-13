@@ -1139,6 +1139,11 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
             .ok_or_else(|| FedError::Storage("missing federation state".into()))
     }
 
+    /// Monotonic storage write revision for cheap read-cache invalidation in HTTP gateways.
+    pub fn storage_write_revision(&self) -> u64 {
+        self.storage.write_revision()
+    }
+
     pub(super) fn require_local_guardian_id(&self) -> FedResult<u8> {
         self.quorum
             .local_guardian_id()

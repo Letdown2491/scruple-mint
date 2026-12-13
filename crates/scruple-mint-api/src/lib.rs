@@ -32,7 +32,7 @@ pub use config::{
     InitGuardianOutput, InitGuardianParams, LoadedFederation, PolicyOverrides,
     FEDERATION_CONFIG_FILE, GUARDIAN_KEYS_FILE, LOCAL_GUARDIAN_KEY_FILE, STATE_DB_FILE,
 };
-pub use error::{codes as error_codes, ApiError, ApiJson, ErrorBody};
+pub use error::{codes as error_codes, ApiError, ApiJson, ApiPath, ErrorBody};
 pub use home::{render_home_page, DEFAULT_EXPLORER_BASE_URL};
 pub use peer_router::{
     build_peer_router, ClockSampleQuery, LogQuery, PeerOkResponse, DEFAULT_PEER_MAX_BODY_BYTES,
@@ -41,5 +41,5 @@ pub use peer_router::{
 pub use rate_limit::{BucketPolicy, IpRateLimiter, RateLimitClass, RateLimitConfig};
 pub use router::{
     build_router, build_router_with_peers, serve_listener, ApiConfig, ApiState, HealthResponse,
-    IpCidr, DEFAULT_MAX_BODY_BYTES,
+    IpCidr, DEFAULT_MAX_BODY_BYTES, DEFAULT_READ_CACHE_TTL_SECS,
 };

@@ -49,11 +49,11 @@ pub use rpc_client::{
     SpendableUtxo, SubmitTxResult, TxInfo,
 };
 pub use storage::{
-    FedStorage, MeltBatchState, PrunedTreeSnapshot, StoragePruneReport, StoredDepositQuote,
-    StoredEpochHeader, StoredFederationState, StoredMeltBatch, StoredMeltIdempotency,
-    StoredMeltRecord, StoredRecoveryHint, StoredSwapIdempotency, StoredTreeMeta,
-    StoredVaultTransfer, VaultTransferKind, VaultTransferState, BFT_LOCK_TABLE, BFT_LOG_TABLE,
-    DEFAULT_BFT_LOG_MIN_KEEP_EPOCHS, DEFAULT_BFT_LOG_RETENTION_SECS,
+    FedStorage, IdempotencyMatchKind, MeltBatchState, PrunedTreeSnapshot, StoragePruneReport,
+    StoredDepositQuote, StoredEpochHeader, StoredFederationState, StoredMeltBatch,
+    StoredMeltIdempotency, StoredMeltRecord, StoredRecoveryHint, StoredSwapIdempotency,
+    StoredTreeMeta, StoredVaultTransfer, VaultTransferKind, VaultTransferState, BFT_LOCK_TABLE,
+    BFT_LOG_TABLE, DEFAULT_BFT_LOG_MIN_KEEP_EPOCHS, DEFAULT_BFT_LOG_RETENTION_SECS,
     DEFAULT_STORAGE_PRUNE_BATCH_LIMIT, DEFAULT_SWAP_IDEMPOTENCY_RETENTION_SECS,
     EPOCHS_INLINE_PRUNE_LIMIT, EPOCHS_TABLE, EPOCHS_TABLE_KEEP_TAIL, FED_DEPOSITS_TABLE,
     FED_META_TABLE, MELTS_TABLE, MELT_IDEMPOTENCY_TABLE, MERKLE_TREES_TABLE,

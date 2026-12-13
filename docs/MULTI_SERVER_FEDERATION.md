@@ -144,10 +144,11 @@ On each guardian server, start `scruple-mint serve` pointing at that server's **
 
 ### Fronting `--bind 127.0.0.1:8080` with HTTPS
 
-- **Cloudflare Tunnel (`cloudflared`):** Point `https://g1.example.com` -> `http://127.0.0.1:8080`.
+- **Cloudflare Tunnel (`cloudflared`):** Point `https://g1.example.com` -> `http://127.0.0.1:8080`. Enable **Always Use HTTPS** (301/308 redirect from port 80) and **HSTS** (`Strict-Transport-Security`) in Cloudflare SSL/TLS settings so cleartext `http://` requests are never served. Clients and upstream proxies must not inject `CF-Connecting-IP` headers (Cloudflare rejects client-supplied `CF-Connecting-IP` with `403` to prevent rate-limit key spoofing).
 - **Caddy:**
   ```caddyfile
   g1.example.com {
+      header Strict-Transport-Security "max-age=31536000; includeSubDomains"
       reverse_proxy 127.0.0.1:8080
   }
   ```

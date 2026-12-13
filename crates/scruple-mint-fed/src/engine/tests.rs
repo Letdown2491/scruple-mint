@@ -6459,13 +6459,22 @@ fn storage_compaction_b64_compat_and_bounded_retention_pruning() {
         .unwrap()
         .expect("secondary nf pointer must resolve cached SwapResponse");
     assert_eq!(by_nf_ptr, swap_resp1);
+    let mut same_req_mutated = swap_req1.clone();
+    same_req_mutated.out_commitments[0][0] ^= 0xFF;
+    assert!(
+        matches!(
+            nodes[0].cached_swap_response(&same_req_mutated),
+            Err(FedError::Conflict(_))
+        ),
+        "reusing the same request_id with altered parameters must return 4001 Conflict"
+    );
     alt_req.out_commitments[0][0] ^= 0xFF;
     assert!(
         matches!(
             nodes[0].cached_swap_response(&alt_req),
-            Err(FedError::Conflict(_))
+            Err(FedError::NullifierAlreadySpent)
         ),
-        "secondary nf pointer must detect parameter mismatch under different request_id"
+        "secondary nf pointer mismatch under a different request_id must return 4002 NullifierAlreadySpent"
     );
 
     // Save the earliest log entry before advancing 75+ epochs & advancing clock past retention.
