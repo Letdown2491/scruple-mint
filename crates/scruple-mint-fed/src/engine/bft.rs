@@ -1974,13 +1974,10 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
                         &GovernanceCert::payload_hash_force_rotate_tree(),
                         proposal_epoch_seq,
                     )?;
-                    let wtx = self.storage.begin_write()?;
-                    let has_inflight = FedStorage::has_inflight_melts_targeting_tree_in_wtx(
-                        &wtx,
-                        state.active_tree_id,
-                    )?;
-                    drop(wtx);
-                    if has_inflight {
+                    if self
+                        .storage
+                        .has_inflight_melts_targeting_tree(state.active_tree_id)?
+                    {
                         return Err(FedError::Conflict(format!(
                             "cannot rotate active tree {} while in-flight melts target it",
                             state.active_tree_id

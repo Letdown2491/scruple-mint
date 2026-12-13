@@ -98,7 +98,7 @@ fn de_arr_vec<'de, const N: usize, D: Deserializer<'de>>(
         }
 
         fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
-            let mut out = Vec::with_capacity(seq.size_hint().unwrap_or(0));
+            let mut out = Vec::with_capacity(seq.size_hint().unwrap_or(0).min(4096));
             while let Some(item) = seq.next_element_seed(HexArrSeed::<N>(self.0))? {
                 out.push(item);
             }

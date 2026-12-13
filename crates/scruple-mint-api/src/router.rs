@@ -168,6 +168,17 @@ impl Default for ApiConfig {
     }
 }
 
+/// How forwarded client IPs are extracted when `trust_forwarded_for` is enabled.
+///
+/// Using an explicit enum guarantees that a configured `Some(_)` header name which fails
+/// `HeaderName` validation fails closed to `direct_ip` rather than falling through to
+/// `X-Forwarded-For`.
+#[derive(Debug, Clone)]
+enum ClientIpHeaderMode {
+    Xff,
+    Custom(Option<HeaderName>),
+}
+
 /// Shared Axum router state holding the federation engine, optional v0.2 distributed BFT driver,
 /// off-lock STARK verifier, per-IP rate limiter, and gateway configuration.
 pub struct ApiState<R: ScrupleL1Rpc, V: StarkVerifier> {
@@ -176,9 +187,9 @@ pub struct ApiState<R: ScrupleL1Rpc, V: StarkVerifier> {
     pub pre_verifier: Arc<V>,
     pub rate_limiter: Arc<IpRateLimiter>,
     pub config: ApiConfig,
-    /// Pre-normalized header name derived once from `config.client_ip_header` to avoid per-request
-    /// lowercase `String` allocation on every rate-limited HTTP call.
-    normalized_client_ip_header: Option<HeaderName>,
+    /// Pre-parsed client IP header mode derived once from `config.client_ip_header` to avoid
+    /// per-request lowercase `String` allocation on every rate-limited HTTP call.
+    client_ip_header_mode: ClientIpHeaderMode,
 }
 
 impl<R: ScrupleL1Rpc, V: StarkVerifier> Clone for ApiState<R, V> {
@@ -189,7 +200,7 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> Clone for ApiState<R, V> {
             pre_verifier: Arc::clone(&self.pre_verifier),
             rate_limiter: Arc::clone(&self.rate_limiter),
             config: self.config.clone(),
-            normalized_client_ip_header: self.normalized_client_ip_header.clone(),
+            client_ip_header_mode: self.client_ip_header_mode.clone(),
         }
     }
 }
@@ -207,19 +218,20 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> ApiState<R, V> {
         config: ApiConfig,
     ) -> Self {
         let rate_limiter = Arc::new(IpRateLimiter::new(config.rate_limit.clone()));
-        let normalized_client_ip_header = config
-            .client_ip_header
-            .as_deref()
-            .map(|h| h.trim().to_ascii_lowercase())
-            .filter(|h| !h.is_empty())
-            .and_then(|h| HeaderName::from_bytes(h.as_bytes()).ok());
+        let client_ip_header_mode = match config.client_ip_header.as_deref() {
+            None => ClientIpHeaderMode::Xff,
+            Some(raw) => {
+                let normalized = raw.trim().to_ascii_lowercase();
+                ClientIpHeaderMode::Custom(HeaderName::from_bytes(normalized.as_bytes()).ok())
+            }
+        };
         Self {
             engine,
             bft_driver: None,
             pre_verifier,
             rate_limiter,
             config,
-            normalized_client_ip_header,
+            client_ip_header_mode,
         }
     }
 
@@ -340,7 +352,7 @@ fn extract_client_ip(
     peer_addr: MaybePeerAddr,
     headers: &HeaderMap,
     config: &ApiConfig,
-    normalized_client_ip_header: Option<&HeaderName>,
+    client_ip_header_mode: &ClientIpHeaderMode,
 ) -> IpAddr {
     let direct_ip = peer_addr
         .0
@@ -357,17 +369,18 @@ fn extract_client_ip(
     {
         return direct_ip;
     }
-    if let Some(hdr_name) = normalized_client_ip_header {
-        if let Some(ip) = headers
-            .get_all(hdr_name)
-            .iter()
-            .filter_map(|v| v.to_str().ok())
-            .rev()
-            .find_map(|s| s.trim().parse::<IpAddr>().ok())
-        {
-            return ip;
+    match client_ip_header_mode {
+        ClientIpHeaderMode::Custom(Some(hdr_name)) => {
+            return headers
+                .get_all(hdr_name)
+                .iter()
+                .filter_map(|v| v.to_str().ok())
+                .rev()
+                .find_map(|s| s.trim().parse::<IpAddr>().ok())
+                .unwrap_or(direct_ip);
         }
-        return direct_ip;
+        ClientIpHeaderMode::Custom(None) => return direct_ip,
+        ClientIpHeaderMode::Xff => {}
     }
     // M1A + #2: Aggregate ALL `X-Forwarded-For` header values in arrival order (`get_all`, NEVER
     // `get`, which reads only the first attacker-controlled header when a proxy appends a second!)
@@ -398,7 +411,7 @@ fn enforce_rate_limit<R: ScrupleL1Rpc, V: StarkVerifier>(
         peer_addr,
         headers,
         &state.config,
-        state.normalized_client_ip_header.as_ref(),
+        &state.client_ip_header_mode,
     );
     state
         .rate_limiter
