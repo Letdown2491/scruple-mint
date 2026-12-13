@@ -1,0 +1,12 @@
+.gradle/
+build/
+**/build/
+local.properties
+*.iml
+.idea/
+
+# Compiled native libraries are produced by scripts/build-native.sh
+scruple-cash-core/src/main/resources/**/*.so
+scruple-cash-core/src/main/resources/**/*.dylib
+scruple-cash-core/src/main/resources/**/*.dll
+scruple-cash-android/src/main/jniLibs/**/*.so

@@ -1,0 +1,632 @@
+//! Async thread-safe UniFFI wrapper around `scruple_cash_wallet::Wallet` plus stateless
+//! offline inspection and validation helpers.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use tokio::sync::Mutex;
+
+use scruple_cash_core::{
+    compute_htlc_digest, generate_mnemonic_24, parse_address_for_network, parse_mnemonic_24,
+    Hash32, LockDescriptor, Network, P2pkLock, TokenV1, ADDR_VERSION_MULTISIG_SQISIGN_L1,
+    DEFAULT_RESTORE_GAP_LIMIT, DUST_FLOOR, GRAINS_PER_SCRUPLE, PK_LEN,
+};
+use scruple_cash_wallet::{Wallet, WalletStore};
+
+use crate::error::{FfiResult, FfiWalletError};
+use crate::types::{
+    FfiAddressInfo, FfiCreatedWallet, FfiFederationBalance, FfiFederationInfo,
+    FfiFederationSummary, FfiHtlcInvoice, FfiHtlcNoteResult, FfiMeltQuote, FfiMeltSpeed,
+    FfiMeltSubmission, FfiMintQuote, FfiMintResult, FfiNetwork, FfiPendingMelt, FfiPendingReceive,
+    FfiPendingSend, FfiReceiveResult, FfiRecoverySummary, FfiRestoreSummary, FfiRestoredWallet,
+    FfiSendResult, FfiTokenInfo, FfiWalletNote, FfiWalletSnapshot,
+};
+
+fn parse_hash32_hex(label: &str, value: &str) -> FfiResult<Hash32> {
+    let trimmed = value.trim();
+    let bytes = hex::decode(trimmed).map_err(|e| FfiWalletError::InvalidArgument {
+        detail: format!("invalid {label} hex: {e}"),
+    })?;
+    bytes
+        .try_into()
+        .map_err(|v: Vec<u8>| FfiWalletError::InvalidArgument {
+            detail: format!("invalid {label} length: expected 32 bytes, got {}", v.len()),
+        })
+}
+
+fn parse_pk83_hex(label: &str, value: &str) -> FfiResult<[u8; PK_LEN]> {
+    let trimmed = value.trim();
+    let bytes = hex::decode(trimmed).map_err(|e| FfiWalletError::InvalidArgument {
+        detail: format!("invalid {label} hex: {e}"),
+    })?;
+    bytes
+        .try_into()
+        .map_err(|v: Vec<u8>| FfiWalletError::InvalidArgument {
+            detail: format!(
+                "invalid {label} length: expected {PK_LEN} bytes (166 hex chars), got {}",
+                v.len()
+            ),
+        })
+}
+
+fn build_snapshot(wallet: &Wallet, sqisign_pubkey_hex: &str) -> FfiWalletSnapshot {
+    let raw_balances = wallet.balances();
+    let mut total_unspent_grains: u64 = 0;
+    let mut total_pending_send_grains: u64 = 0;
+    let mut total_pending_melt_grains: u64 = 0;
+    let mut total_retired_tree_grains: u64 = 0;
+
+    let mut balances = Vec::with_capacity(raw_balances.len());
+    for b in raw_balances {
+        total_unspent_grains = total_unspent_grains.saturating_add(b.unspent_grains);
+        total_pending_send_grains = total_pending_send_grains.saturating_add(b.pending_send_grains);
+        total_pending_melt_grains = total_pending_melt_grains.saturating_add(b.pending_melt_grains);
+        total_retired_tree_grains = total_retired_tree_grains.saturating_add(b.retired_tree_grains);
+        balances.push(b.into());
+    }
+
+    let data = wallet.data();
+    let federations: Vec<FfiFederationSummary> =
+        data.federations.values().map(Into::into).collect();
+    let notes: Vec<FfiWalletNote> = data.notes.iter().map(Into::into).collect();
+    let pending_mints: Vec<FfiMintQuote> =
+        data.pending_mint_quotes.values().map(Into::into).collect();
+    let pending_sends: Vec<FfiPendingSend> = data.pending_sends.values().map(Into::into).collect();
+    let pending_receives: Vec<FfiPendingReceive> =
+        data.pending_receives.values().map(Into::into).collect();
+    let pending_melts: Vec<FfiPendingMelt> = data.pending_melts.values().map(Into::into).collect();
+
+    FfiWalletSnapshot {
+        network: wallet.network().into(),
+        sqisign_pubkey_hex: sqisign_pubkey_hex.to_string(),
+        total_unspent_grains,
+        total_pending_send_grains,
+        total_pending_melt_grains,
+        total_retired_tree_grains,
+        federations,
+        balances,
+        notes,
+        pending_mints,
+        pending_sends,
+        pending_receives,
+        pending_melts,
+    }
+}
+
+/// Thread-safe, coroutine-friendly handle to a persisted multi-federation SIP-0002 eCash wallet.
+#[derive(uniffi::Object)]
+pub struct FfiWallet {
+    inner: Mutex<Wallet>,
+    sqisign_pubkey_hex: String,
+    network: FfiNetwork,
+}
+
+impl FfiWallet {
+    fn from_wallet(wallet: Wallet) -> Self {
+        let sqisign_pubkey_hex = hex::encode(wallet.sqisign_pubkey());
+        let network = wallet.network().into();
+        Self {
+            inner: Mutex::new(wallet),
+            sqisign_pubkey_hex,
+            network,
+        }
+    }
+}
+
+#[uniffi::export(async_runtime = "tokio")]
+impl FfiWallet {
+    /// Active network (`Mainnet`, `Testnet`, or `Devnet`) bound to this wallet.
+    pub fn network(&self) -> FfiNetwork {
+        self.network
+    }
+
+    /// This wallet's 83-byte SQIsign Round-3 Level 1 lock public key (166 lowercase hex chars).
+    pub fn sqisign_pubkey_hex(&self) -> String {
+        self.sqisign_pubkey_hex.clone()
+    }
+
+    /// Return the 24-word BIP-39 recovery mnemonic for backup display.
+    pub async fn mnemonic(&self) -> String {
+        let w = self.inner.lock().await;
+        w.mnemonic().to_string()
+    }
+
+    /// Return a complete point-in-time snapshot of balances, federations, notes, and pending ops.
+    pub async fn snapshot(&self) -> FfiWalletSnapshot {
+        let w = self.inner.lock().await;
+        build_snapshot(&w, &self.sqisign_pubkey_hex)
+    }
+
+    /// Return current per-federation balances.
+    pub async fn balances(&self) -> Vec<FfiFederationBalance> {
+        let w = self.inner.lock().await;
+        w.balances().into_iter().map(Into::into).collect()
+    }
+
+    /// Return total unspent balance in grains for a single federation.
+    pub async fn balance_for_federation(&self, federation_id: String) -> FfiResult<u64> {
+        let fed_id = parse_hash32_hex("federation_id", &federation_id)?;
+        let w = self.inner.lock().await;
+        Ok(w.balance_for_federation(&fed_id))
+    }
+
+    /// Update the configurable per-federation soft balance cap (in grains).
+    pub async fn set_soft_balance_cap(
+        &self,
+        federation_id: String,
+        cap_grains: u64,
+    ) -> FfiResult<()> {
+        let fed_id = parse_hash32_hex("federation_id", &federation_id)?;
+        let mut w = self.inner.lock().await;
+        w.set_soft_balance_cap(&fed_id, cap_grains)?;
+        Ok(())
+    }
+
+    /// Return the highest ML-DSA-65 quorum-attested BFT `epoch_timestamp` persisted for a federation.
+    pub async fn attested_epoch_timestamp(&self, federation_id: String) -> FfiResult<u64> {
+        let fed_id = parse_hash32_hex("federation_id", &federation_id)?;
+        let w = self.inner.lock().await;
+        Ok(w.attested_epoch_timestamp(&fed_id)?)
+    }
+
+    /// Join a federation from one or more bootstrap guardian URLs.
+    /// Enforces network match, normative `3M > 2N` quorum safety, deterministic `federation_id`,
+    /// and `M-of-N` ML-DSA-65 root attestation before persisting.
+    pub async fn join_federation(
+        &self,
+        bootstrap_urls: Vec<String>,
+        soft_balance_cap_grains: Option<u64>,
+    ) -> FfiResult<FfiFederationInfo> {
+        let mut w = self.inner.lock().await;
+        let info = w
+            .join_federation(&bootstrap_urls, soft_balance_cap_grains)
+            .await?;
+        Ok((&info).into())
+    }
+
+    /// Refresh federation metadata, fee policy, retired trees, and ML-DSA-65 attested root.
+    pub async fn sync_federation(&self, federation_id: String) -> FfiResult<FfiFederationInfo> {
+        let fed_id = parse_hash32_hex("federation_id", &federation_id)?;
+        let mut w = self.inner.lock().await;
+        let info = w.sync_federation(&fed_id).await?;
+        Ok((&info).into())
+    }
+
+    /// Reconcile local note states against the federation via privacy-padded `/v1/checkstate`.
+    /// Returns the number of local notes whose state changed.
+    pub async fn sync_note_states(&self, federation_id: String) -> FfiResult<u64> {
+        let fed_id = parse_hash32_hex("federation_id", &federation_id)?;
+        let mut w = self.inner.lock().await;
+        let updated = w.sync_note_states(&fed_id).await?;
+        Ok(updated as u64)
+    }
+
+    /// Migrate unspent notes from retired trees into the federation's active tree via cross-tree swap.
+    /// Returns the number of notes migrated.
+    pub async fn migrate_retired_notes(&self, federation_id: String) -> FfiResult<u64> {
+        let fed_id = parse_hash32_hex("federation_id", &federation_id)?;
+        let mut w = self.inner.lock().await;
+        let migrated = w.migrate_retired_notes(&fed_id).await?;
+        Ok(migrated as u64)
+    }
+
+    /// Request a Scruple L1 (`xsl2:` multisig) deposit quote to mint eCash.
+    pub async fn mint_quote(
+        &self,
+        federation_id: String,
+        amount_grains: u64,
+    ) -> FfiResult<FfiMintQuote> {
+        let fed_id = parse_hash32_hex("federation_id", &federation_id)?;
+        let mut w = self.inner.lock().await;
+        let quote = w.mint_quote(&fed_id, amount_grains).await?;
+        Ok(FfiMintQuote::from_quote(&quote, Some(hex::encode(fed_id))))
+    }
+
+    /// Poll an L1 deposit mint quote, verifying its `M-of-N` ML-DSA-65 attestation signatures.
+    pub async fn poll_mint_quote(
+        &self,
+        federation_id: String,
+        quote_id: String,
+    ) -> FfiResult<FfiMintQuote> {
+        let fed_id = parse_hash32_hex("federation_id", &federation_id)?;
+        let mut w = self.inner.lock().await;
+        let quote = w.poll_mint_quote(&fed_id, &quote_id).await?;
+        Ok(FfiMintQuote::from_quote(&quote, Some(hex::encode(fed_id))))
+    }
+
+    /// Claim eCash notes for a `PAID` deposit quote (zero STARK required; idempotent on retry).
+    pub async fn mint(&self, federation_id: String, quote_id: String) -> FfiResult<FfiMintResult> {
+        let fed_id = parse_hash32_hex("federation_id", &federation_id)?;
+        let mut w = self.inner.lock().await;
+        let (note, resp) = w.mint(&fed_id, &quote_id).await?;
+        Ok(FfiMintResult::new(&note, &resp))
+    }
+
+    /// Poll a deposit quote until `PAID` and immediately mint the resulting eCash note.
+    pub async fn mint_wait(
+        &self,
+        federation_id: String,
+        quote_id: String,
+        poll_interval_ms: u64,
+        timeout_ms: u64,
+    ) -> FfiResult<FfiMintResult> {
+        let fed_id = parse_hash32_hex("federation_id", &federation_id)?;
+        let mut w = self.inner.lock().await;
+        let (note, resp) = w
+            .mint_wait(
+                &fed_id,
+                &quote_id,
+                Duration::from_millis(poll_interval_ms.max(100)),
+                Duration::from_millis(timeout_ms.max(1_000)),
+            )
+            .await?;
+        Ok(FfiMintResult::new(&note, &resp))
+    }
+
+    /// Send an exact `amount_grains` portable `scashA...` bearer note (proves STARK `/v1/swap`).
+    pub async fn send(
+        &self,
+        federation_id: String,
+        amount_grains: u64,
+        memo: String,
+    ) -> FfiResult<FfiSendResult> {
+        let fed_id = parse_hash32_hex("federation_id", &federation_id)?;
+        let mut w = self.inner.lock().await;
+        let res = w.send(&fed_id, amount_grains, &memo).await?;
+        Ok(res.into())
+    }
+
+    /// Send an exact `amount_grains` note locked with a post-quantum SQIsign P2PK lock.
+    /// If `locktime_offset_secs` is `Some(offset)` (`> 0`), the sender can reclaim after
+    /// `attested_epoch_timestamp + offset`.
+    pub async fn send_p2pk(
+        &self,
+        federation_id: String,
+        amount_grains: u64,
+        receiver_pk_hex: String,
+        locktime_offset_secs: Option<u64>,
+        memo: String,
+    ) -> FfiResult<FfiSendResult> {
+        let fed_id = parse_hash32_hex("federation_id", &federation_id)?;
+        let receiver_pk = parse_pk83_hex("receiver_pk_hex", &receiver_pk_hex)?;
+        let mut w = self.inner.lock().await;
+        let locktime = match locktime_offset_secs {
+            None | Some(0) => 0,
+            Some(offset) => {
+                let _ = w.sync_federation(&fed_id).await?;
+                let attested_ts = w.attested_epoch_timestamp(&fed_id)?;
+                attested_ts
+                    .checked_add(offset)
+                    .ok_or_else(|| FfiWalletError::InvalidArgument {
+                        detail: "P2PK locktime overflow".into(),
+                    })?
+            }
+        };
+        let refund_pk = w.sqisign_pubkey();
+        let lock = LockDescriptor::P2pk(P2pkLock {
+            receiver_pk,
+            locktime,
+            refund_pk,
+        });
+        let res = w
+            .send_with_lock(&fed_id, amount_grains, &memo, Some(lock))
+            .await?;
+        Ok(res.into())
+    }
+
+    /// Resume an interrupted write-ahead send by its `request_id`.
+    pub async fn resume_pending_send(&self, request_id: String) -> FfiResult<FfiSendResult> {
+        let mut w = self.inner.lock().await;
+        let res = w.resume_pending_send(&request_id).await?;
+        Ok(res.into())
+    }
+
+    /// Receive an incoming `scashA...` token with mandatory swap-on-receipt into a fresh
+    /// receiver-HD-derived note with encrypted recovery hint. Auto-joins & verifies the
+    /// federation if not yet joined.
+    pub async fn receive(&self, token: String) -> FfiResult<FfiReceiveResult> {
+        let mut w = self.inner.lock().await;
+        let (note, swap) = w.receive(token.trim()).await?;
+        Ok(FfiReceiveResult::new(&note, &swap))
+    }
+
+    /// Melt (withdraw) eCash back to a Scruple L1 Bech32m address (`xsl1p...`/`xsl1z...` etc.).
+    /// `use_refund_note = false` selects Path A (Clean Un-spend, recommended default);
+    /// `true` selects Path B (BFT Refund-Note Mint).
+    pub async fn melt(
+        &self,
+        federation_id: String,
+        target_address: String,
+        amount_grains: u64,
+        speed: FfiMeltSpeed,
+        use_refund_note: bool,
+    ) -> FfiResult<FfiMeltSubmission> {
+        let fed_id = parse_hash32_hex("federation_id", &federation_id)?;
+        let mut w = self.inner.lock().await;
+        let sub = w
+            .melt(
+                &fed_id,
+                target_address.trim(),
+                amount_grains,
+                speed.into(),
+                use_refund_note,
+            )
+            .await?;
+        Ok(sub.into())
+    }
+
+    /// Poll a confirmation-atomic melt quote and reconcile local notes automatically on terminal
+    /// states (`Confirmed` or `Refunded`).
+    pub async fn poll_melt(
+        &self,
+        federation_id: String,
+        quote_id: String,
+    ) -> FfiResult<FfiMeltQuote> {
+        let fed_id = parse_hash32_hex("federation_id", &federation_id)?;
+        let mut w = self.inner.lock().await;
+        let quote = w.poll_melt(&fed_id, &quote_id).await?;
+        Ok((&quote).into())
+    }
+
+    /// Execute/retry an unsubmitted write-ahead pending melt by its `quote_id`.
+    pub async fn execute_pending_melt(&self, quote_id: String) -> FfiResult<FfiMeltSubmission> {
+        let mut w = self.inner.lock().await;
+        let sub = w.execute_pending_melt(&quote_id).await?;
+        Ok(sub.into())
+    }
+
+    /// Resume all interrupted sends, receives, mints, and melts persisted on disk.
+    pub async fn recover_pending(&self) -> FfiResult<FfiRecoverySummary> {
+        let mut w = self.inner.lock().await;
+        let summary = w.recover_pending().await?;
+        Ok(summary.into())
+    }
+
+    /// Scan a joined federation using privacy-padded `/v1/restore` + `/v1/checkstate` to recover
+    /// unspent seed-derived notes.
+    pub async fn restore_federation(
+        &self,
+        federation_id: String,
+        gap_limit: Option<u32>,
+    ) -> FfiResult<FfiRestoreSummary> {
+        let fed_id = parse_hash32_hex("federation_id", &federation_id)?;
+        let mut w = self.inner.lock().await;
+        let summary = w
+            .restore_federation(&fed_id, gap_limit.unwrap_or(DEFAULT_RESTORE_GAP_LIMIT))
+            .await?;
+        Ok(summary.into())
+    }
+
+    /// Create a post-quantum BLAKE3 + SQIsign HTLC invoice and persist its 32-byte preimage.
+    /// Optionally bind the invoice to a specific `federation_id`.
+    pub async fn htlc_create_invoice(
+        &self,
+        amount_grains: u64,
+        federation_id: Option<String>,
+    ) -> FfiResult<FfiHtlcInvoice> {
+        let fed_id = match federation_id {
+            Some(s) if !s.trim().is_empty() => Some(parse_hash32_hex("federation_id", &s)?),
+            _ => None,
+        };
+        let mut w = self.inner.lock().await;
+        let (invoice, preimage) = match fed_id {
+            Some(ref id) => w.htlc_create_invoice_for_federation(id, amount_grains)?,
+            None => w.htlc_create_invoice(amount_grains)?,
+        };
+        Ok(FfiHtlcInvoice::new(invoice, preimage))
+    }
+
+    /// Lock a post-quantum HTLC note on `federation_id` with `locktime_offset_secs > 0`.
+    pub async fn htlc_create_note(
+        &self,
+        federation_id: String,
+        amount_grains: u64,
+        htlc_digest_hex: String,
+        receiver_pk_hex: String,
+        locktime_offset_secs: u64,
+        memo: String,
+    ) -> FfiResult<FfiHtlcNoteResult> {
+        let fed_id = parse_hash32_hex("federation_id", &federation_id)?;
+        let htlc_digest = parse_hash32_hex("htlc_digest_hex", &htlc_digest_hex)?;
+        let receiver_pk = parse_pk83_hex("receiver_pk_hex", &receiver_pk_hex)?;
+        let mut w = self.inner.lock().await;
+        let (send_res, lock) = w
+            .htlc_create_note(
+                &fed_id,
+                amount_grains,
+                htlc_digest,
+                receiver_pk,
+                locktime_offset_secs,
+                &memo,
+            )
+            .await?;
+        Ok(FfiHtlcNoteResult::new(send_res, lock))
+    }
+
+    /// Claim an incoming HTLC `scashA...` note by supplying the 32-byte preimage hex.
+    pub async fn htlc_claim(
+        &self,
+        token: String,
+        preimage_hex: String,
+    ) -> FfiResult<FfiReceiveResult> {
+        let preimage = parse_hash32_hex("preimage_hex", &preimage_hex)?;
+        let mut w = self.inner.lock().await;
+        let (note, swap) = w.htlc_claim(token.trim(), preimage).await?;
+        Ok(FfiReceiveResult::new(&note, &swap))
+    }
+
+    /// Reclaim an expired HTLC or P2PK `scashA...` note after consensus `epoch_timestamp >= locktime`.
+    pub async fn htlc_refund(&self, token: String) -> FfiResult<FfiReceiveResult> {
+        let mut w = self.inner.lock().await;
+        let (note, swap) = w.htlc_refund(token.trim()).await?;
+        Ok(FfiReceiveResult::new(&note, &swap))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Top-level Async Constructors
+// ---------------------------------------------------------------------------
+
+/// Create a brand-new 24-word BIP-39 wallet on disk (optionally Argon2id + ChaCha20-Poly1305
+/// encrypted with `passphrase`).
+#[uniffi::export(async_runtime = "tokio")]
+pub async fn create_wallet(
+    wallet_dir: String,
+    network: FfiNetwork,
+    passphrase: Option<String>,
+    default_soft_cap_grains: Option<u64>,
+) -> FfiResult<FfiCreatedWallet> {
+    tokio::task::spawn_blocking(move || {
+        let (wallet, mnemonic) = Wallet::init(
+            wallet_dir,
+            network.into(),
+            passphrase,
+            default_soft_cap_grains,
+        )?;
+        Ok(FfiCreatedWallet {
+            wallet: Arc::new(FfiWallet::from_wallet(wallet)),
+            mnemonic,
+        })
+    })
+    .await
+    .map_err(|e| FfiWalletError::Storage {
+        detail: format!("wallet init task panicked: {e}"),
+    })?
+}
+
+/// Initialize a new wallet from an existing 24-word BIP-39 mnemonic without scanning federations yet.
+#[uniffi::export(async_runtime = "tokio")]
+pub async fn wallet_from_mnemonic(
+    wallet_dir: String,
+    network: FfiNetwork,
+    mnemonic_phrase: String,
+    passphrase: Option<String>,
+    default_soft_cap_grains: Option<u64>,
+) -> FfiResult<Arc<FfiWallet>> {
+    tokio::task::spawn_blocking(move || {
+        let wallet = Wallet::from_mnemonic(
+            wallet_dir,
+            network.into(),
+            &mnemonic_phrase,
+            passphrase,
+            default_soft_cap_grains,
+        )?;
+        Ok(Arc::new(FfiWallet::from_wallet(wallet)))
+    })
+    .await
+    .map_err(|e| FfiWalletError::Storage {
+        detail: format!("wallet from_mnemonic task panicked: {e}"),
+    })?
+}
+
+/// Open an existing persisted wallet and verify that its network matches `expected_network`.
+#[uniffi::export(async_runtime = "tokio")]
+pub async fn open_wallet(
+    wallet_dir: String,
+    expected_network: FfiNetwork,
+    passphrase: Option<String>,
+) -> FfiResult<Arc<FfiWallet>> {
+    tokio::task::spawn_blocking(move || {
+        let wallet = Wallet::open(wallet_dir, expected_network.into(), passphrase)?;
+        Ok(Arc::new(FfiWallet::from_wallet(wallet)))
+    })
+    .await
+    .map_err(|e| FfiWalletError::Storage {
+        detail: format!("wallet open task panicked: {e}"),
+    })?
+}
+
+/// Restore a wallet from a 24-word BIP-39 mnemonic across one or more federation URLs using
+/// privacy-padded `/v1/restore` + `/v1/checkstate` batches while preserving monotonic HD counters.
+#[uniffi::export(async_runtime = "tokio")]
+pub async fn restore_wallet(
+    wallet_dir: String,
+    network: FfiNetwork,
+    mnemonic_phrase: String,
+    passphrase: Option<String>,
+    federation_urls: Vec<String>,
+    gap_limit: Option<u32>,
+) -> FfiResult<FfiRestoredWallet> {
+    let (wallet, summaries) = Wallet::restore_from_mnemonic(
+        wallet_dir,
+        network.into(),
+        &mnemonic_phrase,
+        passphrase,
+        &federation_urls,
+        gap_limit,
+    )
+    .await?;
+    let ffi_wallet = tokio::task::spawn_blocking(move || Arc::new(FfiWallet::from_wallet(wallet)))
+        .await
+        .map_err(|e| FfiWalletError::Storage {
+            detail: format!("wallet key derivation task panicked: {e}"),
+        })?;
+    Ok(FfiRestoredWallet {
+        wallet: ffi_wallet,
+        summaries: summaries.into_iter().map(Into::into).collect(),
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Stateless Utility Functions (Offline UI Helpers)
+// ---------------------------------------------------------------------------
+
+/// Return `true` if a `wallet.json` file already exists inside `wallet_dir`.
+#[uniffi::export]
+pub fn wallet_exists(wallet_dir: String) -> bool {
+    WalletStore::new(wallet_dir, None).exists()
+}
+
+/// Strictly decode and verify a `scashA...` bearer token offline (4-byte BLAKE3 checksum,
+/// canonical LEB128 varints, amounts, lock descriptors) without mutating wallet state.
+#[uniffi::export]
+pub fn inspect_token(token: String) -> FfiResult<FfiTokenInfo> {
+    let decoded = TokenV1::decode_string(token.trim())?;
+    decoded.try_into()
+}
+
+/// Strictly validate a Scruple L1 address (Bech32m checksum + HRP match for `network`).
+#[uniffi::export]
+pub fn validate_address(address: String, network: FfiNetwork) -> FfiResult<FfiAddressInfo> {
+    let net: Network = network.into();
+    let trimmed = address.trim();
+    let (version, hash, _is_bech32m) = parse_address_for_network(trimmed, net)?;
+    Ok(FfiAddressInfo {
+        address: trimmed.to_string(),
+        network,
+        version,
+        is_multisig: version == ADDR_VERSION_MULTISIG_SQISIGN_L1,
+        hash_hex: hex::encode(hash),
+    })
+}
+
+/// Generate a fresh 24-word BIP-39 mnemonic phrase.
+#[uniffi::export]
+pub fn generate_mnemonic() -> FfiResult<String> {
+    Ok(generate_mnemonic_24()?.to_string())
+}
+
+/// Return `true` if `phrase` is a valid 24-word BIP-39 mnemonic phrase.
+#[uniffi::export]
+pub fn validate_mnemonic(phrase: String) -> bool {
+    parse_mnemonic_24(&phrase).is_ok()
+}
+
+/// Compute the BLAKE3 HTLC digest (`64-hex`) from a 32-byte preimage (`64-hex`).
+#[uniffi::export]
+pub fn compute_htlc_digest_hex(preimage_hex: String) -> FfiResult<String> {
+    let preimage = parse_hash32_hex("preimage_hex", &preimage_hex)?;
+    Ok(hex::encode(compute_htlc_digest(&preimage)))
+}
+
+/// Return protocol constants (`GRAINS_PER_SCRUPLE = 100_000_000`, `DUST_FLOOR = 5_000`).
+#[uniffi::export]
+pub fn grains_per_scruple() -> u64 {
+    GRAINS_PER_SCRUPLE
+}
+
+/// Return the Scruple L1 dust floor in grains (`5_000`).
+#[uniffi::export]
+pub fn dust_floor_grains() -> u64 {
+    DUST_FLOOR
+}

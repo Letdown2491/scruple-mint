@@ -1,0 +1,134 @@
+# Scruple eCash Kotlin SDK (`Android` + `JVM`)
+
+High-level, coroutine-native, reactive Kotlin SDK for **SIP-0002 v1.1 100% Post-Quantum Federated Scruple eCash**, backed by the pure-Rust [`scruple-cash-wallet`](../../crates/scruple-cash-wallet) engine via Mozilla UniFFI.
+
+Every cryptographic primitive — **Winterfell FRI STARK proofs**, **SQIsign Round-3 Level 1**, **NIST FIPS-204 ML-DSA-65 quorum attestations**, **depth-28 BLAKE3 Merkle subtrees**, and **Argon2id + ChaCha20-Poly1305 encrypted persistence** — runs in native Rust with zero C/C++ build dependencies and zero classical elliptic curves.
+
+---
+
+## Modules
+
+| Module | Artifact | Target | What it provides |
+| --- | --- | --- | --- |
+| `:scruple-cash-core` | `money.scruple:scruple-cash-core` | JVM + shared Kotlin | `ScrupleWallet`, live `StateFlow<WalletSnapshot>`, `Grains` exact currency type, `watchMintQuote` / `watchMelt` `Flow`s, `ScrupleToken` / `ScrupleAddress` / `ScrupleMnemonic` offline helpers, sealed `ScrupleError` hierarchy, UniFFI bindings |
+| `:scruple-cash-android` | `money.scruple:scruple-cash-android` | Android AAR (`minSdk 24+`) | Everything in `:scruple-cash-core` + `ScrupleAndroidWallet` (app-private `filesDir` + automatic hardware-backed **Android Keystore AES-256-GCM** encryption) + bundled `jniLibs` (`arm64-v8a`, `armeabi-v7a`, `x86_64`) |
+
+---
+
+## 5-Minute Android Wallet Example (Jetpack Compose)
+
+```kotlin
+import android.content.Context
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import kotlinx.coroutines.flow.collect
+import money.scruple.ecash.*
+import money.scruple.ecash.android.ScrupleAndroidWallet
+
+// 1. Open or create a Keystore-encrypted wallet in one line (safe on Main dispatcher)
+val startup = ScrupleAndroidWallet.openOrCreate(
+    context = appContext,
+    network = ScrupleNetwork.TESTNET,
+)
+val wallet = startup.wallet
+if (startup is OpenOrCreateResult.Created) {
+    // Show startup.mnemonic to the user for offline 24-word backup!
+}
+
+// 2. Join a federation (enforces network, 3M > 2N quorum, federation_id & ML-DSA-65 sigs)
+if (!wallet.state.value.hasJoinedFederations) {
+    wallet.joinFederation("https://g1.testnet.example.com")
+}
+
+// 3. Drive Jetpack Compose UI directly from live reactive StateFlow
+//    val state by wallet.state.collectAsState()
+//    Text(state.totalUnspent.formatXsl())  // e.g. "0.25 XSL"
+
+// 4. Deposit XSL from L1 -> eCash with real-time confirmation Flow
+val quote = wallet.requestMintQuote("0.5".xsl)
+// Show quote.address (txsl1z...) as QR code, then watch & auto-mint:
+wallet.watchMintQuote(quote.quoteId).collect { progress ->
+    when (progress) {
+        is MintProgress.WaitingForPayment -> showStatus("Send 0.5 XSL to ${quote.address}")
+        is MintProgress.Confirming -> showStatus("${progress.confirmations}/${progress.requiredConfirmations} confirmations")
+        is MintProgress.Minted -> showStatus("Minted ${progress.receipt.note.amount.formatXsl()}!")
+        else -> Unit
+    }
+}
+
+// 5. Send a portable `scashA...` bearer note (off-thread STARK proof)
+val sent = wallet.send(amount = 25_000.grains, memo = "coffee")
+shareQrOrClipboard(sent.token) // "scashA..."
+
+// 6. Inspect & receive an incoming `scashA...` token (mandatory swap-on-receipt!)
+val preview = ScrupleToken.inspect(scannedQr) // offline checksum + amount check
+val received = wallet.receive(scannedQr)      // swaps into receiver's HD seed note
+
+// 7. Withdraw (melt) back to a Scruple L1 address with confirmation-atomic Flow
+val meltSub = wallet.melt(
+    address = "txsl1p...",
+    amount = 50_000.grains,
+    speed = MeltSpeed.BATCHED,
+)
+wallet.watchMelt(meltSub.quote.quoteId).collect { progress ->
+    when (progress) {
+        is MeltProgress.Confirmed -> showStatus("Confirmed! txid=${progress.l1Txid}")
+        is MeltProgress.Refunded -> showStatus("Safely refunded (zero lost funds)")
+        else -> Unit
+    }
+}
+```
+
+---
+
+## Building Native Libraries & Artifacts
+
+From the `scruple-mint` repository root:
+
+```bash
+# 1. Build host JVM library + regenerate UniFFI Kotlin bindings
+./sdk/kotlin/scripts/build-native.sh jvm --release
+
+# 2. Cross-compile Android ABIs (arm64-v8a, armeabi-v7a, x86_64) into jniLibs/
+#    Auto-detects ANDROID_NDK_HOME or ~/Android/Sdk/ndk/*
+./sdk/kotlin/scripts/build-native.sh android --release
+
+# Or build both JVM and Android in one step:
+./sdk/kotlin/scripts/build-native.sh all --release
+```
+
+Then run JVM tests or assemble the Android AAR:
+
+```bash
+cd sdk/kotlin
+
+# Run JVM integration tests against the compiled Rust FFI library
+./gradlew :scruple-cash-core:test
+
+# Assemble Android AAR (sdk/kotlin/scruple-cash-android/build/outputs/aar/)
+./gradlew :scruple-cash-android:assembleRelease
+
+# Publish to local Maven (~/.m2/repository) for immediate use in Android/JVM apps
+./gradlew publishToMavenLocal
+```
+
+### Using from Local Maven in an Android App
+
+In your Android app's `settings.gradle.kts`, add `mavenLocal()`, then in `app/build.gradle.kts`:
+
+```kotlin
+dependencies {
+    implementation("money.scruple:scruple-cash-android:0.1.0")
+}
+```
+
+---
+
+## API Highlights
+
+- **`Grains` value class**: Exact 64-bit integer arithmetic (`1 XSL = 100,000,000 grains`, `DUST_FLOOR = 5,000 grains`), extension syntax (`50_000.grains`, `"0.25".xsl`), zero floating-point rounding bugs.
+- **Single- & Multi-Federation Ergonomics**: Omit `federationId` when your wallet has joined one federation; pass `federationId` explicitly for multi-federation apps.
+- **Typed Error Handling**: Catch `ScrupleError` and match exhaustively on `InsufficientBalance`, `SoftBalanceCapExceeded`, `NetworkMismatch`, `CryptoError`, `ApiError`, `TransportError`, `InvalidFederation`, `InvalidAttestation`, etc.
+- **Post-Quantum Locks & HTLCs**: `sendP2pk(...)`, `createHtlcInvoice(...)`, `createHtlcNote(...)`, `claimHtlc(...)`, `refundHtlc(...)`.
+- **Automatic Crash Recovery**: Write-ahead records for sends, receives, mints, and melts are resumed automatically via `recoverPending()` (or `autoRecover = true` on `open` / `openOrCreate`).
+- **24-Word Seed Restore**: `ScrupleWallet.restore(...)` / `ScrupleAndroidWallet.restore(...)` scans retired and active trees using privacy-padded `/v1/restore` + `/v1/checkstate` while preserving monotonic HD counters.

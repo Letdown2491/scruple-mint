@@ -1,0 +1,5 @@
+[bindings.kotlin]
+package_name = "money.scruple.ecash.ffi"
+cdylib_name = "scruple_cash_ffi"
+generate_immutable_records = true
+android = false

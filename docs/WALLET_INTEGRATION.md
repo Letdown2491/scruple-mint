@@ -30,7 +30,10 @@ scruple-cash-wallet = { git = "https://github.com/scruple-money/scruple-mint" }
 tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
 ```
 
-### Path B: Direct HTTP/JSON API (`scruple-mint-api`) — For Third-Party Clients & Services
+### Path B: Kotlin SDK (`sdk/kotlin`, Android & JVM) — Recommended for Android / Compose / JVM Wallets
+Use the ready-made coroutine-native Kotlin SDK in [`sdk/kotlin`](../sdk/kotlin/README.md) (`:scruple-cash-core` + `:scruple-cash-android`), backed by [`crates/scruple-cash-ffi`](../crates/scruple-cash-ffi) via Mozilla UniFFI. It provides `ScrupleWallet` with a reactive `StateFlow<WalletSnapshot>`, `Grains` exact currency helpers, `watchMintQuote` / `watchMelt` progress `Flow`s, offline `ScrupleToken` / `ScrupleAddress` inspection, and `ScrupleAndroidWallet` with automatic hardware-backed Android Keystore encryption.
+
+### Path C: Direct HTTP/JSON API (`scruple-mint-api`) — For Third-Party Clients & Services
 Non-Rust wallets, `scruple-pay` HTTP `402` gateways, and web/mobile clients can call the guardian HTTP/JSON API directly while using `scruple-cash-core` + `scruple-cash-zk` (or a compatible pure-Rust/WASM prover) for commitments, nullifiers, `scashA...` tokens, ML-DSA-65 verification, and STARK proving.
 
 ### HTTPS / Transport Note
