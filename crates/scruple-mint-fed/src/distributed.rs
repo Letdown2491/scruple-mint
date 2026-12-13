@@ -8,8 +8,12 @@
 //! signatures over the resulting Merkle root.
 
 use std::collections::BTreeSet;
+use std::fmt;
 
-use serde::{Deserialize, Serialize};
+use base64::engine::general_purpose::STANDARD as BASE64_STD;
+use base64::Engine;
+use serde::de::{self, SeqAccess, Visitor};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use scruple_cash_core::{
     blake3_domain, compute_mint_quote_attestation_digest, GuardianSignature, Hash32, MeltQuote,
@@ -49,6 +53,104 @@ pub const BFT_TAG_ACTION: u8 = 0x0A;
 
 /// Maximum forward view jump accepted in a single view-change quorum (prevents `u64::MAX` bombs).
 pub const MAX_VIEW_JUMP: u64 = 16;
+
+/// Compact base64 serde helper for ML-DSA-65 signatures and other large byte vectors in internal
+/// BFT messages and `redb` records (~2.7x smaller than JSON decimal byte arrays).
+///
+/// Deserialization accepts BOTH base64 strings and legacy JSON integer arrays (`[u8]`) so
+/// existing on-disk `redb` databases remain 100% readable without migration.
+///
+/// Note: one-way upgrade format — pre-upgrade binaries cannot decode base64 peer RPC messages or
+/// newly written `redb` rows. Upgrade clusters via a coordinated halt+backup or by upgrading at
+/// least `M` guardians together in one batch; rollback requires restoring a pre-upgrade DB backup.
+pub mod b64_bytes {
+    use super::*;
+
+    pub fn serialize<S: Serializer>(bytes: &[u8], s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(&BASE64_STD.encode(bytes))
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<u8>, D::Error> {
+        struct BytesOrB64Visitor;
+
+        impl<'de> Visitor<'de> for BytesOrB64Visitor {
+            type Value = Vec<u8>;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a base64 string or a legacy byte array")
+            }
+
+            fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                BASE64_STD
+                    .decode(v.trim())
+                    .map_err(|e| de::Error::custom(format!("invalid base64 bytes: {e}")))
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                let mut out = Vec::with_capacity(seq.size_hint().unwrap_or(0));
+                while let Some(b) = seq.next_element::<u8>()? {
+                    out.push(b);
+                }
+                Ok(out)
+            }
+        }
+
+        d.deserialize_any(BytesOrB64Visitor)
+    }
+}
+
+/// Optional variant of [`b64_bytes`] supporting `null`, base64 strings, and legacy `[u8]` arrays.
+pub mod b64_opt_bytes {
+    use super::*;
+
+    pub fn serialize<S: Serializer>(opt: &Option<Vec<u8>>, s: S) -> Result<S::Ok, S::Error> {
+        match opt {
+            Some(bytes) => s.serialize_some(&BASE64_STD.encode(bytes)),
+            None => s.serialize_none(),
+        }
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Vec<u8>>, D::Error> {
+        struct OptBytesOrB64Visitor;
+
+        impl<'de> Visitor<'de> for OptBytesOrB64Visitor {
+            type Value = Option<Vec<u8>>;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("null, a base64 string, or a legacy byte array")
+            }
+
+            fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
+                Ok(None)
+            }
+
+            fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+                Ok(None)
+            }
+
+            fn visit_some<D2: Deserializer<'de>>(self, d2: D2) -> Result<Self::Value, D2::Error> {
+                b64_bytes::deserialize(d2).map(Some)
+            }
+
+            fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                BASE64_STD
+                    .decode(v.trim())
+                    .map(Some)
+                    .map_err(|e| de::Error::custom(format!("invalid base64 bytes: {e}")))
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                let mut out = Vec::with_capacity(seq.size_hint().unwrap_or(0));
+                while let Some(b) = seq.next_element::<u8>()? {
+                    out.push(b);
+                }
+                Ok(Some(out))
+            }
+        }
+
+        d.deserialize_option(OptBytesOrB64Visitor)
+    }
+}
 
 /// Compute a canonical domain-separated BLAKE3 digest for a distributed BFT protocol message:
 /// `BLAKE3("scruple-ecash-bft-msg-v1" || u8(sub_tag) || payload_bytes)`.
@@ -241,6 +343,7 @@ pub struct MeltPartialSig {
     #[serde(with = "serde_partial_sigs")]
     pub sigs: Vec<(u8, [u8; SIG_LEN])>,
     /// Outer ML-DSA-65 signature by `guardian_id` authenticating this partial-sig message.
+    #[serde(with = "b64_bytes")]
     pub mldsa_sig: Vec<u8>,
 }
 
@@ -635,6 +738,7 @@ pub struct BftProposal {
     /// Its `action_digest` is cryptographically authenticated inside `PrepareVote::digest()` (C1).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub high_qc: Option<PrepareQc>,
+    #[serde(with = "b64_bytes")]
     pub proposer_sig: Vec<u8>,
 }
 
@@ -717,6 +821,7 @@ pub struct PrepareVote {
     pub proposal_hash: Hash32,
     pub action_digest: Hash32,
     pub voter_id: u8,
+    #[serde(with = "b64_bytes")]
     pub sig: Vec<u8>,
 }
 
@@ -798,12 +903,14 @@ impl PrepareQc {
     }
 }
 
-/// Phase-2 PreCommit request carrying a [`BftProposal`] and its verified Phase-1 [`PrepareQc`]
+/// Phase-2 PreCommit request carrying an optional [`BftProposal`] (omitted when the target peer
+/// already received and cached the proposal in Phase 1) and its verified Phase-1 [`PrepareQc`]
 /// so followers durably lock `locked_prepare_qc` + `locked_action_digest` in `redb` BEFORE any
 /// replica enters Phase-3 Commit (C1).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PreCommitRequest {
-    pub proposal: BftProposal,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proposal: Option<BftProposal>,
     pub prepare_qc: PrepareQc,
 }
 
@@ -817,6 +924,7 @@ pub struct PreCommitVote {
     pub proposal_hash: Hash32,
     pub action_digest: Hash32,
     pub voter_id: u8,
+    #[serde(with = "b64_bytes")]
     pub sig: Vec<u8>,
 }
 
@@ -912,11 +1020,17 @@ pub struct CommitVote {
     pub result_anchor_root: Hash32,
     pub epoch_timestamp: u64,
     pub voter_id: u8,
+    #[serde(with = "b64_bytes")]
     pub commit_sig: Vec<u8>,
+    #[serde(with = "b64_bytes")]
     pub attestation_sig: Vec<u8>,
     /// Optional ML-DSA-65 signature over `compute_mint_quote_attestation_digest` (populated on
     /// `BftAction::CreateMintQuote` commits for C7 quorum-attested deposit addresses).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "b64_opt_bytes"
+    )]
     pub mint_quote_sig: Option<Vec<u8>>,
 }
 
@@ -1107,6 +1221,7 @@ pub struct ViewChangeMsg {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub locked_proposal: Option<Box<BftProposal>>,
     pub sender_id: u8,
+    #[serde(with = "b64_bytes")]
     pub sig: Vec<u8>,
 }
 

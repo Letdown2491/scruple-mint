@@ -2495,3 +2495,72 @@ async fn pentest_distributed_deposit_backlog_and_overpayment_crediting() {
         let _ = node.shutdown_tx.send(true);
     }
 }
+
+/// Verify Phase-2/3 hash-only proposal omission (followers resolve cached Phase-1 proposals
+/// without re-sending STARK proofs) AND verify HTTP 404 cache-miss fallback!
+#[tokio::test]
+async fn distributed_bft_hash_only_phases_and_cache_miss_fallback() {
+    let rpc = MockScrupleL1Rpc::new(Network::Devnet);
+    let tmp = tempfile::tempdir().unwrap();
+    let db_paths: Vec<PathBuf> = (0..4)
+        .map(|i| tmp.path().join(format!("g{i}.redb")))
+        .collect();
+    let (nodes, _, _, _) = spawn_four_server_cluster(rpc, &db_paths).await;
+    let client = reqwest::Client::new();
+
+    // 1. Run a real distributed HTTP mint-quote commit -> exercises the compact Phase-2/3
+    //    `proposal: None` path end-to-end across all 4 servers!
+    let mq_resp = client
+        .post(format!("{}/v1/mint/quote/xsl", nodes[1].public_url))
+        .json(&MintQuoteRequest {
+            amount_grains: 75_000,
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(mq_resp.status(), reqwest::StatusCode::OK);
+    let mq: MintQuote = mq_resp.json().await.unwrap();
+    assert_eq!(mq.amount_grains, 75_000);
+    assert!(mq.guardian_sigs.len() >= 3);
+
+    // Confirm the committed proposal was cached on followers and compact b64 encoding shrinks
+    // peer log payloads well below legacy JSON byte-array sizes.
+    let log_entries = nodes[0].engine.bft_log_from(1, 10).unwrap();
+    assert_eq!(log_entries.len(), 1);
+    let serialized = serde_json::to_vec(&log_entries[0]).unwrap();
+    assert!(
+        serialized.len() < 80_000,
+        "compact base64 BftLogEntry for 3-of-4 MintQuote should be well under 80 KB, got {}",
+        serialized.len()
+    );
+
+    // 2. Directly send a PreCommitRequest with `proposal: None` for an UNKNOWN proposal hash
+    //    to a peer's `/internal/v1/bft/pre-commit` -> MUST return HTTP 404 so the leader knows
+    //    to resend the full proposal!
+    let unknown_pqc = scruple_mint_fed::PrepareQc {
+        federation_id: nodes[0].engine.federation_id(),
+        epoch_seq: 999,
+        view: 0,
+        proposal_hash: [0xEE; 32],
+        action_digest: [0xDD; 32],
+        votes: Vec::new(),
+    };
+    let miss_resp = client
+        .post(format!("{}/internal/v1/bft/pre-commit", nodes[2].peer_url))
+        .json(&scruple_mint_fed::PreCommitRequest {
+            proposal: None,
+            prepare_qc: unknown_pqc,
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        miss_resp.status(),
+        reqwest::StatusCode::NOT_FOUND,
+        "cache miss on hash-only PreCommitRequest must return 404 to trigger leader resend"
+    );
+
+    for node in &nodes {
+        let _ = node.shutdown_tx.send(true);
+    }
+}

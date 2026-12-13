@@ -11,11 +11,12 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use axum::extract::{DefaultBodyLimit, OriginalUri, Query, State};
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
 
+use scruple_cash_core::Hash32;
 use scruple_mint_fed::{
     BftActionOutcome, BftLogEntry, BftProposal, CommitVote, DepositObservation,
     FastConfReorgObservation, FedError, MeltPartialSig, PreCommitRequest, PreCommitVote,
@@ -36,6 +37,11 @@ pub const DEFAULT_PEER_MAX_BODY_BYTES: usize = 4 * 1024 * 1024;
 /// Maximum log entries returned per `GET /internal/v1/bft/log` request (also capped by
 /// `DEFAULT_LOG_SYNC_MAX_BYTES = 2 MiB`, M5).
 pub const MAX_LOG_PAGE_LIMIT: usize = 500;
+
+/// Informational response header returned by `GET /internal/v1/bft/log` reporting the lowest
+/// `epoch_seq` still retained in the responder's `BFT_LOG_TABLE` so a lagging guardian can detect
+/// when all peers have pruned past its `local_seq + 1`.
+pub const HEADER_BFT_LOG_EARLIEST_SEQ: &str = "x-bft-log-earliest-seq";
 
 #[derive(Debug, Deserialize)]
 pub struct LogQuery {
@@ -160,10 +166,74 @@ where
         let _ = driver.sync_from_peers().await;
     }
 
+    let prop_for_cache = proposal.clone();
     let vote = tokio::task::spawn_blocking(move || engine.handle_prepare(&proposal))
         .await
         .map_err(|e| ApiError::internal(format!("worker join error: {e}")))??;
+    driver
+        .cache_proposal(vote.proposal_hash, prop_for_cache)
+        .await;
     Ok(Json(vote))
+}
+
+/// Resolve the full [`BftProposal`] for a Phase-2 `PreCommit` or Phase-3 `Commit` request:
+/// uses the inline proposal when supplied, otherwise looks up `expected_prop_hash` in the
+/// guardian's bounded Phase-1 proposal cache, durable `BFT_LOCK_TABLE` lock, or committed
+/// `BFT_LOG_TABLE` (returning HTTP `404` on cache miss so the leader transparently resends).
+async fn resolve_peer_proposal<R, V>(
+    driver: &DistributedBftDriver<R, V>,
+    inline_proposal: Option<BftProposal>,
+    expected_epoch_seq: u64,
+    expected_prop_hash: Hash32,
+) -> Result<BftProposal, ApiError>
+where
+    R: ScrupleL1Rpc + 'static,
+    V: StarkVerifier + 'static,
+{
+    if let Some(proposal) = inline_proposal {
+        return Ok(proposal);
+    }
+    if let Some(cached) = driver.get_cached_proposal(&expected_prop_hash).await {
+        return Ok(cached);
+    }
+    let engine = Arc::clone(driver.engine());
+    let persisted =
+        tokio::task::spawn_blocking(move || -> Result<Option<BftProposal>, FedError> {
+            if let Ok(replica) = engine.bft_replica_state() {
+                if let Some(locked) = replica.locked_proposal {
+                    if locked.envelope_digest() == expected_prop_hash {
+                        return Ok(Some(*locked));
+                    }
+                }
+            }
+            if let Ok(mut entries) = engine.bft_log_from(expected_epoch_seq, 1) {
+                if let Some(entry) = entries.pop() {
+                    if entry.epoch_seq == expected_epoch_seq
+                        && entry.proposal.envelope_digest() == expected_prop_hash
+                    {
+                        return Ok(Some(entry.proposal));
+                    }
+                }
+            }
+            Ok(None)
+        })
+        .await
+        .map_err(|e| ApiError::internal(format!("worker join error: {e}")))??;
+
+    if let Some(proposal) = persisted {
+        driver
+            .cache_proposal(expected_prop_hash, proposal.clone())
+            .await;
+        return Ok(proposal);
+    }
+    Err(ApiError::new(
+        StatusCode::NOT_FOUND,
+        codes::NOT_FOUND,
+        format!(
+            "proposal {} not cached on peer; resend full proposal",
+            hex::encode(expected_prop_hash)
+        ),
+    ))
 }
 
 async fn handle_peer_pre_commit<R, V>(
@@ -174,10 +244,18 @@ where
     R: ScrupleL1Rpc + 'static,
     V: StarkVerifier + 'static,
 {
+    let proposal = resolve_peer_proposal(
+        &driver,
+        req.proposal,
+        req.prepare_qc.epoch_seq,
+        req.prepare_qc.proposal_hash,
+    )
+    .await?;
+
     // C1 + M1: Verify proposer ML-DSA-65 signature & inspect replica state off the async runtime.
     let engine = Arc::clone(driver.engine());
     let eng_chk = Arc::clone(&engine);
-    let prop_chk = req.proposal.clone();
+    let prop_chk = proposal.clone();
     let replica = tokio::task::spawn_blocking(move || {
         if prop_chk.federation_id != eng_chk.federation_id() {
             return Err(FedError::Quorum(
@@ -191,15 +269,18 @@ where
     .map_err(|e| ApiError::internal(format!("worker join error: {e}")))?
     .map_err(map_auth_err)?;
 
-    if req.proposal.epoch_seq > replica.current_epoch_seq + 1 {
+    if proposal.epoch_seq > replica.current_epoch_seq + 1 {
         let _ = driver.sync_from_peers().await;
     }
 
-    let vote = tokio::task::spawn_blocking(move || {
-        engine.handle_pre_commit(&req.proposal, &req.prepare_qc)
-    })
-    .await
-    .map_err(|e| ApiError::internal(format!("worker join error: {e}")))??;
+    let prop_for_cache = proposal.clone();
+    let vote =
+        tokio::task::spawn_blocking(move || engine.handle_pre_commit(&proposal, &req.prepare_qc))
+            .await
+            .map_err(|e| ApiError::internal(format!("worker join error: {e}")))??;
+    driver
+        .cache_proposal(vote.proposal_hash, prop_for_cache)
+        .await;
     Ok(Json(vote))
 }
 
@@ -211,9 +292,17 @@ where
     R: ScrupleL1Rpc + 'static,
     V: StarkVerifier + 'static,
 {
+    let proposal = resolve_peer_proposal(
+        &driver,
+        req.proposal,
+        req.prepare_qc.epoch_seq,
+        req.prepare_qc.proposal_hash,
+    )
+    .await?;
+
     let engine = Arc::clone(driver.engine());
     let eng_chk = Arc::clone(&engine);
-    let prop_chk = req.proposal.clone();
+    let prop_chk = proposal.clone();
     let replica = tokio::task::spawn_blocking(move || {
         if prop_chk.federation_id != eng_chk.federation_id() {
             return Err(FedError::Quorum(
@@ -227,12 +316,12 @@ where
     .map_err(|e| ApiError::internal(format!("worker join error: {e}")))?
     .map_err(map_auth_err)?;
 
-    if req.proposal.epoch_seq > replica.current_epoch_seq + 1 {
+    if proposal.epoch_seq > replica.current_epoch_seq + 1 {
         let _ = driver.sync_from_peers().await;
     }
 
     let (vote, _outcome) = tokio::task::spawn_blocking(move || {
-        engine.handle_commit(&req.proposal, &req.prepare_qc, &req.pre_commit_qc)
+        engine.handle_commit(&proposal, &req.prepare_qc, &req.pre_commit_qc)
     })
     .await
     .map_err(|e| ApiError::internal(format!("worker join error: {e}")))??;
@@ -301,7 +390,7 @@ async fn handle_peer_log<R, V>(
     headers: HeaderMap,
     OriginalUri(uri): OriginalUri,
     Query(q): Query<LogQuery>,
-) -> Result<Json<Vec<BftLogEntry>>, ApiError>
+) -> Result<(HeaderMap, Json<Vec<BftLogEntry>>), ApiError>
 where
     R: ScrupleL1Rpc + 'static,
     V: StarkVerifier + 'static,
@@ -319,12 +408,21 @@ where
     let from_seq = q.from_seq.max(1);
     let limit = q.limit.clamp(1, MAX_LOG_PAGE_LIMIT);
     // M5: Enforce 2 MiB JSON serialized byte budget well below `DEFAULT_PEER_MAX_BODY_BYTES`.
-    let entries = tokio::task::spawn_blocking(move || {
-        engine.bft_log_from_budget(from_seq, limit, DEFAULT_LOG_SYNC_MAX_BYTES)
+    let (entries, earliest_seq) = tokio::task::spawn_blocking(move || {
+        let entries = engine.bft_log_from_budget(from_seq, limit, DEFAULT_LOG_SYNC_MAX_BYTES)?;
+        let earliest = engine.earliest_bft_log_seq()?;
+        Ok::<_, FedError>((entries, earliest))
     })
     .await
     .map_err(|e| ApiError::internal(format!("worker join error: {e}")))??;
-    Ok(Json(entries))
+    let mut resp_headers = HeaderMap::new();
+    if let Some(earliest) = earliest_seq {
+        resp_headers.insert(
+            HeaderName::from_static(HEADER_BFT_LOG_EARLIEST_SEQ),
+            HeaderValue::from(earliest),
+        );
+    }
+    Ok((resp_headers, Json(entries)))
 }
 
 async fn handle_peer_deposit_obs<R, V>(
