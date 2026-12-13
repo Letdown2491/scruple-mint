@@ -2728,3 +2728,365 @@ async fn pentest_wallet_pending_receive_409_reconciles_onchain_note_and_melt_bre
     let _ = tx.send(true);
     let _ = handle.await;
 }
+
+/// Pen-test Round 2 wallet regressions:
+/// - #3: `mint`, `mint_wait`, and `recover_pending` follow `additional_quote_ids` on top-ups
+/// - #4: `send` rejects `amount <= swap_fee` (prevents stranding 1-grain dust tokens)
+/// - #5: Re-receiving an already-received token on the same wallet returns idempotent `Ok`
+/// - #6: Cloned-wallet concurrent-melt loser clears stale `pending_melt` cleanly
+#[tokio::test]
+async fn pentest_round2_wallet_regressions() {
+    let rpc = MockScrupleL1Rpc::new(Network::Devnet);
+    let cold_seed = [0x53u8; 64];
+    let hot_seed = [0x63u8; 64];
+    let kp0 = GuardianBftKeypair::from_seed(0, &[0x43; 32]);
+    let mut cfg = FederationConfig::default_for_network(
+        Network::Devnet,
+        1,
+        vec![GuardianDescriptor {
+            guardian_id: 0,
+            name: "g0".into(),
+            url: "http://127.0.0.1".into(),
+            mldsa65_pk: kp0.public_key.to_vec(),
+            cold_master_pk: scruple_cash_core::derive_multisig_pubkey(
+                &cold_seed,
+                scruple_mint_fed::COLD_VAULT_ACCOUNT,
+                0,
+            ),
+            hot_master_pk: scruple_cash_core::derive_multisig_pubkey(
+                &hot_seed,
+                scruple_mint_fed::HOT_POOL_ACCOUNT,
+                0,
+            ),
+        }],
+        1_800_000_000,
+    );
+    cfg.custody_mode = scruple_cash_core::CustodyMode::SingleNodeDev;
+    cfg.fees.swap_fee_grains = 1;
+    cfg.fees.min_melt_fee_reserve_grains = 5_000;
+    let quorum = GuardianQuorum::new(1, &cfg.guardians, vec![kp0]).unwrap();
+    let mut vault_keys =
+        VaultKeyManager::from_seeds_for_setup(Network::Devnet, 1, &[cold_seed], vec![hot_seed], 8)
+            .unwrap();
+    let hot0 = vault_keys
+        .derive_address(scruple_mint_fed::VaultTier::HotPayoutPool, 0)
+        .unwrap();
+    rpc.credit_confirmed_outputs(vec![Output::new_v2(hot0.addr_hash, 5_000_000)]);
+    rpc.mine_empty_blocks(3);
+
+    let engine = Arc::new(
+        FederationEngine::new(
+            cfg,
+            quorum,
+            vault_keys,
+            FedStorage::in_memory().unwrap(),
+            rpc.clone(),
+            ScrupleCashZkVerifier,
+        )
+        .unwrap(),
+    );
+    engine.tick_l1_sync().unwrap();
+
+    let listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
+        .await
+        .unwrap();
+    let base_url = format!("http://{}", listener.local_addr().unwrap());
+    let (tx, rx) = watch::channel(false);
+    let router = build_router(ApiState::new(
+        Arc::clone(&engine),
+        ApiConfig {
+            rate_limit: RateLimitConfig::permissive(),
+            ..ApiConfig::default()
+        },
+    ));
+    let handle = tokio::spawn(async move {
+        let _ = serve_listener(listener, router, rx).await;
+    });
+
+    let tmp = tempfile::tempdir().unwrap();
+    let alice_dir = tmp.path().join("alice");
+    let bob_dir = tmp.path().join("bob");
+    let bob_clone_dir = tmp.path().join("bob_clone");
+
+    let (mut alice, _) = Wallet::init(&alice_dir, Network::Devnet, None, Some(10_000_000)).unwrap();
+    let (mut bob, _) = Wallet::init(&bob_dir, Network::Devnet, None, Some(10_000_000)).unwrap();
+
+    let fed_info = alice
+        .join_federation(std::slice::from_ref(&base_url), None)
+        .await
+        .unwrap();
+    let fed_id = fed_info.federation_id;
+    bob.join_federation(std::slice::from_ref(&base_url), None)
+        .await
+        .unwrap();
+
+    // 1. Mint initial 200,000-grain quote on Alice.
+    let q = alice.mint_quote(&fed_id, 200_000).await.unwrap();
+    let (_v, dep_hash) = parse_bech32m_for_network(&q.address, Network::Devnet).unwrap();
+    rpc.credit_confirmed_outputs(vec![Output::new_v2(dep_hash, 200_000)]);
+    rpc.mine_empty_blocks(3);
+    engine.tick_l1_sync().unwrap();
+    let (note0, _) = alice.mint(&fed_id, &q.quote_id).await.unwrap();
+    assert_eq!(note0.amount, 200_000);
+    assert_eq!(alice.balance_for_federation(&fed_id), 200_000);
+
+    // --- #3a: Top-up to already-ISSUED primary quote -> `mint_wait` follows `additional_quote_ids` ---
+    rpc.credit_confirmed_outputs(vec![Output::new_v2(dep_hash, 50_000)]);
+    rpc.mine_empty_blocks(3);
+    engine.tick_l1_sync().unwrap();
+    let (topup_note1, _) = alice
+        .mint_wait(
+            &fed_id,
+            &q.quote_id,
+            Duration::from_millis(50),
+            Duration::from_secs(3),
+        )
+        .await
+        .expect("#3: mint_wait on ISSUED primary quote must follow PAID supplemental quote");
+    assert_eq!(topup_note1.amount, 50_000);
+    assert_eq!(alice.balance_for_federation(&fed_id), 250_000);
+
+    // --- #3b: Second top-up -> `recover_pending` automatically discovers & mints supplemental quote ---
+    rpc.credit_confirmed_outputs(vec![Output::new_v2(dep_hash, 25_000)]);
+    rpc.mine_empty_blocks(3);
+    engine.tick_l1_sync().unwrap();
+    let rec_topup = alice.recover_pending().await.unwrap();
+    assert!(
+        rec_topup.errors.is_empty(),
+        "recover_pending top-up errors: {:?}",
+        rec_topup.errors
+    );
+    assert_eq!(
+        rec_topup.recovered_mints.len(),
+        1,
+        "#3: recover_pending must auto-mint supplemental quote from recent_issued_mint_quotes"
+    );
+    assert_eq!(alice.balance_for_federation(&fed_id), 275_000);
+
+    // --- #4: Sender MUST reject amount <= swap_fee (1 grain), while 2 grains succeeds ---
+    let err_dust = alice.send(&fed_id, 1, "dust").await.unwrap_err();
+    assert!(
+        matches!(err_dust, WalletError::InvalidArgument(ref m) if m.contains("swap fee")),
+        "#4: sending 1 grain (<= swap_fee=1) must fail with InvalidArgument, got {err_dust:?}"
+    );
+    let sent2 = alice.send(&fed_id, 2, "min-ok").await.unwrap();
+    let (bob_note_1, _) = bob.receive(&sent2.token).await.unwrap();
+    assert_eq!(bob_note_1.amount, 1);
+
+    // --- #5: Re-receiving the exact same token on Bob returns idempotent Ok (no 409, no counter burn) ---
+    let counter_before = bob.data().counters.peek(&fed_id, 0);
+    let (replay_note, replay_swap) = bob
+        .receive(&sent2.token)
+        .await
+        .expect("#5: replaying already-received token to same wallet must succeed idempotently");
+    assert_eq!(replay_note.id, bob_note_1.id);
+    assert_eq!(replay_note.amount, 1);
+    assert_eq!(replay_swap.leaf_indices, vec![bob_note_1.leaf_index]);
+    assert_eq!(
+        bob.data().counters.peek(&fed_id, 0),
+        counter_before,
+        "#5: idempotent token replay must not burn an HD counter"
+    );
+    assert_eq!(bob.balance_for_federation(&fed_id), 1);
+
+    // --- #6: Cloned-wallet concurrent-melt loser clears stale `pending_melt` cleanly ---
+    // Send 50,000 grains from Alice to Bob, then clone Bob's wallet directory on disk!
+    let sent_big = alice.send(&fed_id, 50_001, "for-melt").await.unwrap();
+    bob.receive(&sent_big.token).await.unwrap();
+    assert_eq!(bob.balance_for_federation(&fed_id), 50_001);
+
+    std::fs::create_dir_all(&bob_clone_dir).unwrap();
+    std::fs::copy(
+        bob_dir.join("wallet.json"),
+        bob_clone_dir.join("wallet.json"),
+    )
+    .unwrap();
+    let mut bob_clone = Wallet::open(&bob_clone_dir, Network::Devnet, None).unwrap();
+
+    let dest = scruple_cash_core::format_address_bech32m(
+        Network::Devnet,
+        scruple_cash_core::ADDR_VERSION_SQISIGN_L1,
+        &[0x92; 32],
+    );
+    // Bob (winner) melts 10,000 (+ 5,000 fee_reserve = 15,000) using the 50,000-grain note.
+    let winner_sub = bob
+        .melt(&fed_id, &dest, 10_000, MeltSpeed::Batched, false)
+        .await
+        .unwrap();
+    assert_eq!(winner_sub.melt_amount_grains, 15_000);
+
+    // Bob's clone tries to melt the same note while winner's melt is still `Pending` -> gets 409!
+    let loser_err = bob_clone
+        .melt(&fed_id, &dest, 10_000, MeltSpeed::Batched, false)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(loser_err, WalletError::Api { status: 409, .. }),
+        "concurrent clone melt must fail with 409, got {loser_err:?}"
+    );
+    assert_eq!(bob_clone.data().pending_melts.len(), 1);
+
+    // Confirm winner's melt on L1 so the shared input nullifier transitions Pending -> Spent!
+    let batch_rep = engine.tick_melt_batch().unwrap();
+    assert!(
+        batch_rep.l1_txid.is_some(),
+        "winner melt batch must broadcast"
+    );
+    rpc.mine_mempool_block();
+    rpc.mine_empty_blocks(3);
+    engine.tick_l1_sync().unwrap(); // confirm batch
+    let winner_polled = bob
+        .poll_melt(&fed_id, &winner_sub.quote.quote_id)
+        .await
+        .unwrap();
+    assert_eq!(winner_polled.state, scruple_cash_core::MeltState::Confirmed);
+
+    // Now Bob's clone runs `recover_pending()` -> MUST clear stale PendingMeltRecord & set pending_melt_grains == 0!
+    let loser_rec = bob_clone.recover_pending().await.unwrap();
+    assert!(
+        loser_rec.errors.is_empty(),
+        "#6: recover_pending on concurrent-melt loser must clear without errors, got: {:?}",
+        loser_rec.errors
+    );
+    assert!(
+        bob_clone.data().pending_melts.is_empty(),
+        "#6: stale pending_melts entry must be cleared"
+    );
+    let clone_bals = bob_clone.balances();
+    let fed_hex = hex::encode(fed_id);
+    let clone_fed_bal = clone_bals
+        .iter()
+        .find(|b| b.federation_id == fed_hex)
+        .unwrap();
+    assert_eq!(
+        clone_fed_bal.pending_melt_grains, 0,
+        "#6: stale pending_melt_grains must drop to 0"
+    );
+
+    // --- #7: `recover_pending()` mints BOTH fresh `PAID` primary and its auto-split supplementals,
+    //     and `mint()` skips bogus/404 entries in `additional_quote_ids` without aborting ---
+    let q_auto = alice.mint_quote(&fed_id, 60_000).await.unwrap();
+    let (_v2, dep_hash2) = parse_bech32m_for_network(&q_auto.address, Network::Devnet).unwrap();
+    rpc.credit_confirmed_outputs(vec![Output::new_v2(dep_hash2, 60_000)]);
+    rpc.mine_empty_blocks(3);
+    engine.tick_l1_sync().unwrap();
+    let bal_before_auto = alice.balance_for_federation(&fed_id);
+    let rec_primary = alice.recover_pending().await.unwrap();
+    assert!(
+        rec_primary.errors.is_empty(),
+        "recover_pending on fresh Paid primary errors: {:?}",
+        rec_primary.errors
+    );
+    assert_eq!(rec_primary.recovered_mints, vec![q_auto.quote_id.clone()]);
+    assert_eq!(
+        alice.balance_for_federation(&fed_id),
+        bal_before_auto + 60_000,
+        "recover_pending must mint fresh Paid primary quotes"
+    );
+
+    // --- #8: Mixed Spent + Pending inputs on conflicted unsubmitted melt MUST NOT orphan note ---
+    // Give a fresh wallet `charlie` exactly two notes (25,000 + 25,000), clone it, spend note A
+    // to Confirmed (`Spent`) and lock note B in an unconfirmed melt (`Pending`). Then clone
+    // attempts a multi-input melt spanning both notes -> 409 -> `recover_pending` MUST retain
+    // `PendingMeltRecord` until note B resolves, then clear cleanly with zero orphaned notes!
+    let charlie_dir = tmp.path().join("charlie");
+    let charlie_clone_dir = tmp.path().join("charlie_clone");
+    let (mut charlie, _) =
+        Wallet::init(&charlie_dir, Network::Devnet, None, Some(10_000_000)).unwrap();
+    charlie
+        .join_federation(std::slice::from_ref(&base_url), None)
+        .await
+        .unwrap();
+    let sent_a = alice.send(&fed_id, 25_001, "mixed-a").await.unwrap();
+    let sent_b = alice.send(&fed_id, 25_001, "mixed-b").await.unwrap();
+    charlie.receive(&sent_a.token).await.unwrap();
+    charlie.receive(&sent_b.token).await.unwrap();
+
+    std::fs::create_dir_all(&charlie_clone_dir).unwrap();
+    std::fs::copy(
+        charlie_dir.join("wallet.json"),
+        charlie_clone_dir.join("wallet.json"),
+    )
+    .unwrap();
+    let mut charlie_clone = Wallet::open(&charlie_clone_dir, Network::Devnet, None).unwrap();
+
+    // Winner Charlie locks note A in batch 1 (Broadcast, still `Pending`) and note B in an
+    // unbatched melt (also `Pending`), so `charlie_clone`'s `sync_note_states` still sees both
+    // notes before hitting 409 on the multi-input melt!
+    let win_a = charlie
+        .melt(&fed_id, &dest, 15_000, MeltSpeed::Batched, false)
+        .await
+        .unwrap();
+    let batch_a = engine.tick_melt_batch().unwrap();
+    assert!(batch_a.l1_txid.is_some());
+
+    let win_b = charlie
+        .melt(&fed_id, &dest, 15_000, MeltSpeed::Batched, false)
+        .await
+        .unwrap();
+
+    // Clone tries to melt 35,000 (+ 5,000 fee_reserve = 40,000), requiring BOTH 25,000 notes -> 409!
+    let mixed_err = charlie_clone
+        .melt(&fed_id, &dest, 35_000, MeltSpeed::Batched, false)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(mixed_err, WalletError::Api { status: 409, .. }),
+        "expected 409 Conflict on multi-input clone melt, got {mixed_err:?}"
+    );
+    assert_eq!(charlie_clone.data().pending_melts.len(), 1);
+
+    // Confirm ONLY batch 1 (`win_a`): note A is now `Spent` while note B is STILL `Pending`!
+    rpc.mine_mempool_block();
+    rpc.mine_empty_blocks(3);
+    engine.tick_l1_sync().unwrap();
+    assert_eq!(
+        charlie
+            .poll_melt(&fed_id, &win_a.quote.quote_id)
+            .await
+            .unwrap()
+            .state,
+        scruple_cash_core::MeltState::Confirmed
+    );
+
+    // Calling recover_pending while note A is `Spent` and note B is still `Pending` MUST retain
+    // `PendingMeltRecord` so note B is NEVER orphaned in `PendingMelt`!
+    let _ = charlie_clone.recover_pending().await.unwrap();
+    assert_eq!(
+        charlie_clone.data().pending_melts.len(),
+        1,
+        "recover_pending must retain PendingMeltRecord until every input resolves from Pending"
+    );
+
+    // Once win_b confirms on L1, note B transitions Pending -> Spent and recover_pending clears!
+    let _ = engine.tick_melt_batch().unwrap();
+    rpc.mine_mempool_block();
+    rpc.mine_empty_blocks(3);
+    engine.tick_l1_sync().unwrap();
+    assert_eq!(
+        charlie
+            .poll_melt(&fed_id, &win_b.quote.quote_id)
+            .await
+            .unwrap()
+            .state,
+        scruple_cash_core::MeltState::Confirmed
+    );
+
+    let final_rec = charlie_clone.recover_pending().await.unwrap();
+    assert!(
+        final_rec.errors.is_empty(),
+        "recover_pending after all inputs resolved must succeed cleanly, got {:?}",
+        final_rec.errors
+    );
+    assert!(charlie_clone.data().pending_melts.is_empty());
+    assert!(
+        charlie_clone.data().notes.iter().all(|n| !matches!(
+            n.state,
+            scruple_cash_wallet::WalletNoteState::PendingMelt { .. }
+        )),
+        "zero notes may remain orphaned in PendingMelt after reconciliation"
+    );
+
+    let _ = tx.send(true);
+    let _ = handle.await;
+}

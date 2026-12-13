@@ -3,7 +3,7 @@
 
 use std::collections::HashMap;
 use std::net::IpAddr;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 /// Rate limit class for endpoint-specific token buckets.
@@ -118,7 +118,73 @@ struct TokenBucket {
 #[derive(Debug, Clone)]
 struct IpTrackedQuotes {
     quote_ids: Vec<String>,
+    in_flight: usize,
     last_touched: Instant,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum QuoteKind {
+    Mint,
+    Melt,
+}
+
+/// RAII reservation guard for an atomic per-IP unpaid quote-cap slot.
+///
+/// Holding this guard accounts for an in-flight quote creation without holding any mutex across
+/// `.await`. Calling [`Self::commit`] converts the reservation into a tracked `quote_id`; dropping
+/// it without committing (on error or request cancellation) releases the slot automatically.
+#[derive(Debug)]
+pub struct QuoteCapReservation {
+    limiter: Arc<IpRateLimiter>,
+    ip: IpAddr,
+    kind: QuoteKind,
+    active: bool,
+}
+
+impl QuoteCapReservation {
+    /// Convert this in-flight reservation into a recorded `quote_id`.
+    pub fn commit(mut self, quote_id: String) {
+        if !self.active {
+            return;
+        }
+        self.active = false;
+        let table = match self.kind {
+            QuoteKind::Mint => &self.limiter.mint_quotes_by_ip,
+            QuoteKind::Melt => &self.limiter.melt_quotes_by_ip,
+        };
+        let now = Instant::now();
+        let mut map = table.lock().unwrap();
+        let entry = map.entry(self.ip).or_insert_with(|| IpTrackedQuotes {
+            quote_ids: Vec::new(),
+            in_flight: 0,
+            last_touched: now,
+        });
+        entry.in_flight = entry.in_flight.saturating_sub(1);
+        entry.last_touched = now;
+        if !entry.quote_ids.contains(&quote_id) {
+            entry.quote_ids.push(quote_id);
+        }
+    }
+}
+
+impl Drop for QuoteCapReservation {
+    fn drop(&mut self) {
+        if !self.active {
+            return;
+        }
+        self.active = false;
+        let table = match self.kind {
+            QuoteKind::Mint => &self.limiter.mint_quotes_by_ip,
+            QuoteKind::Melt => &self.limiter.melt_quotes_by_ip,
+        };
+        let mut map = table.lock().unwrap();
+        if let Some(entry) = map.get_mut(&self.ip) {
+            entry.in_flight = entry.in_flight.saturating_sub(1);
+            if entry.quote_ids.is_empty() && entry.in_flight == 0 {
+                map.remove(&self.ip);
+            }
+        }
+    }
 }
 
 /// Thread-safe per-IP token-bucket rate limiter & active unpaid quote quota enforcer.
@@ -138,6 +204,87 @@ impl IpRateLimiter {
             mint_quotes_by_ip: Mutex::new(HashMap::new()),
             melt_quotes_by_ip: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// Atomically prune settled quotes, verify `active_unpaid + in_flight < cap`, and reserve one
+    /// in-flight mint quote slot for `ip` (closes concurrent TOCTOU bypasses).
+    pub fn reserve_mint_quote_slot(
+        self: &Arc<Self>,
+        ip: IpAddr,
+        is_still_unpaid: impl Fn(&str) -> bool,
+    ) -> Result<Option<QuoteCapReservation>, usize> {
+        self.reserve_quote_slot_inner(
+            QuoteKind::Mint,
+            ip,
+            self.config.max_active_unpaid_mint_quotes_per_ip,
+            is_still_unpaid,
+        )
+    }
+
+    /// Atomically prune settled quotes, verify `active_unpaid + in_flight < cap`, and reserve one
+    /// in-flight melt quote slot for `ip` (closes concurrent TOCTOU bypasses).
+    pub fn reserve_melt_quote_slot(
+        self: &Arc<Self>,
+        ip: IpAddr,
+        is_still_unpaid: impl Fn(&str) -> bool,
+    ) -> Result<Option<QuoteCapReservation>, usize> {
+        self.reserve_quote_slot_inner(
+            QuoteKind::Melt,
+            ip,
+            self.config.max_active_unpaid_melt_quotes_per_ip,
+            is_still_unpaid,
+        )
+    }
+
+    fn reserve_quote_slot_inner(
+        self: &Arc<Self>,
+        kind: QuoteKind,
+        ip: IpAddr,
+        cap: usize,
+        is_still_unpaid: impl Fn(&str) -> bool,
+    ) -> Result<Option<QuoteCapReservation>, usize> {
+        if cap == 0 {
+            return Ok(None);
+        }
+        let table = match kind {
+            QuoteKind::Mint => &self.mint_quotes_by_ip,
+            QuoteKind::Melt => &self.melt_quotes_by_ip,
+        };
+        let now = Instant::now();
+        let mut map = table.lock().unwrap();
+        if let Some(entry) = map.get_mut(&ip) {
+            entry.quote_ids.retain(|qid| is_still_unpaid(qid));
+            if entry.quote_ids.len().saturating_add(entry.in_flight) >= cap {
+                return Err(cap);
+            }
+            entry.in_flight = entry.in_flight.saturating_add(1);
+            entry.last_touched = now;
+        } else {
+            if map.len() >= self.config.max_tracked_entries {
+                if let Some(oldest_ip) = map
+                    .iter()
+                    .filter(|(_, v)| v.in_flight == 0)
+                    .min_by_key(|(_, v)| v.last_touched)
+                    .map(|(k, _)| *k)
+                {
+                    map.remove(&oldest_ip);
+                }
+            }
+            map.insert(
+                ip,
+                IpTrackedQuotes {
+                    quote_ids: Vec::new(),
+                    in_flight: 1,
+                    last_touched: now,
+                },
+            );
+        }
+        Ok(Some(QuoteCapReservation {
+            limiter: Arc::clone(self),
+            ip,
+            kind,
+            active: true,
+        }))
     }
 
     /// Check whether `ip` is below `max_active_unpaid_mint_quotes_per_ip`, pruning any tracked
@@ -210,11 +357,11 @@ impl IpRateLimiter {
             return Ok(());
         };
         entry.quote_ids.retain(|qid| is_still_unpaid(qid));
-        if entry.quote_ids.is_empty() {
+        if entry.quote_ids.is_empty() && entry.in_flight == 0 {
             map.remove(&ip);
             return Ok(());
         }
-        if entry.quote_ids.len() >= cap {
+        if entry.quote_ids.len().saturating_add(entry.in_flight) >= cap {
             Err(cap)
         } else {
             Ok(())
@@ -232,6 +379,7 @@ impl IpRateLimiter {
         if !map.contains_key(&ip) && map.len() >= max_tracked {
             if let Some(oldest_ip) = map
                 .iter()
+                .filter(|(_, v)| v.in_flight == 0)
                 .min_by_key(|(_, v)| v.last_touched)
                 .map(|(k, _)| *k)
             {
@@ -240,6 +388,7 @@ impl IpRateLimiter {
         }
         let entry = map.entry(ip).or_insert_with(|| IpTrackedQuotes {
             quote_ids: Vec::new(),
+            in_flight: 0,
             last_touched: now,
         });
         entry.last_touched = now;
@@ -374,5 +523,75 @@ mod tests {
             assert!(limiter.buckets.lock().unwrap().len() <= 4);
         }
         assert_eq!(limiter.buckets.lock().unwrap().len(), 4);
+    }
+
+    #[test]
+    fn atomic_quote_cap_reservation_blocks_concurrent_toctou_and_releases_on_drop() {
+        let cfg = RateLimitConfig {
+            max_active_unpaid_mint_quotes_per_ip: 3,
+            max_active_unpaid_melt_quotes_per_ip: 2,
+            ..RateLimitConfig::default()
+        };
+        let limiter = Arc::new(IpRateLimiter::new(cfg));
+        let ip = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 42));
+
+        // 2 committed quotes + 1 in-flight reservation fill the 3/3 mint cap atomically.
+        let g1 = limiter
+            .reserve_mint_quote_slot(ip, |_| true)
+            .unwrap()
+            .unwrap();
+        g1.commit("mq_1".into());
+        let g2 = limiter
+            .reserve_mint_quote_slot(ip, |_| true)
+            .unwrap()
+            .unwrap();
+        g2.commit("mq_2".into());
+        let g3 = limiter
+            .reserve_mint_quote_slot(ip, |_| true)
+            .unwrap()
+            .unwrap();
+
+        // While g3 is still in-flight, a concurrent 4th attempt MUST be rejected (3/3).
+        assert_eq!(
+            limiter.reserve_mint_quote_slot(ip, |_| true).unwrap_err(),
+            3
+        );
+
+        // Dropping g3 without commit (simulated BFT error/timeout) frees the slot immediately.
+        drop(g3);
+        let g3_retry = limiter
+            .reserve_mint_quote_slot(ip, |_| true)
+            .unwrap()
+            .unwrap();
+        g3_retry.commit("mq_3".into());
+        assert_eq!(
+            limiter.reserve_mint_quote_slot(ip, |_| true).unwrap_err(),
+            3
+        );
+
+        // Same atomic enforcement for melt quote cap (2/2).
+        let m1 = limiter
+            .reserve_melt_quote_slot(ip, |_| true)
+            .unwrap()
+            .unwrap();
+        let m2 = limiter
+            .reserve_melt_quote_slot(ip, |_| true)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            limiter.reserve_melt_quote_slot(ip, |_| true).unwrap_err(),
+            2
+        );
+        drop(m1);
+        let m3 = limiter
+            .reserve_melt_quote_slot(ip, |_| true)
+            .unwrap()
+            .unwrap();
+        m2.commit("melt_2".into());
+        m3.commit("melt_3".into());
+        assert_eq!(
+            limiter.reserve_melt_quote_slot(ip, |_| true).unwrap_err(),
+            2
+        );
     }
 }

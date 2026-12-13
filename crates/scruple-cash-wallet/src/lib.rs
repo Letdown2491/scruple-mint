@@ -21,9 +21,10 @@ pub use htlc::{
     MIN_HTLC_LOCKTIME_MARGIN_SECS,
 };
 pub use storage::{
-    FederationRecord, HtlcSecretRecord, PendingMeltRecord, PendingMintQuoteRecord,
-    PendingOutputNote, PendingReceiveMode, PendingReceiveRecord, PendingSendRecord, WalletData,
-    WalletNote, WalletNoteState, WalletStore, DEFAULT_SOFT_BALANCE_CAP_GRAINS, WALLET_STATE_FILE,
+    CompletedReceiveRecord, FederationRecord, HtlcSecretRecord, IssuedMintQuoteRef,
+    PendingMeltRecord, PendingMintQuoteRecord, PendingOutputNote, PendingReceiveMode,
+    PendingReceiveRecord, PendingSendRecord, WalletData, WalletNote, WalletNoteState, WalletStore,
+    DEFAULT_SOFT_BALANCE_CAP_GRAINS, WALLET_STATE_FILE,
 };
 pub use wallet::{
     build_padded_checkstate_batch, build_padded_restore_batch, FederationBalance, HtlcInvoice,
