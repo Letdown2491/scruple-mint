@@ -8,6 +8,7 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
 use serde::{Deserialize, Serialize};
 
+use scruple_cash_core::serde_hex::hex83_vec;
 use scruple_cash_core::{
     address_hash_from_pubkey, blake3_domain, check_signature_hints_fast, is_supported_addr_version,
     multisig_address_hash, sign_message, verify_signature, Decoder, Encoder, Hash32, Network,
@@ -455,6 +456,14 @@ impl Transaction {
 
     /// Reorg-safe Scruple L1 sighash (`BLAKE3("scruple-sighash-v1" || txid || spent_utxos...)`).
     pub fn sighash(&self, spent_utxos: &[Utxo]) -> FedResult<Hash32> {
+        self.sighash_iter(spent_utxos.iter())
+    }
+
+    /// Zero-clone variant of [`Self::sighash`] accepting any exact-size iterator of `&Utxo`.
+    pub fn sighash_iter<'a, I>(&self, spent_utxos: I) -> FedResult<Hash32>
+    where
+        I: ExactSizeIterator<Item = &'a Utxo>,
+    {
         if self.inputs.len() != spent_utxos.len() {
             return Err(FedError::InvalidRequest(format!(
                 "input count {} != spent_utxo count {}",
@@ -558,50 +567,11 @@ impl TxBump {
 // ---------------------------------------------------------------------------
 
 /// M-of-N SQIsign multisig descriptor matching `scruple::wallet::MultisigDescriptor`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MultisigDescriptor {
     pub threshold: u8,
+    #[serde(with = "hex83_vec")]
     pub pubkeys: Vec<[u8; PK_LEN]>,
-}
-
-#[derive(Serialize, Deserialize)]
-struct MultisigDescriptorSerde {
-    threshold: u8,
-    pubkeys: Vec<String>,
-}
-
-impl Serialize for MultisigDescriptor {
-    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: serde::Serializer,
-    {
-        MultisigDescriptorSerde {
-            threshold: self.threshold,
-            pubkeys: self.pubkeys.iter().map(hex::encode).collect(),
-        }
-        .serialize(serializer)
-    }
-}
-
-impl<'de> Deserialize<'de> for MultisigDescriptor {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        let proxy = MultisigDescriptorSerde::deserialize(deserializer)?;
-        let mut pubkeys = Vec::with_capacity(proxy.pubkeys.len());
-        for s in proxy.pubkeys {
-            let raw = hex::decode(s.trim()).map_err(serde::de::Error::custom)?;
-            let pk: [u8; PK_LEN] = raw
-                .try_into()
-                .map_err(|_| serde::de::Error::custom("pubkey must be 83 bytes"))?;
-            pubkeys.push(pk);
-        }
-        Ok(Self {
-            threshold: proxy.threshold,
-            pubkeys,
-        })
-    }
 }
 
 impl MultisigDescriptor {
@@ -679,11 +649,11 @@ impl PartialTx {
     }
 
     pub fn sighash(&self) -> FedResult<Hash32> {
-        let spent_utxos: Vec<Utxo> = self.spent_inputs.iter().map(|i| i.utxo.clone()).collect();
-        self.unsigned_tx().sighash(&spent_utxos)
+        self.unsigned_tx()
+            .sighash_iter(self.spent_inputs.iter().map(|i| &i.utxo))
     }
 
-    pub fn validate(&self) -> FedResult<()> {
+    fn validate_and_index_descriptors(&self) -> FedResult<BTreeMap<Hash32, &MultisigDescriptor>> {
         if self.spent_inputs.is_empty() || self.spent_inputs.len() > MAX_TX_IO {
             return Err(FedError::MultisigQr(format!(
                 "input count {} out of range 1..={MAX_TX_IO}",
@@ -764,6 +734,11 @@ impl PartialTx {
                 )));
             }
         }
+        Ok(desc_map)
+    }
+
+    pub fn validate(&self) -> FedResult<()> {
+        let _ = self.validate_and_index_descriptors()?;
         Ok(())
     }
 
@@ -798,17 +773,18 @@ impl PartialTx {
     /// Finalize a `PartialTx` once at least `M` valid SQIsign signatures exist for every spent
     /// multisig address, producing a canonical Scruple L1 `Transaction`.
     pub fn finalize(&self) -> FedResult<Transaction> {
-        self.validate()?;
+        let desc_map = self.validate_and_index_descriptors()?;
         let sh = self.sighash()?;
         let mut required_addrs: BTreeSet<(u8, Hash32)> = BTreeSet::new();
         for inp in &self.spent_inputs {
             required_addrs.insert((inp.utxo.output.addr_version, inp.utxo.output.addr_hash));
         }
-
-        let mut desc_map: BTreeMap<Hash32, &MultisigDescriptor> = BTreeMap::new();
-        for d in &self.multisig_descriptors {
-            desc_map.insert(d.addr_hash()?, d);
-        }
+        // Pre-decode partial signatures once rather than hex-decoding inside nested address/key loops.
+        let decoded_sigs: Vec<(Hash32, [u8; PK_LEN], [u8; SIG_LEN])> = self
+            .signatures
+            .iter()
+            .filter_map(decode_partial_sig)
+            .collect();
 
         let mut auth = Vec::with_capacity(required_addrs.len());
         for (ver, ah) in required_addrs {
@@ -822,7 +798,7 @@ impl PartialTx {
                         if chosen.len() == desc.threshold as usize {
                             break;
                         }
-                        if let Some(sig) = find_valid_sig(&self.signatures, &ah, pk, &sh) {
+                        if let Some(sig) = find_valid_sig(&decoded_sigs, &ah, pk, &sh) {
                             chosen.push((idx as u8, sig));
                         }
                     }
@@ -839,13 +815,12 @@ impl PartialTx {
                     auth.push(entry);
                 }
                 ADDR_VERSION_SQISIGN_L1 => {
-                    let found = self.signatures.iter().find_map(|ps| {
-                        let (ps_ah, pk, sig) = decode_partial_sig(ps)?;
-                        if ps_ah == ah
-                            && address_hash_from_pubkey(&pk) == ah
-                            && verify_signature(&pk, &sh, &sig).is_ok()
+                    let found = decoded_sigs.iter().find_map(|(ps_ah, pk, sig)| {
+                        if *ps_ah == ah
+                            && address_hash_from_pubkey(pk) == ah
+                            && verify_signature(pk, &sh, sig).is_ok()
                         {
-                            Some((pk, sig))
+                            Some((*pk, *sig))
                         } else {
                             None
                         }
@@ -892,17 +867,13 @@ impl PartialTx {
             inp.outpoint.encode(&mut enc);
             enc.write_bytes(&inp.utxo.txid);
             let coinbase_bit = if inp.utxo.is_coinbase { 0x80u8 } else { 0x00u8 };
-            let desc_idx = if inp.utxo.output.addr_version == ADDR_VERSION_MULTISIG_SQISIGN_L1 {
-                desc_hashes
-                    .iter()
-                    .position(|h| h == &inp.utxo.output.addr_hash)
-                    .filter(|&i| i < 256)
-            } else {
-                None
-            };
-            if let Some(idx) = desc_idx {
+            if let Some(idx) = find_desc_idx(
+                &desc_hashes,
+                inp.utxo.output.addr_version,
+                &inp.utxo.output.addr_hash,
+            ) {
                 enc.write_u8(coinbase_bit | 0x40);
-                enc.write_u8(idx as u8);
+                enc.write_u8(idx);
             } else {
                 enc.write_u8(coinbase_bit);
                 enc.write_u8(inp.utxo.output.addr_version);
@@ -913,17 +884,9 @@ impl PartialTx {
 
         enc.write_varint(self.outputs.len() as u64);
         for out in &self.outputs {
-            let desc_idx = if out.addr_version == ADDR_VERSION_MULTISIG_SQISIGN_L1 {
-                desc_hashes
-                    .iter()
-                    .position(|h| h == &out.addr_hash)
-                    .filter(|&i| i < 256)
-            } else {
-                None
-            };
-            if let Some(idx) = desc_idx {
+            if let Some(idx) = find_desc_idx(&desc_hashes, out.addr_version, &out.addr_hash) {
                 enc.write_u8(0x01);
-                enc.write_u8(idx as u8);
+                enc.write_u8(idx);
             } else {
                 enc.write_u8(0x00);
                 enc.write_u8(out.addr_version);
@@ -1146,13 +1109,13 @@ impl PartialTx {
 /// Build an Ownership-Proven FSS-RBF `TxBump` that replaces `old_tx` by shrinking only the
 /// Hot Pool's change output (`change_descriptor`) by `additional_fee_grains` and signing both
 /// the new transaction inputs and the `RbfShrinkProof` using the Hot Pool multisig cosigners.
-pub fn build_multisig_rbf_bump(
+pub fn build_multisig_rbf_bump<S: AsRef<[u8]>>(
     old_tx: &Transaction,
     spent_inputs: &[PartialInput],
     input_descriptors: &[MultisigDescriptor],
     change_descriptor: &MultisigDescriptor,
     additional_fee_grains: u64,
-    cosigner_keys: &[([u8; PK_LEN], Vec<u8>)],
+    cosigner_keys: &[([u8; PK_LEN], S)],
 ) -> FedResult<TxBump> {
     if additional_fee_grains == 0 {
         return Err(FedError::InvalidRequest(
@@ -1181,10 +1144,8 @@ pub fn build_multisig_rbf_bump(
         )));
     }
     let remaining_change = current_change - additional_fee_grains;
-    if remaining_change == 0 {
-        new_outputs.remove(change_pos);
-    } else if remaining_change < DUST_FLOOR {
-        // Drop dust change completely into the fee rather than creating a non-standard dust output.
+    if remaining_change < DUST_FLOOR {
+        // Drop zero or dust change completely into the fee rather than creating a non-standard dust output.
         new_outputs.remove(change_pos);
     } else {
         new_outputs[change_pos].amount = remaining_change;
@@ -1196,7 +1157,7 @@ pub fn build_multisig_rbf_bump(
         input_descriptors.to_vec(),
     )?;
     for (pk, sk) in cosigner_keys {
-        ptx.add_partial_sig(pk, sk)?;
+        ptx.add_partial_sig(pk, sk.as_ref())?;
     }
     let new_tx = ptx.finalize()?;
     let new_txid = new_tx.txid();
@@ -1208,7 +1169,7 @@ pub fn build_multisig_rbf_bump(
             break;
         }
         if let Some((_, sk)) = cosigner_keys.iter().find(|(k, _)| k == pk) {
-            let sig = sign_message(sk, &shrink_msg)?;
+            let sig = sign_message(sk.as_ref(), &shrink_msg)?;
             shrink_sigs.push((idx as u8, sig));
         }
     }
@@ -1265,6 +1226,17 @@ fn compute_qr_integrity_tag(type_byte: u8, body: &[u8]) -> [u8; XSLMS_INTEGRITY_
     tag
 }
 
+fn find_desc_idx(desc_hashes: &[Hash32], addr_version: u8, addr_hash: &Hash32) -> Option<u8> {
+    if addr_version != ADDR_VERSION_MULTISIG_SQISIGN_L1 {
+        return None;
+    }
+    desc_hashes
+        .iter()
+        .position(|h| h == addr_hash)
+        .filter(|&i| i < 256)
+        .map(|i| i as u8)
+}
+
 fn decode_partial_sig(ps: &PartialSig) -> Option<(Hash32, [u8; PK_LEN], [u8; SIG_LEN])> {
     let ah: Hash32 = hex::decode(ps.addr_hash_hex.trim()).ok()?.try_into().ok()?;
     let pk: [u8; PK_LEN] = hex::decode(ps.pubkey_hex.trim()).ok()?.try_into().ok()?;
@@ -1273,21 +1245,18 @@ fn decode_partial_sig(ps: &PartialSig) -> Option<(Hash32, [u8; PK_LEN], [u8; SIG
 }
 
 fn find_valid_sig(
-    sigs: &[PartialSig],
+    decoded_sigs: &[(Hash32, [u8; PK_LEN], [u8; SIG_LEN])],
     expected_ah: &Hash32,
     expected_pk: &[u8; PK_LEN],
     sighash: &Hash32,
 ) -> Option<[u8; SIG_LEN]> {
-    for ps in sigs {
-        let Some((ah, pk, sig)) = decode_partial_sig(ps) else {
-            continue;
-        };
-        if &ah == expected_ah
-            && &pk == expected_pk
-            && check_signature_hints_fast(&pk, &sig).is_ok()
-            && verify_signature(&pk, sighash, &sig).is_ok()
+    for (ah, pk, sig) in decoded_sigs {
+        if ah == expected_ah
+            && pk == expected_pk
+            && check_signature_hints_fast(pk, sig).is_ok()
+            && verify_signature(pk, sighash, sig).is_ok()
         {
-            return Some(sig);
+            return Some(*sig);
         }
     }
     None
