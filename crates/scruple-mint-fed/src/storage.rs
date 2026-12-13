@@ -7,6 +7,7 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::ops::Range;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use redb::backends::InMemoryBackend;
 use redb::{
@@ -626,9 +627,19 @@ struct BftLogTsProbe {
     proposal: ProposalTsProbe,
 }
 
+/// Distinguishes how a swap/melt idempotency lookup matched an existing committed record.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IdempotencyMatchKind {
+    /// Matched directly by `request_id` (`req:<request_id>`).
+    RequestId,
+    /// Matched via the secondary `(in_tree_id, nullifiers[0])` key (`nf:<tree>:<nf0>`).
+    Nullifier0,
+}
+
 /// ACID `redb`-backed federation storage handle.
 pub struct FedStorage {
     db: Database,
+    write_seq: AtomicU64,
 }
 
 impl std::fmt::Debug for FedStorage {
@@ -641,7 +652,10 @@ impl FedStorage {
     /// Open or create a persistent on-disk `redb` database at `path`.
     pub fn open(path: impl AsRef<Path>) -> FedResult<Self> {
         let db = Database::create(path).db_err()?;
-        let store = Self { db };
+        let store = Self {
+            db,
+            write_seq: AtomicU64::new(0),
+        };
         store.ensure_tables()?;
         Ok(store)
     }
@@ -651,7 +665,10 @@ impl FedStorage {
         let db = Database::builder()
             .create_with_backend(InMemoryBackend::new())
             .db_err()?;
-        let store = Self { db };
+        let store = Self {
+            db,
+            write_seq: AtomicU64::new(0),
+        };
         store.ensure_tables()?;
         Ok(store)
     }
@@ -744,8 +761,16 @@ impl FedStorage {
         Ok(())
     }
 
+    /// Monotonic counter incremented on every write transaction, allowing HTTP read caches
+    /// to invalidate immediately when local or BFT state mutates without acquiring DB locks.
+    pub fn write_revision(&self) -> u64 {
+        self.write_seq.load(Ordering::Acquire)
+    }
+
     pub fn begin_write(&self) -> FedResult<WriteTransaction> {
-        self.db.begin_write().db_err()
+        let wtx = self.db.begin_write().db_err()?;
+        self.write_seq.fetch_add(1, Ordering::AcqRel);
+        Ok(wtx)
     }
 
     /// Compact the underlying `redb` database file in place to return freed pages to the OS.
@@ -1859,13 +1884,16 @@ impl FedStorage {
         in_tree_id: u32,
         nf0: &Hash32,
         decode: F,
-    ) -> FedResult<Option<T>>
+    ) -> FedResult<Option<(T, IdempotencyMatchKind)>>
     where
         Tbl: ReadableTable<&'static str, &'static [u8]>,
         F: Fn(&[u8]) -> FedResult<T>,
     {
         if let Some(guard) = tbl.get(Self::swap_req_key(request_id).as_str()).db_err()? {
-            return Ok(Some(decode(guard.value())?));
+            return Ok(Some((
+                decode(guard.value())?,
+                IdempotencyMatchKind::RequestId,
+            )));
         }
         if let Some(guard) = tbl
             .get(Self::swap_nf_key(in_tree_id, nf0).as_str())
@@ -1874,11 +1902,17 @@ impl FedStorage {
             if let Some(target_req_id) = Self::decode_idempotency_ptr(guard.value()) {
                 let target_key = Self::swap_req_key(target_req_id);
                 if let Some(target_guard) = tbl.get(target_key.as_str()).db_err()? {
-                    return Ok(Some(decode(target_guard.value())?));
+                    return Ok(Some((
+                        decode(target_guard.value())?,
+                        IdempotencyMatchKind::Nullifier0,
+                    )));
                 }
                 return Ok(None);
             }
-            return Ok(Some(decode(guard.value())?));
+            return Ok(Some((
+                decode(guard.value())?,
+                IdempotencyMatchKind::Nullifier0,
+            )));
         }
         Ok(None)
     }
@@ -1890,6 +1924,24 @@ impl FedStorage {
         nf0: &Hash32,
     ) -> FedResult<Option<StoredSwapIdempotency>> {
         let tbl = wtx.open_table(SWAP_IDEMPOTENCY_TABLE).db_err()?;
+        Ok(Self::resolve_idempotency_entry(
+            &tbl,
+            request_id,
+            in_tree_id,
+            nf0,
+            Self::decode_swap_idempotency,
+        )?
+        .map(|(entry, _)| entry))
+    }
+
+    pub fn load_swap_idempotency_with_match(
+        &self,
+        request_id: &str,
+        in_tree_id: u32,
+        nf0: &Hash32,
+    ) -> FedResult<Option<(StoredSwapIdempotency, IdempotencyMatchKind)>> {
+        let rtx = self.db.begin_read().db_err()?;
+        let tbl = rtx.open_table(SWAP_IDEMPOTENCY_TABLE).db_err()?;
         Self::resolve_idempotency_entry(
             &tbl,
             request_id,
@@ -1905,15 +1957,9 @@ impl FedStorage {
         in_tree_id: u32,
         nf0: &Hash32,
     ) -> FedResult<Option<StoredSwapIdempotency>> {
-        let rtx = self.db.begin_read().db_err()?;
-        let tbl = rtx.open_table(SWAP_IDEMPOTENCY_TABLE).db_err()?;
-        Self::resolve_idempotency_entry(
-            &tbl,
-            request_id,
-            in_tree_id,
-            nf0,
-            Self::decode_swap_idempotency,
-        )
+        Ok(self
+            .load_swap_idempotency_with_match(request_id, in_tree_id, nf0)?
+            .map(|(entry, _)| entry))
     }
 
     pub fn write_swap_idempotency_in_wtx(
@@ -2013,17 +2059,28 @@ impl FedStorage {
         Ok(expired.len())
     }
 
+    pub fn load_melt_idempotency_with_match(
+        &self,
+        request_id: &str,
+        in_tree_id: u32,
+        nf0: &Hash32,
+    ) -> FedResult<Option<(StoredMeltIdempotency, IdempotencyMatchKind)>> {
+        let rtx = self.db.begin_read().db_err()?;
+        let tbl = rtx.open_table(MELT_IDEMPOTENCY_TABLE).db_err()?;
+        Self::resolve_idempotency_entry(&tbl, request_id, in_tree_id, nf0, |bytes| {
+            decode_json(bytes, "melt idempotency")
+        })
+    }
+
     pub fn load_melt_idempotency(
         &self,
         request_id: &str,
         in_tree_id: u32,
         nf0: &Hash32,
     ) -> FedResult<Option<StoredMeltIdempotency>> {
-        let rtx = self.db.begin_read().db_err()?;
-        let tbl = rtx.open_table(MELT_IDEMPOTENCY_TABLE).db_err()?;
-        Self::resolve_idempotency_entry(&tbl, request_id, in_tree_id, nf0, |bytes| {
-            decode_json(bytes, "melt idempotency")
-        })
+        Ok(self
+            .load_melt_idempotency_with_match(request_id, in_tree_id, nf0)?
+            .map(|(entry, _)| entry))
     }
 
     pub fn write_melt_idempotency_in_wtx(

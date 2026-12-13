@@ -277,7 +277,7 @@ fn concurrent_double_spend_swap_melt_opposite_order_and_idempotent_retry_races()
         Err(FedError::NullifierPending)
     ));
 
-    // Second melt against same PENDING nullifier under a different quote MUST fail (Conflict)!
+    // Second melt against same PENDING nullifier under a different quote MUST fail (NullifierPending)!
     let mq_pend2 = fix
         .engine
         .create_melt_quote(MeltQuoteRequest {
@@ -297,7 +297,7 @@ fn concurrent_double_spend_swap_melt_opposite_order_and_idempotent_retry_races()
             vec![note_pend.nf],
             vec![],
         )),
-        Err(FedError::Conflict(_))
+        Err(FedError::NullifierPending)
     ));
 
     // 1c. Concurrent opposite-order multi-input swaps ([nf_a, nf_b] vs [nf_b, nf_a]):

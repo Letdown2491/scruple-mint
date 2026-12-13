@@ -38,8 +38,9 @@ pub use error::{CoreError, CoreResult};
 pub use hd::{
     decrypt_recovery_hint, derive_hint_key, derive_hint_nonce, derive_hint_nonce_for_payload,
     derive_hint_tag, derive_note_secret, encrypt_recovery_hint, generate_mnemonic_24,
-    mnemonic_to_master_seed, parse_mnemonic_24, MonotonicCounterTracker, RecoveryHintPlaintext,
-    HINT_CIPHERTEXT_LEN, HINT_LEGACY_CIPHERTEXT_LEN, HINT_NONCE_LEN, HINT_PLAINTEXT_LEN,
+    mnemonic_to_master_seed, parse_mnemonic_24, validate_recovery_hint_ciphertext,
+    MonotonicCounterTracker, RecoveryHintPlaintext, HINT_CIPHERTEXT_LEN,
+    HINT_LEGACY_CIPHERTEXT_LEN, HINT_NONCE_LEN, HINT_PLAINTEXT_LEN,
 };
 pub use locks::{
     compute_htlc_digest, verify_lock_spend, HtlcLock, HtlcWitness, LockAuthorization,

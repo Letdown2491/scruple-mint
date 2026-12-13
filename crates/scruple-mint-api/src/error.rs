@@ -2,7 +2,8 @@
 //! JSON extractor wrapper for `scruple-mint-api`.
 
 use axum::extract::rejection::JsonRejection;
-use axum::extract::{FromRequest, Request};
+use axum::extract::{FromRequest, FromRequestParts, Path, Request};
+use axum::http::request::Parts;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
@@ -81,6 +82,14 @@ impl ApiError {
 
     pub fn not_found(detail: impl Into<String>) -> Self {
         Self::new(StatusCode::NOT_FOUND, codes::NOT_FOUND, detail)
+    }
+
+    pub fn method_not_allowed(detail: impl Into<String>) -> Self {
+        Self::new(
+            StatusCode::METHOD_NOT_ALLOWED,
+            codes::INVALID_REQUEST,
+            detail,
+        )
     }
 
     pub fn conflict(code: u32, detail: impl Into<String>) -> Self {
@@ -216,4 +225,26 @@ where
     tokio::task::spawn_blocking(f)
         .await
         .map_err(|e| ApiError::internal(format!("worker join error: {e}")))
+}
+
+/// Path parameter extractor that formats deserialization rejections (e.g. non-numeric `tree_id`)
+/// into our canonical `{ "code": u32, "detail": String }` JSON error envelope.
+pub struct ApiPath<T>(pub T);
+
+impl<S, T> FromRequestParts<S> for ApiPath<T>
+where
+    T: DeserializeOwned + Send,
+    S: Send + Sync,
+{
+    type Rejection = ApiError;
+
+    async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, Self::Rejection> {
+        match Path::<T>::from_request_parts(parts, state).await {
+            Ok(Path(val)) => Ok(Self(val)),
+            Err(rej) => Err(ApiError::bad_request(
+                codes::INVALID_REQUEST,
+                rej.body_text(),
+            )),
+        }
+    }
 }

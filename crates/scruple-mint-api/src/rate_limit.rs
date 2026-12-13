@@ -15,6 +15,8 @@ pub enum RateLimitClass {
     Mint,
     SwapOrMelt,
     RestoreOrCheck,
+    /// Unauthenticated GET discovery, reserves, Merkle, and quote-lookup endpoints.
+    Read,
 }
 
 /// Token-bucket parameters for a single endpoint class.
@@ -33,6 +35,7 @@ pub struct RateLimitConfig {
     pub mint: BucketPolicy,
     pub swap_or_melt: BucketPolicy,
     pub restore_or_check: BucketPolicy,
+    pub read: BucketPolicy,
     /// Maximum concurrent active unpaid mint quotes allowed per IP (`0` disables per-IP cap).
     pub max_active_unpaid_mint_quotes_per_ip: usize,
     /// Maximum concurrent active unpaid melt quotes allowed per IP (`0` disables per-IP cap).
@@ -64,6 +67,10 @@ impl Default for RateLimitConfig {
                 burst: 30.0,
                 refill_per_sec: 10.0,
             },
+            read: BucketPolicy {
+                burst: 60.0,
+                refill_per_sec: 20.0,
+            },
             max_active_unpaid_mint_quotes_per_ip: 8,
             max_active_unpaid_melt_quotes_per_ip: 16,
             max_tracked_entries: 16_384,
@@ -85,6 +92,7 @@ impl RateLimitConfig {
             mint: p,
             swap_or_melt: p,
             restore_or_check: p,
+            read: p,
             max_active_unpaid_mint_quotes_per_ip: 0,
             max_active_unpaid_melt_quotes_per_ip: 0,
             ..Self::default()
@@ -97,6 +105,7 @@ impl RateLimitConfig {
             RateLimitClass::Mint => self.mint,
             RateLimitClass::SwapOrMelt => self.swap_or_melt,
             RateLimitClass::RestoreOrCheck => self.restore_or_check,
+            RateLimitClass::Read => self.read,
         }
     }
 }

@@ -609,17 +609,18 @@ Every error response (including malformed JSON and body-limit rejections) return
 
 | HTTP Status | `code` | Constant | Meaning & Client Action |
 | --- | --- | --- | --- |
-| `400 Bad Request` | `1000` | `INVALID_REQUEST` | Malformed JSON, bad `bind_digest`, invalid Bech32m/network address, amount/shape out of bounds, insufficient `fee`. Fix request; do not blindly retry. |
+| `400 Bad Request` | `1000` | `INVALID_REQUEST` | Malformed JSON, invalid path parameter, bad `bind_digest`, invalid Bech32m/network address, amount/shape out of bounds, invalid `recovery_hint` ciphertext length (must be 68 B v2 or 56 B legacy v1), or insufficient `fee`. Fix request; do not blindly retry. |
 | `400 Bad Request` | `1001` | `STARK_VERIFICATION_FAILED` | STARK proof failed off-lock verification. Re-check inputs/anchor/witness. |
 | `400 Bad Request` | `1002` | `PROOF_TOO_LARGE` | `stark_proof_b64` exceeds `65,536` raw bytes (`MAX_STARK_PROOF_BYTES`). |
 | `400 Bad Request` | `1004` | `LOCK_VERIFICATION_FAILED` | Missing/invalid P2PK or HTLC SQIsign signature, wrong preimage, or locktime mismatch against consensus `epoch_timestamp`. |
 | `400 Bad Request` | `1005` | `QUOTE_EXPIRED` | Melt quote passed `expiry_unix`. Request a fresh melt quote. |
 | `400 Bad Request` | `1006` | `INVALID_ANCHOR_ROOT` | `anchor_root` fell outside the 4,096-root rolling window. Refresh subtree & re-prove. |
 | `402 Payment Required` | `2001` | `PAYMENT_REQUIRED` | `POST /v1/mint/xsl` called while deposit quote is not yet `PAID`. Wait for L1 confirmations and retry. |
-| `404 Not Found` | `3001` | `NOT_FOUND` | Unknown `quote_id`, `tree_id`, or `leaf_index`. |
-| `409 Conflict` | `4001` | `CONFLICT` | Idempotency parameter mismatch (`request_id`/`quote_id`/`nullifiers[0]` reused with different outputs) or tree rotated mid-swap. |
-| `409 Conflict` | `4002` | `NULLIFIER_ALREADY_SPENT` | Input note was already spent (`SPENT_NULLIFIERS_TABLE`). |
-| `409 Conflict` | `4003` | `NULLIFIER_PENDING` | Input note is currently locked in an in-flight L1 melt (`PENDING_NULLIFIERS_TABLE`). |
+| `404 Not Found` | `3001` | `NOT_FOUND` | Unknown route, `quote_id`, `tree_id`, or `leaf_index`. |
+| `405 Method Not Allowed` | `1000` | `INVALID_REQUEST` | Unsupported HTTP method for a known route. |
+| `409 Conflict` | `4001` | `CONFLICT` | Idempotency parameter mismatch (`request_id` or `quote_id` reused with different parameters) or tree rotated mid-swap. |
+| `409 Conflict` | `4002` | `NULLIFIER_ALREADY_SPENT` | Input note was already spent (`SPENT_NULLIFIERS_TABLE`), including concurrent spends under a different `request_id`. |
+| `409 Conflict` | `4003` | `NULLIFIER_PENDING` | Input note is currently locked in an in-flight L1 melt (`PENDING_NULLIFIERS_TABLE`), including concurrent melts under a different `request_id`. |
 | `410 Gone` | `4010` | `TREE_PRUNED` | Referenced `tree_id` was pruned past `sunset_unix`. |
 | `413 Payload Too Large` | `1003` | `BODY_TOO_LARGE` | Raw HTTP request body exceeded gateway `max_body_bytes` (`256 KiB`). |
 | `429 Too Many Requests` | `4290` | `RATE_LIMITED` | Per-IP token bucket exhausted. Back off or fail over to another guardian gateway. |
@@ -628,8 +629,9 @@ Every error response (including malformed JSON and body-limit rejections) return
 
 ### Idempotent Retry Rules
 - **`POST /v1/mint/xsl`:** Retrying the exact same `(quote_id, tree_id, outputs)` after `ISSUED` returns `200 OK` with the cached `MintResponse`. Any altered output returns `409 Conflict`.
-- **`POST /v1/swap`:** Retrying the exact same `(request_id, in_tree_id, out_tree_id, nullifiers, out_commitments, fee, bind_digest)` returns `200 OK` with the cached `SwapResponse`. Different parameters for the same `request_id` or `(in_tree_id, nullifiers[0])` return `409 Conflict`.
-- **`POST /v1/melt/xsl`:** Retrying the exact same `MeltRequest` returns `200 OK` with the current `MeltResponse` (`PENDING` / `AWAITING_REFILL` / `BROADCAST` / `CONFIRMED` / `REFUNDED`). If a timed-out melt recovers via **Path A (Clean Un-spend)**, the note's nullifier is released back to `UNSPENT` and can be re-melted under a fresh `quote_id` + `request_id` while retries of the old `request_id` still return `REFUNDED`.
+- **`POST /v1/swap`:** Retrying the exact same `(request_id, in_tree_id, out_tree_id, nullifiers, out_commitments, fee, bind_digest)` returns `200 OK` with the cached `SwapResponse`. Reusing `request_id` with different parameters returns `409 Conflict` (`4001 CONFLICT`); submitting a different `request_id` against an already-spent or pending nullifier returns `409 Conflict` (`4002 NULLIFIER_ALREADY_SPENT` or `4003 NULLIFIER_PENDING`).
+- **`POST /v1/melt/xsl`:** Retrying the exact same `MeltRequest` returns `200 OK` with the current `MeltResponse` (`PENDING` / `AWAITING_REFILL` / `BROADCAST` / `CONFIRMED` / `REFUNDED`). Reusing `request_id` with different parameters returns `409` (`4001 CONFLICT`); submitting a different `request_id` against a pending or spent nullifier returns `409` (`4003 NULLIFIER_PENDING` or `4002 NULLIFIER_ALREADY_SPENT`). If a timed-out melt recovers via **Path A (Clean Un-spend)**, the note's nullifier is released back to `UNSPENT` and can be re-melted under a fresh `quote_id` + `request_id` while retries of the old `request_id` still return `REFUNDED`.
+- **Proxy headers:** Clients and upstream proxies **must not** manually set `CF-Connecting-IP` when talking to Cloudflare-fronted guardians (Cloudflare rejects client-supplied `CF-Connecting-IP` with `403` to prevent rate-limit spoofing). Use `X-Forwarded-For` if an intermediate proxy needs to record client IP.
 
 ---
 

@@ -3,11 +3,12 @@
 //! limits, and parallel off-lock STARK pre-verification via `tokio::task::spawn_blocking`.
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, RwLock};
+use std::time::{Duration, Instant};
 
-use axum::extract::{ConnectInfo, DefaultBodyLimit, FromRequestParts, Path, State};
-use axum::http::header::{HeaderName, HeaderValue};
+use axum::body::Bytes;
+use axum::extract::{ConnectInfo, DefaultBodyLimit, FromRequestParts, State};
+use axum::http::header::{self, HeaderName, HeaderValue};
 use axum::http::request::Parts;
 use axum::http::HeaderMap;
 use axum::response::Html;
@@ -17,15 +18,15 @@ use base64::engine::general_purpose::STANDARD as BASE64_STD;
 use base64::Engine;
 use serde::{Deserialize, Serialize};
 use tokio::net::TcpListener;
-use tokio::sync::watch;
+use tokio::sync::{watch, Mutex as AsyncMutex};
 
 use scruple_cash_core::{
     compute_melt_bind_digest_with_refund, compute_swap_bind_digest, parse_bech32m_for_network,
-    CheckStateRequest, CheckStateResponse, FederationInfo, MeltQuote, MeltQuoteRequest,
-    MeltRequest, MeltResponse, MerklePathResponse, MerkleRootResponse, MerkleSubtreeResponse,
-    MintQuote, MintQuoteRequest, MintRequest, MintResponse, RestoreRequest, RestoreResponse,
-    SwapRequest, SwapResponse, BEARER_LOCK_HASH, MAX_STARK_PROOF_BYTES, MAX_SWAP_INPUTS,
-    MAX_SWAP_OUTPUTS, MIN_SWAP_INPUTS,
+    validate_recovery_hint_ciphertext, CheckStateRequest, CheckStateResponse, FederationInfo,
+    MeltQuote, MeltQuoteRequest, MeltRequest, MeltResponse, MerklePathResponse, MerkleRootResponse,
+    MerkleSubtreeResponse, MintQuote, MintQuoteRequest, MintRequest, MintResponse, RestoreRequest,
+    RestoreResponse, SwapRequest, SwapResponse, BEARER_LOCK_HASH, MAX_STARK_PROOF_BYTES,
+    MAX_SWAP_INPUTS, MAX_SWAP_OUTPUTS, MIN_SWAP_INPUTS,
 };
 use scruple_mint_fed::{
     BftAction, BftActionOutcome, FedError, FederationEngine, ScrupleL1Rpc, StarkVerifier,
@@ -33,13 +34,17 @@ use scruple_mint_fed::{
 };
 
 use crate::bft_driver::DistributedBftDriver;
-use crate::error::{codes, spawn_blocking_api, spawn_blocking_join, ApiError, ApiJson};
+use crate::error::{codes, spawn_blocking_api, spawn_blocking_join, ApiError, ApiJson, ApiPath};
 use crate::home::{render_home_page, DEFAULT_EXPLORER_BASE_URL};
 use crate::peer_router::build_peer_router;
 use crate::rate_limit::{IpRateLimiter, QuoteCapReservation, RateLimitClass, RateLimitConfig};
 
 /// Default hard HTTP JSON request body cap (`256 KiB`, comfortably above a `64 KiB` base64 STARK).
 pub const DEFAULT_MAX_BODY_BYTES: usize = 256 * 1024;
+
+/// Default TTL (seconds) for the revision-aware in-memory cache backing `GET /`, `GET /v1/info`,
+/// and `GET /v1/reserves`. Any local or BFT DB write invalidates cached entries immediately.
+pub const DEFAULT_READ_CACHE_TTL_SECS: u64 = 3;
 
 /// Pure-Rust IPv4/IPv6 CIDR block used to validate trusted reverse proxies before honoring
 /// forwarded client IP headers (#2).
@@ -151,6 +156,10 @@ pub struct ApiConfig {
     pub client_ip_header: Option<String>,
     /// Base URL of the Scruple block explorer linked from the mint home page.
     pub explorer_base_url: String,
+    /// TTL for the revision-aware in-memory cache protecting `GET /`, `GET /v1/info`, and
+    /// `GET /v1/reserves` from repeated full UTXO scans / L1 RPC amplification (`Duration::ZERO`
+    /// disables caching).
+    pub read_cache_ttl: Duration,
 }
 
 impl Default for ApiConfig {
@@ -164,6 +173,107 @@ impl Default for ApiConfig {
             trusted_proxy_cidrs: IpCidr::loopback_defaults(),
             client_ip_header: None,
             explorer_base_url: DEFAULT_EXPLORER_BASE_URL.to_string(),
+            read_cache_ttl: Duration::from_secs(DEFAULT_READ_CACHE_TTL_SECS),
+        }
+    }
+}
+
+struct CachedEntry<T> {
+    write_rev: u64,
+    cached_at: Instant,
+    value: Arc<T>,
+    json_bytes: Bytes,
+}
+
+struct CachedSnapshot<T> {
+    entry: RwLock<Option<CachedEntry<T>>>,
+    refresh_lock: AsyncMutex<()>,
+}
+
+impl<T: Serialize + Send + Sync + 'static> CachedSnapshot<T> {
+    fn new() -> Self {
+        Self {
+            entry: RwLock::new(None),
+            refresh_lock: AsyncMutex::new(()),
+        }
+    }
+
+    async fn get_or_refresh<F>(
+        &self,
+        ttl: Duration,
+        rev_fn: impl Fn() -> u64,
+        compute: F,
+    ) -> Result<(Arc<T>, Bytes), ApiError>
+    where
+        F: FnOnce() -> Result<T, FedError> + Send + 'static,
+    {
+        if ttl.is_zero() {
+            let (val, json) = tokio::task::spawn_blocking(move || {
+                let val = compute()?;
+                let bytes = serde_json::to_vec(&val)
+                    .map_err(|e| FedError::Storage(format!("serialize cached response: {e}")))?;
+                Ok::<_, FedError>((val, Bytes::from(bytes)))
+            })
+            .await
+            .map_err(|e| ApiError::internal(format!("worker join error: {e}")))??;
+            return Ok((Arc::new(val), json));
+        }
+
+        let cur_rev = rev_fn();
+        if let Ok(guard) = self.entry.read() {
+            if let Some(cached) = guard.as_ref() {
+                if cached.write_rev == cur_rev && cached.cached_at.elapsed() < ttl {
+                    return Ok((Arc::clone(&cached.value), cached.json_bytes.clone()));
+                }
+            }
+        }
+
+        // Single-flight refresh prevents thundering herds when TTL expires or state updates.
+        let _refresh_guard = self.refresh_lock.lock().await;
+        let cur_rev = rev_fn();
+        if let Ok(guard) = self.entry.read() {
+            if let Some(cached) = guard.as_ref() {
+                if cached.write_rev == cur_rev && cached.cached_at.elapsed() < ttl {
+                    return Ok((Arc::clone(&cached.value), cached.json_bytes.clone()));
+                }
+            }
+        }
+
+        let rev_before = rev_fn();
+        let (val, json) = tokio::task::spawn_blocking(move || {
+            let val = compute()?;
+            let bytes = serde_json::to_vec(&val)
+                .map_err(|e| FedError::Storage(format!("serialize cached response: {e}")))?;
+            Ok::<_, FedError>((val, Bytes::from(bytes)))
+        })
+        .await
+        .map_err(|e| ApiError::internal(format!("worker join error: {e}")))??;
+        let arc = Arc::new(val);
+        let rev_after = rev_fn();
+        if rev_before == rev_after {
+            if let Ok(mut guard) = self.entry.write() {
+                *guard = Some(CachedEntry {
+                    write_rev: rev_before,
+                    cached_at: Instant::now(),
+                    value: Arc::clone(&arc),
+                    json_bytes: json.clone(),
+                });
+            }
+        }
+        Ok((arc, json))
+    }
+}
+
+struct ReadCache {
+    info: CachedSnapshot<FederationInfo>,
+    reserves: CachedSnapshot<VaultReservesSnapshot>,
+}
+
+impl ReadCache {
+    fn new() -> Self {
+        Self {
+            info: CachedSnapshot::new(),
+            reserves: CachedSnapshot::new(),
         }
     }
 }
@@ -180,12 +290,13 @@ enum ClientIpHeaderMode {
 }
 
 /// Shared Axum router state holding the federation engine, optional v0.2 distributed BFT driver,
-/// off-lock STARK verifier, per-IP rate limiter, and gateway configuration.
+/// off-lock STARK verifier, per-IP rate limiter, read snapshot cache, and gateway configuration.
 pub struct ApiState<R: ScrupleL1Rpc, V: StarkVerifier> {
     pub engine: Arc<FederationEngine<R, V>>,
     pub bft_driver: Option<Arc<DistributedBftDriver<R, V>>>,
     pub pre_verifier: Arc<V>,
     pub rate_limiter: Arc<IpRateLimiter>,
+    read_cache: Arc<ReadCache>,
     pub config: ApiConfig,
     /// Pre-parsed client IP header mode derived once from `config.client_ip_header` to avoid
     /// per-request lowercase `String` allocation on every rate-limited HTTP call.
@@ -199,6 +310,7 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> Clone for ApiState<R, V> {
             bft_driver: self.bft_driver.as_ref().map(Arc::clone),
             pre_verifier: Arc::clone(&self.pre_verifier),
             rate_limiter: Arc::clone(&self.rate_limiter),
+            read_cache: Arc::clone(&self.read_cache),
             config: self.config.clone(),
             client_ip_header_mode: self.client_ip_header_mode.clone(),
         }
@@ -230,6 +342,7 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> ApiState<R, V> {
             bft_driver: None,
             pre_verifier,
             rate_limiter,
+            read_cache: Arc::new(ReadCache::new()),
             config,
             client_ip_header_mode,
         }
@@ -301,6 +414,8 @@ where
         .route("/v1/melt/xsl", post(handle_melt::<R, V>))
         .route("/v1/checkstate", post(handle_checkstate::<R, V>))
         .route("/v1/restore", post(handle_restore::<R, V>))
+        .fallback(handle_not_found)
+        .method_not_allowed_fallback(handle_method_not_allowed)
         .layer(DefaultBodyLimit::max(max_body))
         .with_state(state);
 
@@ -608,20 +723,64 @@ fn decode_and_cap_stark_proof(b64: &str, max_bytes: usize) -> Result<Vec<u8>, Ap
     Ok(decoded)
 }
 
-async fn handle_home<R, V>(
-    State(state): State<ApiState<R, V>>,
-) -> Result<(HeaderMap, Html<String>), ApiError>
+async fn handle_not_found() -> ApiError {
+    ApiError::not_found("route not found")
+}
+
+async fn handle_method_not_allowed() -> ApiError {
+    ApiError::method_not_allowed("method not allowed")
+}
+
+async fn cached_info<R, V>(state: &ApiState<R, V>) -> Result<(Arc<FederationInfo>, Bytes), ApiError>
 where
     R: ScrupleL1Rpc + 'static,
     V: StarkVerifier + 'static,
 {
     let engine = Arc::clone(&state.engine);
-    let (info, reserves) = spawn_blocking_api(move || {
-        let info = engine.info()?;
-        let reserves = engine.reserves_snapshot()?;
-        Ok((info, reserves))
-    })
-    .await?;
+    let rev_engine = Arc::clone(&state.engine);
+    state
+        .read_cache
+        .info
+        .get_or_refresh(
+            state.config.read_cache_ttl,
+            move || rev_engine.storage_write_revision(),
+            move || engine.info(),
+        )
+        .await
+}
+
+async fn cached_reserves<R, V>(
+    state: &ApiState<R, V>,
+) -> Result<(Arc<VaultReservesSnapshot>, Bytes), ApiError>
+where
+    R: ScrupleL1Rpc + 'static,
+    V: StarkVerifier + 'static,
+{
+    let engine = Arc::clone(&state.engine);
+    let rev_engine = Arc::clone(&state.engine);
+    state
+        .read_cache
+        .reserves
+        .get_or_refresh(
+            state.config.read_cache_ttl,
+            move || rev_engine.storage_write_revision(),
+            move || engine.reserves_snapshot(),
+        )
+        .await
+}
+
+async fn handle_home<R, V>(
+    State(state): State<ApiState<R, V>>,
+    connect_info: MaybePeerAddr,
+    headers: HeaderMap,
+) -> Result<(HeaderMap, Html<String>), ApiError>
+where
+    R: ScrupleL1Rpc + 'static,
+    V: StarkVerifier + 'static,
+{
+    enforce_rate_limit(&state, connect_info, &headers, RateLimitClass::Read)?;
+    let (info, _) = cached_info(&state).await?;
+    let (reserves, _) = cached_reserves(&state).await?;
 
     let html = render_home_page(&info, &reserves, &state.config.explorer_base_url);
     let mut headers = HeaderMap::new();
@@ -648,36 +807,55 @@ async fn handle_health() -> Json<HealthResponse> {
 
 async fn handle_info<R, V>(
     State(state): State<ApiState<R, V>>,
-) -> Result<Json<FederationInfo>, ApiError>
+    connect_info: MaybePeerAddr,
+    headers: HeaderMap,
+) -> Result<([(HeaderName, HeaderValue); 1], Bytes), ApiError>
 where
     R: ScrupleL1Rpc + 'static,
     V: StarkVerifier + 'static,
 {
-    let engine = Arc::clone(&state.engine);
-    Ok(Json(spawn_blocking_api(move || engine.info()).await?))
+    enforce_rate_limit(&state, connect_info, &headers, RateLimitClass::Read)?;
+    let (_, json_bytes) = cached_info(&state).await?;
+    Ok((
+        [(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/json"),
+        )],
+        json_bytes,
+    ))
 }
 
 async fn handle_reserves<R, V>(
     State(state): State<ApiState<R, V>>,
-) -> Result<Json<VaultReservesSnapshot>, ApiError>
+    connect_info: MaybePeerAddr,
+    headers: HeaderMap,
+) -> Result<([(HeaderName, HeaderValue); 1], Bytes), ApiError>
 where
     R: ScrupleL1Rpc + 'static,
     V: StarkVerifier + 'static,
 {
-    let engine = Arc::clone(&state.engine);
-    Ok(Json(
-        spawn_blocking_api(move || engine.reserves_snapshot()).await?,
+    enforce_rate_limit(&state, connect_info, &headers, RateLimitClass::Read)?;
+    let (_, json_bytes) = cached_reserves(&state).await?;
+    Ok((
+        [(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/json"),
+        )],
+        json_bytes,
     ))
 }
 
 async fn handle_merkle_root<R, V>(
     State(state): State<ApiState<R, V>>,
-    Path(tree_id): Path<u32>,
+    connect_info: MaybePeerAddr,
+    headers: HeaderMap,
+    ApiPath(tree_id): ApiPath<u32>,
 ) -> Result<Json<MerkleRootResponse>, ApiError>
 where
     R: ScrupleL1Rpc + 'static,
     V: StarkVerifier + 'static,
 {
+    enforce_rate_limit(&state, connect_info, &headers, RateLimitClass::Read)?;
     let engine = Arc::clone(&state.engine);
     let mut resp = spawn_blocking_api(move || engine.merkle_root(tree_id)).await?;
 
@@ -701,12 +879,15 @@ where
 
 async fn handle_merkle_path<R, V>(
     State(state): State<ApiState<R, V>>,
-    Path((tree_id, leaf_index)): Path<(u32, u32)>,
+    connect_info: MaybePeerAddr,
+    headers: HeaderMap,
+    ApiPath((tree_id, leaf_index)): ApiPath<(u32, u32)>,
 ) -> Result<Json<MerklePathResponse>, ApiError>
 where
     R: ScrupleL1Rpc + 'static,
     V: StarkVerifier + 'static,
 {
+    enforce_rate_limit(&state, connect_info, &headers, RateLimitClass::Read)?;
     let engine = Arc::clone(&state.engine);
     Ok(Json(
         spawn_blocking_api(move || engine.merkle_path(tree_id, leaf_index)).await?,
@@ -715,12 +896,15 @@ where
 
 async fn handle_merkle_subtree<R, V>(
     State(state): State<ApiState<R, V>>,
-    Path((tree_id, bucket_index)): Path<(u32, u32)>,
+    connect_info: MaybePeerAddr,
+    headers: HeaderMap,
+    ApiPath((tree_id, bucket_index)): ApiPath<(u32, u32)>,
 ) -> Result<Json<MerkleSubtreeResponse>, ApiError>
 where
     R: ScrupleL1Rpc + 'static,
     V: StarkVerifier + 'static,
 {
+    enforce_rate_limit(&state, connect_info, &headers, RateLimitClass::Read)?;
     let engine = Arc::clone(&state.engine);
     Ok(Json(
         spawn_blocking_api(move || engine.merkle_subtree(tree_id, bucket_index)).await?,
@@ -759,12 +943,15 @@ where
 
 async fn handle_get_mint_quote<R, V>(
     State(state): State<ApiState<R, V>>,
-    Path(quote_id): Path<String>,
+    connect_info: MaybePeerAddr,
+    headers: HeaderMap,
+    ApiPath(quote_id): ApiPath<String>,
 ) -> Result<Json<MintQuote>, ApiError>
 where
     R: ScrupleL1Rpc + 'static,
     V: StarkVerifier + 'static,
 {
+    enforce_rate_limit(&state, connect_info, &headers, RateLimitClass::Read)?;
     let engine = Arc::clone(&state.engine);
     Ok(Json(
         spawn_blocking_api(move || engine.get_mint_quote(&quote_id)).await?,
@@ -834,6 +1021,10 @@ where
 
     // 1. Early size-cap & structural rejection BEFORE off-lock STARK verification or engine entry.
     validate_swap_melt_shape(&req.nullifiers, &req.out_commitments, &req.in_lock_hashes)?;
+    for hint in &req.recovery_hints {
+        validate_recovery_hint_ciphertext(&hint.ciphertext)
+            .map_err(|e| ApiError::bad_request(codes::INVALID_REQUEST, e.to_string()))?;
+    }
     let req = Arc::new(req);
 
     // Fast-path idempotency check BEFORE running expensive off-lock STARK verification.
@@ -929,12 +1120,15 @@ where
 
 async fn handle_get_melt_quote<R, V>(
     State(state): State<ApiState<R, V>>,
-    Path(quote_id): Path<String>,
+    connect_info: MaybePeerAddr,
+    headers: HeaderMap,
+    ApiPath(quote_id): ApiPath<String>,
 ) -> Result<Json<MeltQuote>, ApiError>
 where
     R: ScrupleL1Rpc + 'static,
     V: StarkVerifier + 'static,
 {
+    enforce_rate_limit(&state, connect_info, &headers, RateLimitClass::Read)?;
     let engine = Arc::clone(&state.engine);
     Ok(Json(
         spawn_blocking_api(move || engine.get_melt_quote(&quote_id)).await?,
@@ -955,6 +1149,14 @@ where
 
     // 1. Early size-cap & structural check before touching engine state.
     validate_swap_melt_shape(&req.nullifiers, &req.out_commitments, &req.in_lock_hashes)?;
+    for hint in &req.recovery_hints {
+        validate_recovery_hint_ciphertext(&hint.ciphertext)
+            .map_err(|e| ApiError::bad_request(codes::INVALID_REQUEST, e.to_string()))?;
+    }
+    if let Some(refund_hint) = &req.refund_recovery_hint {
+        validate_recovery_hint_ciphertext(&refund_hint.ciphertext)
+            .map_err(|e| ApiError::bad_request(codes::INVALID_REQUEST, e.to_string()))?;
+    }
     let req = Arc::new(req);
 
     // H4: Fast-path idempotency check BEFORE off-lock STARK pre-verify or proposing a BFT epoch!

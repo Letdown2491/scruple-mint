@@ -9,19 +9,20 @@ use base64::Engine;
 use scruple_cash_core::{
     blake3_domain, compute_melt_bind_digest_with_refund, compute_mint_quote_attestation_digest,
     compute_spend_digest, compute_swap_bind_digest, parse_bech32m_for_network,
-    validate_and_compute_mint_commitments, validate_non_negative_amount, FederationStatus,
-    FeePolicy, GuardianSignature, Hash32, LockAuthorization, MeltQuote, MeltQuoteRequest,
-    MeltRequest, MeltResponse, MeltState, MintLimits, MintQuote, MintQuoteRequest, MintQuoteState,
-    MintRequest, MintResponse, NullifierState, RecoveryHintEnvelope, SwapRequest, SwapResponse,
-    TreeState, BEARER_LOCK_HASH, DUST_FLOOR, MAX_SWAP_INPUTS, MAX_SWAP_OUTPUTS, MIN_SWAP_INPUTS,
+    validate_and_compute_mint_commitments, validate_non_negative_amount,
+    validate_recovery_hint_ciphertext, FederationStatus, FeePolicy, GuardianSignature, Hash32,
+    LockAuthorization, MeltQuote, MeltQuoteRequest, MeltRequest, MeltResponse, MeltState,
+    MintLimits, MintQuote, MintQuoteRequest, MintQuoteState, MintRequest, MintResponse,
+    NullifierState, RecoveryHintEnvelope, SwapRequest, SwapResponse, TreeState, BEARER_LOCK_HASH,
+    DUST_FLOOR, MAX_SWAP_INPUTS, MAX_SWAP_OUTPUTS, MIN_SWAP_INPUTS,
 };
 
 use crate::bft::{StarkVerifier, SwapMeltStatement};
 use crate::error::{FedError, FedResult};
 use crate::rpc_client::ScrupleL1Rpc;
 use crate::storage::{
-    FedStorage, StoredEpochHeader, StoredFederationState, StoredMeltIdempotency, StoredMeltRecord,
-    StoredSwapIdempotency,
+    FedStorage, IdempotencyMatchKind, StoredEpochHeader, StoredFederationState,
+    StoredMeltIdempotency, StoredMeltRecord, StoredSwapIdempotency,
 };
 use crate::vault::VaultTier;
 
@@ -151,12 +152,39 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
         self.cached_swap_response_with_hash(req, hash_swap_request(req))
     }
 
+    /// Classify an idempotency hash mismatch:
+    /// - Reusing an existing `request_id` with altered parameters returns `4001 CONFLICT`.
+    /// - Submitting a new `request_id` whose `nullifiers[0]` was already committed returns
+    ///   `4002 NULLIFIER_ALREADY_SPENT` or `4003 NULLIFIER_PENDING` (or `4010 TREE_PRUNED`),
+    ///   matching SIP-0002 error semantics regardless of nullifier position.
+    fn classify_idempotency_conflict(
+        &self,
+        match_kind: IdempotencyMatchKind,
+        in_tree_id: u32,
+        nf0: &Hash32,
+        conflict_msg: &'static str,
+    ) -> FedError {
+        if match_kind == IdempotencyMatchKind::Nullifier0 {
+            if let Ok(states) = self.storage.check_nullifier_states(in_tree_id, &[*nf0]) {
+                if let Some(st) = states.first() {
+                    match st {
+                        NullifierState::Spent => return FedError::NullifierAlreadySpent,
+                        NullifierState::Pending => return FedError::NullifierPending,
+                        NullifierState::Pruned => return FedError::PrunedTree(in_tree_id),
+                        NullifierState::Unspent => {}
+                    }
+                }
+            }
+        }
+        FedError::Conflict(conflict_msg.into())
+    }
+
     pub(super) fn cached_swap_response_with_hash(
         &self,
         req: &SwapRequest,
         req_hash: Hash32,
     ) -> FedResult<Option<SwapResponse>> {
-        if let Some(cached) = self.storage.load_swap_idempotency(
+        if let Some((cached, match_kind)) = self.storage.load_swap_idempotency_with_match(
             &req.request_id,
             req.in_tree_id,
             &req.nullifiers[0],
@@ -164,8 +192,11 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
             if cached.request_hash == req_hash {
                 return Ok(Some(cached.response));
             }
-            return Err(FedError::Conflict(
-                "swap idempotency conflict: request_id or nullifiers[0] already committed with different parameters".into(),
+            return Err(self.classify_idempotency_conflict(
+                match_kind,
+                req.in_tree_id,
+                &req.nullifiers[0],
+                "swap idempotency conflict: request_id already committed with different parameters",
             ));
         }
         Ok(None)
@@ -186,7 +217,7 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
         req: &MeltRequest,
         req_hash: Hash32,
     ) -> FedResult<Option<MeltResponse>> {
-        if let Some(cached) = self.storage.load_melt_idempotency(
+        if let Some((cached, match_kind)) = self.storage.load_melt_idempotency_with_match(
             &req.request_id,
             req.in_tree_id,
             &req.nullifiers[0],
@@ -198,8 +229,11 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
                     .ok_or_else(|| FedError::NotFound(format!("melt quote {}", cached.quote_id)))?;
                 return Ok(Some(melt_record_to_response(&rec, &req.request_id)));
             }
-            return Err(FedError::Conflict(
-                "melt idempotency conflict: request_id or nullifiers[0] already committed with different parameters".into(),
+            return Err(self.classify_idempotency_conflict(
+                match_kind,
+                req.in_tree_id,
+                &req.nullifiers[0],
+                "melt idempotency conflict: request_id already committed with different parameters",
             ));
         }
         Ok(None)
@@ -1194,6 +1228,9 @@ pub(super) fn validate_swap_shape(
         &req.stark_proof_b64,
         limits,
     )?;
+    for hint in &req.recovery_hints {
+        validate_recovery_hint_ciphertext(&hint.ciphertext)?;
+    }
     // H6: Enforce exact swap fee match so a Byzantine guardian cannot trick wallets into
     // burning user funds as excessive swap fees into `fee_reserve_grains`.
     if req.fee != fees.swap_fee_grains {
@@ -1216,7 +1253,14 @@ pub(super) fn validate_melt_shape(req: &MeltRequest, limits: &MintLimits) -> Fed
         req.fee,
         &req.stark_proof_b64,
         limits,
-    )
+    )?;
+    for hint in &req.recovery_hints {
+        validate_recovery_hint_ciphertext(&hint.ciphertext)?;
+    }
+    if let Some(refund_hint) = &req.refund_recovery_hint {
+        validate_recovery_hint_ciphertext(&refund_hint.ciphertext)?;
+    }
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]

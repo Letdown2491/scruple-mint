@@ -479,6 +479,9 @@ pub fn validate_and_compute_mint_commitments(
     let mut commitments = Vec::with_capacity(outputs.len());
     for out in outputs {
         validate_note_amount(out.amount)?;
+        if let Some(hint) = &out.recovery_hint {
+            crate::hd::validate_recovery_hint_ciphertext(&hint.ciphertext)?;
+        }
         if !seen_note_ids.insert(out.note_id) {
             return Err(CoreError::DuplicateNoteId);
         }
