@@ -11,7 +11,7 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use axum::extract::{DefaultBodyLimit, OriginalUri, Query, State};
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
@@ -37,6 +37,11 @@ pub const DEFAULT_PEER_MAX_BODY_BYTES: usize = 4 * 1024 * 1024;
 /// Maximum log entries returned per `GET /internal/v1/bft/log` request (also capped by
 /// `DEFAULT_LOG_SYNC_MAX_BYTES = 2 MiB`, M5).
 pub const MAX_LOG_PAGE_LIMIT: usize = 500;
+
+/// Informational response header returned by `GET /internal/v1/bft/log` reporting the lowest
+/// `epoch_seq` still retained in the responder's `BFT_LOG_TABLE` so a lagging guardian can detect
+/// when all peers have pruned past its `local_seq + 1`.
+pub const HEADER_BFT_LOG_EARLIEST_SEQ: &str = "x-bft-log-earliest-seq";
 
 #[derive(Debug, Deserialize)]
 pub struct LogQuery {
@@ -385,7 +390,7 @@ async fn handle_peer_log<R, V>(
     headers: HeaderMap,
     OriginalUri(uri): OriginalUri,
     Query(q): Query<LogQuery>,
-) -> Result<Json<Vec<BftLogEntry>>, ApiError>
+) -> Result<(HeaderMap, Json<Vec<BftLogEntry>>), ApiError>
 where
     R: ScrupleL1Rpc + 'static,
     V: StarkVerifier + 'static,
@@ -403,12 +408,21 @@ where
     let from_seq = q.from_seq.max(1);
     let limit = q.limit.clamp(1, MAX_LOG_PAGE_LIMIT);
     // M5: Enforce 2 MiB JSON serialized byte budget well below `DEFAULT_PEER_MAX_BODY_BYTES`.
-    let entries = tokio::task::spawn_blocking(move || {
-        engine.bft_log_from_budget(from_seq, limit, DEFAULT_LOG_SYNC_MAX_BYTES)
+    let (entries, earliest_seq) = tokio::task::spawn_blocking(move || {
+        let entries = engine.bft_log_from_budget(from_seq, limit, DEFAULT_LOG_SYNC_MAX_BYTES)?;
+        let earliest = engine.earliest_bft_log_seq()?;
+        Ok::<_, FedError>((entries, earliest))
     })
     .await
     .map_err(|e| ApiError::internal(format!("worker join error: {e}")))??;
-    Ok(Json(entries))
+    let mut resp_headers = HeaderMap::new();
+    if let Some(earliest) = earliest_seq {
+        resp_headers.insert(
+            HeaderName::from_static(HEADER_BFT_LOG_EARLIEST_SEQ),
+            HeaderValue::from(earliest),
+        );
+    }
+    Ok((resp_headers, Json(entries)))
 }
 
 async fn handle_peer_deposit_obs<R, V>(

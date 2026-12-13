@@ -222,7 +222,9 @@ enum Commands {
         #[arg(long, default_value_t = false)]
         allow_public_peer_routes: bool,
         /// Rolling retention window in seconds for `BFT_LOG_TABLE` catch-up entries (default 7 days;
-        /// pass `0` to disable BFT log pruning).
+        /// pass `0` to disable pruning on an archive guardian). Guardians offline longer than
+        /// `max(retention_secs, min_keep_epochs)` must restore a recent `federation.redb` backup
+        /// or sync from an archive guardian running `--bft-log-retention-secs 0`.
         #[arg(long, default_value_t = DEFAULT_BFT_LOG_RETENTION_SECS)]
         bft_log_retention_secs: u64,
         /// Minimum number of most-recent `BFT_LOG_TABLE` epochs always retained regardless of age.

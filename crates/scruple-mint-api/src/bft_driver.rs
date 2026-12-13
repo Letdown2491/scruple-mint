@@ -40,7 +40,7 @@ use scruple_mint_fed::{
 };
 
 use crate::error::{codes, ErrorBody};
-use crate::peer_router::DEFAULT_PEER_MAX_BODY_BYTES;
+use crate::peer_router::{DEFAULT_PEER_MAX_BODY_BYTES, HEADER_BFT_LOG_EARLIEST_SEQ};
 
 /// Sub-tags for peer HTTP envelopes inside `DOMAIN_BFT_MSG` (`scruple-ecash-bft-msg-v1`),
 /// disjoint from `scruple-mint-fed`'s `0x01..=0x09` protocol tags.
@@ -2154,6 +2154,11 @@ where
                     if !resp.status().is_success() {
                         return None;
                     }
+                    let earliest_seq = resp
+                        .headers()
+                        .get(HEADER_BFT_LOG_EARLIEST_SEQ)
+                        .and_then(|v| v.to_str().ok())
+                        .and_then(|s| s.parse::<u64>().ok());
                     let entries =
                         read_bounded_json::<Vec<BftLogEntry>>(resp, DEFAULT_PEER_MAX_BODY_BYTES)
                             .await
@@ -2161,7 +2166,7 @@ where
                     if entries.len() > DEFAULT_LOG_SYNC_BATCH {
                         return None;
                     }
-                    Some(entries)
+                    Some((entries, earliest_seq))
                 });
             }
 
@@ -2171,10 +2176,17 @@ where
             let mut candidate_batches: Vec<Vec<BftLogEntry>> = Vec::new();
             let mut finalized_batches = 0usize;
             let mut replied_peers = 0usize;
+            let mut min_peer_earliest_seq: Option<u64> = None;
             let _ = tokio::time::timeout(sub_timeout, async {
                 while let Some(res) = fetch_set.join_next().await {
-                    if let Ok(Some(entries)) = res {
+                    if let Ok(Some((entries, earliest_seq))) = res {
                         replied_peers += 1;
+                        if let Some(earliest) = earliest_seq {
+                            min_peer_earliest_seq = Some(match min_peer_earliest_seq {
+                                Some(cur) => cur.min(earliest),
+                                None => earliest,
+                            });
+                        }
                         if !entries.is_empty() {
                             if entries
                                 .first()
@@ -2194,6 +2206,17 @@ where
             fetch_set.abort_all();
 
             if candidate_batches.is_empty() {
+                if let Some(earliest) = min_peer_earliest_seq {
+                    if earliest > from_seq {
+                        eprintln!(
+                            "[scruple-mint] BFT catch-up stalled (local_seq={local_seq}, requested_from_seq={from_seq}, \
+                             min_peer_earliest_seq={earliest}, replied_peers={replied_peers}): requested epoch_seq \
+                             has been pruned on all responding peers; restore this guardian from a recent \
+                             federation.redb backup within the retention window or sync from an archive peer \
+                             running --bft-log-retention-secs 0"
+                        );
+                    }
+                }
                 break;
             }
             candidate_batches.sort_by_key(|b| std::cmp::Reverse(b.len()));

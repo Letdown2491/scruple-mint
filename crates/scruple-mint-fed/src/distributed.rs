@@ -59,6 +59,10 @@ pub const MAX_VIEW_JUMP: u64 = 16;
 ///
 /// Deserialization accepts BOTH base64 strings and legacy JSON integer arrays (`[u8]`) so
 /// existing on-disk `redb` databases remain 100% readable without migration.
+///
+/// Note: one-way upgrade format — pre-upgrade binaries cannot decode base64 peer RPC messages or
+/// newly written `redb` rows. Upgrade clusters via a coordinated halt+backup or by upgrading at
+/// least `M` guardians together in one batch; rollback requires restoring a pre-upgrade DB backup.
 pub mod b64_bytes {
     use super::*;
 

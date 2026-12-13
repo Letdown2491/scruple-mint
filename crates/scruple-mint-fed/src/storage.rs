@@ -11,6 +11,7 @@ use redb::backends::InMemoryBackend;
 use redb::{Database, ReadableTable, ReadableTableMetadata, TableDefinition, WriteTransaction};
 use serde::{Deserialize, Serialize};
 
+use scruple_cash_core::serde_hex::hex32;
 use scruple_cash_core::{
     empty_roots, merkle_leaf_hash, merkle_node_hash, FederationStatus, GuardianSignature, Hash32,
     HintTag, MeltSpeed, MeltState, MintQuote, MintQuoteState, MintResponse, NullifierState,
@@ -70,12 +71,24 @@ const IDEMPOTENCY_PTR_PREFIX: &[u8] = b"ptr:";
 /// latest finalized quorum header for every active/retired Merkle tree.
 pub const EPOCHS_TABLE_KEEP_TAIL: u64 = 64;
 
+/// Maximum number of superseded `EPOCHS_TABLE` rows pruned inline during a single commit write
+/// transaction. Bounds the first-commit scan on large pre-existing databases so consensus never
+/// stalls under the commit lock; background maintenance (`prune_storage_maintenance`) and
+/// `compact-db` drain any remaining backlog incrementally.
+pub const EPOCHS_INLINE_PRUNE_LIMIT: usize = 64;
+
 /// Default retention window for `BFT_LOG_TABLE` catch-up entries (7 days). Set to `0` to disable
-/// rolling pruning.
+/// rolling pruning (e.g. on an archive guardian).
+///
+/// Effective retention is `max(bft_log_retention_secs, bft_log_min_keep_epochs)`. Guardians offline
+/// longer than the retention window (or freshly provisioned against a pruned cluster) cannot catch
+/// up via `/internal/v1/bft/log` alone and must either restore their own `< retention`-old
+/// `federation.redb` backup or sync from an archive guardian running `--bft-log-retention-secs 0`.
 pub const DEFAULT_BFT_LOG_RETENTION_SECS: u64 = 7 * 86_400;
 
 /// Minimum number of most recent `BFT_LOG_TABLE` epochs always retained regardless of age so
-/// quiet testnets/devnets never prune recent catch-up history.
+/// quiet testnets/devnets never prune recent catch-up history (active clusters are bounded by
+/// `DEFAULT_BFT_LOG_RETENTION_SECS`, e.g. ~70k epochs at 10k/day).
 pub const DEFAULT_BFT_LOG_MIN_KEEP_EPOCHS: u64 = 1_000;
 
 /// Default retention window for `SWAP_IDEMPOTENCY_TABLE` receipts (14 days) so crashed wallets
@@ -97,6 +110,9 @@ pub struct StoragePruneReport {
 /// Compact internal serde representation for `Vec<GuardianSignature>` in `redb` tables:
 /// serializes ML-DSA-65 signatures as base64 (`{"g": id, "s": "<b64>"}`, ~33% smaller than hex)
 /// while transparently deserializing legacy hex `GuardianSignature` rows on upgrade.
+///
+/// Note: one-way upgrade format — pre-upgrade binaries cannot decode newly written compact rows,
+/// so rollback requires restoring a pre-upgrade `federation.redb` backup.
 mod b64_guardian_sigs {
     use super::*;
     use serde::{Deserializer, Serializer};
@@ -148,11 +164,15 @@ mod b64_guardian_sigs {
 }
 
 /// Compact on-disk `SwapResponse` encoding using base64 ML-DSA-65 signatures inside `redb`.
+///
+/// Keeps `new_root` as `hex32` to match `SwapResponse::new_root` so legacy `StoredSwapIdempotency`
+/// rows deserialize transparently after upgrade.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct CompactSwapResponse {
     request_id: String,
     out_tree_id: u32,
     leaf_indices: Vec<u32>,
+    #[serde(with = "hex32")]
     new_root: Hash32,
     epoch_id: u64,
     epoch_timestamp: u64,
@@ -766,17 +786,26 @@ impl FedStorage {
         Ok(None)
     }
 
-    /// Prune superseded `EPOCHS_TABLE` rows inside `wtx`, keeping:
+    /// Prune up to `max_delete` superseded `EPOCHS_TABLE` rows inside `wtx`, keeping:
     /// - all epochs within `latest_epoch_id.saturating_sub(keep_tail)..=latest_epoch_id`, AND
     /// - the highest-epoch finalized quorum header (`guardian_sigs.len() >= min_quorum_sigs`,
     ///   falling back to the highest header if none reached `min_quorum_sigs`) for every
     ///   non-pruned (`Active | Retired`) Merkle tree.
+    ///
+    /// Bounds the reverse scan to at most `keep_tail + live_trees + 2 * max_delete` rows so the
+    /// first commit on a large pre-existing database never stalls consensus under the commit lock.
+    /// Because the scan is descending and only visited rows can be removed, unvisited older rows
+    /// (including an older retired tree's best quorum header) are never deleted prematurely.
     pub fn prune_superseded_epochs_in_wtx(
         wtx: &WriteTransaction,
         latest_epoch_id: u64,
         min_quorum_sigs: usize,
         keep_tail: u64,
+        max_delete: usize,
     ) -> FedResult<usize> {
+        if max_delete == 0 {
+            return Ok(0);
+        }
         let min_tail_epoch = latest_epoch_id.saturating_sub(keep_tail);
 
         // Identify all non-pruned trees whose latest quorum epoch header must remain queryable.
@@ -802,25 +831,29 @@ impl FedStorage {
         let mut best_quorum_for_tree: BTreeMap<u32, u64> = BTreeMap::new();
         let mut best_any_for_tree: BTreeMap<u32, u64> = BTreeMap::new();
         let mut candidate_old_ids: Vec<u64> = Vec::new();
+        let candidate_cap = max_delete.saturating_add(live_trees.len());
+        let max_scan = usize::try_from(keep_tail)
+            .unwrap_or(usize::MAX)
+            .saturating_add(live_trees.len())
+            .saturating_add(max_delete.saturating_mul(2))
+            .max(max_delete);
 
         {
             let tbl = wtx
                 .open_table(EPOCHS_TABLE)
                 .map_err(|e| FedError::Storage(e.to_string()))?;
             let total_rows = tbl.len().map_err(|e| FedError::Storage(e.to_string()))?;
-            if total_rows
-                <= keep_tail
-                    .saturating_add(live_trees.len() as u64)
-                    .saturating_add(2)
-            {
+            if total_rows <= keep_tail.saturating_add(live_trees.len().max(1) as u64) {
                 return Ok(0);
             }
+            let mut scanned = 0usize;
             for item in tbl
                 .iter()
                 .map_err(|e| FedError::Storage(e.to_string()))?
                 .rev()
             {
                 let (k, val) = item.map_err(|e| FedError::Storage(e.to_string()))?;
+                scanned = scanned.saturating_add(1);
                 let eid = k.value();
                 let hdr: StoredEpochHeader = serde_json::from_slice(val.value())
                     .map_err(|e| FedError::Storage(format!("decode epoch: {e}")))?;
@@ -834,6 +867,9 @@ impl FedStorage {
                     keep_ids.insert(eid);
                 } else {
                     candidate_old_ids.push(eid);
+                }
+                if candidate_old_ids.len() >= candidate_cap || scanned >= max_scan {
+                    break;
                 }
             }
         }
@@ -850,6 +886,7 @@ impl FedStorage {
         let to_remove: Vec<u64> = candidate_old_ids
             .into_iter()
             .filter(|eid| !keep_ids.contains(eid))
+            .take(max_delete)
             .collect();
         if to_remove.is_empty() {
             return Ok(0);
@@ -968,6 +1005,26 @@ impl FedStorage {
         Ok(())
     }
 
+    /// Return the lowest `epoch_seq` currently retained in `BFT_LOG_TABLE` (`None` if empty).
+    pub fn earliest_bft_log_seq(&self) -> FedResult<Option<u64>> {
+        let rtx = self
+            .db
+            .begin_read()
+            .map_err(|e| FedError::Storage(e.to_string()))?;
+        let tbl = rtx
+            .open_table(BFT_LOG_TABLE)
+            .map_err(|e| FedError::Storage(e.to_string()))?;
+        if let Some(item) = tbl
+            .iter()
+            .map_err(|e| FedError::Storage(e.to_string()))?
+            .next()
+        {
+            let (k, _) = item.map_err(|e| FedError::Storage(e.to_string()))?;
+            return Ok(Some(k.value()));
+        }
+        Ok(None)
+    }
+
     pub fn list_bft_log_from(&self, from_seq: u64, limit: usize) -> FedResult<Vec<BftLogEntry>> {
         self.list_bft_log_from_budget(from_seq, limit, usize::MAX)
     }
@@ -975,6 +1032,10 @@ impl FedStorage {
     /// Return up to `max_entries` committed `BftLogEntry` records starting at `from_seq` while
     /// keeping total serialized JSON byte size within `max_bytes` (always returns at least 1 entry
     /// when `max_entries > 0` and `from_seq` exists so a single large entry never stalls sync).
+    ///
+    /// Returns an empty vector if `from_seq` has already been pruned on this replica (so peers can
+    /// fall back to an archive guardian with `--bft-log-retention-secs 0` or detect that they must
+    /// restore from a recent backup within the retention window).
     pub fn list_bft_log_from_budget(
         &self,
         from_seq: u64,
@@ -1939,20 +2000,22 @@ impl FedStorage {
             .and_then(|rest| std::str::from_utf8(rest).ok())
     }
 
-    pub fn load_swap_idempotency_in_wtx(
-        wtx: &WriteTransaction,
+    fn resolve_idempotency_entry<T, Tbl, F>(
+        tbl: &Tbl,
         request_id: &str,
         in_tree_id: u32,
         nf0: &Hash32,
-    ) -> FedResult<Option<StoredSwapIdempotency>> {
-        let tbl = wtx
-            .open_table(SWAP_IDEMPOTENCY_TABLE)
-            .map_err(|e| FedError::Storage(e.to_string()))?;
+        decode: F,
+    ) -> FedResult<Option<T>>
+    where
+        Tbl: ReadableTable<&'static str, &'static [u8]>,
+        F: Fn(&[u8]) -> FedResult<T>,
+    {
         if let Some(guard) = tbl
             .get(Self::swap_req_key(request_id).as_str())
             .map_err(|e| FedError::Storage(e.to_string()))?
         {
-            return Ok(Some(Self::decode_swap_idempotency(guard.value())?));
+            return Ok(Some(decode(guard.value())?));
         }
         if let Some(guard) = tbl
             .get(Self::swap_nf_key(in_tree_id, nf0).as_str())
@@ -1964,13 +2027,31 @@ impl FedStorage {
                     .get(target_key.as_str())
                     .map_err(|e| FedError::Storage(e.to_string()))?
                 {
-                    return Ok(Some(Self::decode_swap_idempotency(target_guard.value())?));
+                    return Ok(Some(decode(target_guard.value())?));
                 }
                 return Ok(None);
             }
-            return Ok(Some(Self::decode_swap_idempotency(guard.value())?));
+            return Ok(Some(decode(guard.value())?));
         }
         Ok(None)
+    }
+
+    pub fn load_swap_idempotency_in_wtx(
+        wtx: &WriteTransaction,
+        request_id: &str,
+        in_tree_id: u32,
+        nf0: &Hash32,
+    ) -> FedResult<Option<StoredSwapIdempotency>> {
+        let tbl = wtx
+            .open_table(SWAP_IDEMPOTENCY_TABLE)
+            .map_err(|e| FedError::Storage(e.to_string()))?;
+        Self::resolve_idempotency_entry(
+            &tbl,
+            request_id,
+            in_tree_id,
+            nf0,
+            Self::decode_swap_idempotency,
+        )
     }
 
     pub fn load_swap_idempotency(
@@ -1986,29 +2067,13 @@ impl FedStorage {
         let tbl = rtx
             .open_table(SWAP_IDEMPOTENCY_TABLE)
             .map_err(|e| FedError::Storage(e.to_string()))?;
-        if let Some(guard) = tbl
-            .get(Self::swap_req_key(request_id).as_str())
-            .map_err(|e| FedError::Storage(e.to_string()))?
-        {
-            return Ok(Some(Self::decode_swap_idempotency(guard.value())?));
-        }
-        if let Some(guard) = tbl
-            .get(Self::swap_nf_key(in_tree_id, nf0).as_str())
-            .map_err(|e| FedError::Storage(e.to_string()))?
-        {
-            if let Some(target_req_id) = Self::decode_idempotency_ptr(guard.value()) {
-                let target_key = Self::swap_req_key(target_req_id);
-                if let Some(target_guard) = tbl
-                    .get(target_key.as_str())
-                    .map_err(|e| FedError::Storage(e.to_string()))?
-                {
-                    return Ok(Some(Self::decode_swap_idempotency(target_guard.value())?));
-                }
-                return Ok(None);
-            }
-            return Ok(Some(Self::decode_swap_idempotency(guard.value())?));
-        }
-        Ok(None)
+        Self::resolve_idempotency_entry(
+            &tbl,
+            request_id,
+            in_tree_id,
+            nf0,
+            Self::decode_swap_idempotency,
+        )
     }
 
     pub fn write_swap_idempotency_in_wtx(
@@ -2138,35 +2203,10 @@ impl FedStorage {
         let tbl = rtx
             .open_table(MELT_IDEMPOTENCY_TABLE)
             .map_err(|e| FedError::Storage(e.to_string()))?;
-        if let Some(guard) = tbl
-            .get(Self::swap_req_key(request_id).as_str())
-            .map_err(|e| FedError::Storage(e.to_string()))?
-        {
-            let entry: StoredMeltIdempotency = serde_json::from_slice(guard.value())
-                .map_err(|e| FedError::Storage(format!("decode melt idempotency: {e}")))?;
-            return Ok(Some(entry));
-        }
-        if let Some(guard) = tbl
-            .get(Self::swap_nf_key(in_tree_id, nf0).as_str())
-            .map_err(|e| FedError::Storage(e.to_string()))?
-        {
-            if let Some(target_req_id) = Self::decode_idempotency_ptr(guard.value()) {
-                let target_key = Self::swap_req_key(target_req_id);
-                if let Some(target_guard) = tbl
-                    .get(target_key.as_str())
-                    .map_err(|e| FedError::Storage(e.to_string()))?
-                {
-                    let entry: StoredMeltIdempotency = serde_json::from_slice(target_guard.value())
-                        .map_err(|e| FedError::Storage(format!("decode melt idempotency: {e}")))?;
-                    return Ok(Some(entry));
-                }
-                return Ok(None);
-            }
-            let entry: StoredMeltIdempotency = serde_json::from_slice(guard.value())
-                .map_err(|e| FedError::Storage(format!("decode melt idempotency: {e}")))?;
-            return Ok(Some(entry));
-        }
-        Ok(None)
+        Self::resolve_idempotency_entry(&tbl, request_id, in_tree_id, nf0, |bytes| {
+            serde_json::from_slice(bytes)
+                .map_err(|e| FedError::Storage(format!("decode melt idempotency: {e}")))
+        })
     }
 
     pub fn write_melt_idempotency_in_wtx(

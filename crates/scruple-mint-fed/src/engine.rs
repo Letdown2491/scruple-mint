@@ -43,7 +43,7 @@ use crate::storage::{
     FedStorage, MeltBatchState, PrunedTreeSnapshot, StoragePruneReport, StoredDepositQuote,
     StoredEpochHeader, StoredFederationState, StoredMeltBatch, StoredMeltIdempotency,
     StoredMeltRecord, StoredSwapIdempotency, StoredTreeMeta, StoredVaultTransfer,
-    VaultTransferKind, VaultTransferState, EPOCHS_TABLE_KEEP_TAIL,
+    VaultTransferKind, VaultTransferState, EPOCHS_INLINE_PRUNE_LIMIT, EPOCHS_TABLE_KEEP_TAIL,
 };
 use crate::vault::{
     export_cold_to_hot_refill, ApprovedMeltPayout, ColdRefillExport, ConservationInputs,
@@ -1133,6 +1133,7 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
             state.epoch_id,
             usize::from(self.quorum.threshold),
             EPOCHS_TABLE_KEEP_TAIL,
+            EPOCHS_INLINE_PRUNE_LIMIT,
         )?;
 
         self.maybe_rotate_tree_in_wtx(&wtx, &mut state, &tree_meta, false)?;
@@ -1535,6 +1536,7 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
             state.epoch_id,
             usize::from(self.quorum.threshold),
             EPOCHS_TABLE_KEEP_TAIL,
+            EPOCHS_INLINE_PRUNE_LIMIT,
         )?;
         FedStorage::write_swap_idempotency_in_wtx(
             &wtx,
@@ -1921,6 +1923,7 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
             state.epoch_id,
             usize::from(self.quorum.threshold),
             EPOCHS_TABLE_KEEP_TAIL,
+            EPOCHS_INLINE_PRUNE_LIMIT,
         )?;
         FedStorage::write_fed_state(&wtx, &state)?;
         wtx.commit().map_err(|e| FedError::Storage(e.to_string()))?;
@@ -4723,6 +4726,7 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
             commit_qc.result_epoch_id,
             usize::from(self.quorum.threshold),
             EPOCHS_TABLE_KEEP_TAIL,
+            EPOCHS_INLINE_PRUNE_LIMIT,
         )?;
         self.patch_persisted_action_sigs_in_wtx(
             &wtx,
@@ -4953,6 +4957,7 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
             state.epoch_id,
             usize::from(self.quorum.threshold),
             EPOCHS_TABLE_KEEP_TAIL,
+            EPOCHS_INLINE_PRUNE_LIMIT,
         )?;
         FedStorage::write_bft_log_entry_in_wtx(&wtx, entry)?;
         FedStorage::write_bft_replica_state_in_wtx(&wtx, &replica)?;
@@ -4989,6 +4994,7 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
                 state.epoch_id,
                 usize::from(self.quorum.threshold),
                 EPOCHS_TABLE_KEEP_TAIL,
+                max_delete_per_table,
             )?;
             if n > 0 {
                 wtx.commit().map_err(|e| FedError::Storage(e.to_string()))?;
@@ -5031,6 +5037,11 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
             self.storage.bft_log_count()?,
             self.storage.swap_idempotency_count()?,
         ))
+    }
+
+    /// Return the lowest `epoch_seq` currently retained in `BFT_LOG_TABLE` (`None` if empty).
+    pub fn earliest_bft_log_seq(&self) -> FedResult<Option<u64>> {
+        self.storage.earliest_bft_log_seq()
     }
 
     /// Return up to `limit` committed [`BftLogEntry`] records starting at `from_seq` for peer
@@ -16898,7 +16909,12 @@ mod tests {
             "both req: and nf: pointer rows must be removed"
         );
 
-        // Querying pruned from_seq = 1 must cleanly return empty (not a gapped sequence).
+        // Querying pruned from_seq = 1 must cleanly return empty (not a gapped sequence), and
+        // earliest_bft_log_seq() must advance past 1.
+        assert!(
+            nodes[0].earliest_bft_log_seq().unwrap().unwrap_or(0) > 1,
+            "earliest_bft_log_seq must advance after pruning old BFT_LOG_TABLE entries"
+        );
         assert!(
             nodes[0].bft_log_from(1, 10).unwrap().is_empty(),
             "pruned from_seq=1 must return empty so lagging peers fall back cleanly"
@@ -16911,5 +16927,239 @@ mod tests {
         // Verify on-disk FedStorage::compact() succeeds cleanly.
         let mut disk_store = FedStorage::open(&db_path).unwrap();
         let _ = disk_store.compact().unwrap();
+    }
+
+    #[test]
+    fn legacy_swap_idempotency_and_bounded_epoch_prune_compat() {
+        use crate::storage::{EPOCHS_TABLE, MERKLE_TREE_META_TABLE, SWAP_IDEMPOTENCY_TABLE};
+
+        let store = FedStorage::in_memory().unwrap();
+
+        // 1. Pre-upgrade `StoredSwapIdempotency` rows serialize `SwapResponse.new_root` via
+        //    `hex32` (64-char hex string) and `guardian_sigs` via legacy `GuardianSignature`
+        //    hex objects. Both `req:` and legacy full-row `nf:` entries MUST decode cleanly
+        //    through `load_swap_idempotency` AND `load_swap_idempotency_in_wtx`.
+        let legacy_entry = StoredSwapIdempotency {
+            request_hash: [0x12u8; 32],
+            response: SwapResponse {
+                request_id: "legacy-swap-1".into(),
+                out_tree_id: 0,
+                leaf_indices: vec![4, 5],
+                new_root: [0x07u8; 32],
+                epoch_id: 42,
+                epoch_timestamp: 1_700_000_042,
+                guardian_sigs: vec![
+                    GuardianSignature {
+                        guardian_id: 0,
+                        signature: vec![0xAA; 64],
+                    },
+                    GuardianSignature {
+                        guardian_id: 1,
+                        signature: vec![0xBB; 64],
+                    },
+                ],
+            },
+        };
+        let legacy_json = serde_json::to_vec(&legacy_entry).unwrap();
+        let legacy_json_str = std::str::from_utf8(&legacy_json).unwrap();
+        assert!(
+            legacy_json_str.contains(&hex::encode([0x07u8; 32])),
+            "legacy SwapResponse must encode new_root as hex32"
+        );
+        assert!(
+            legacy_json_str.contains("\"guardian_id\""),
+            "legacy SwapResponse must encode guardian_sigs in legacy GuardianSignature shape"
+        );
+
+        let nf0_req = [0x33u8; 32];
+        let nf0_full = [0x44u8; 32];
+        {
+            let wtx = store.begin_write().unwrap();
+            {
+                let mut tbl = wtx.open_table(SWAP_IDEMPOTENCY_TABLE).unwrap();
+                tbl.insert(
+                    FedStorage::swap_req_key("legacy-swap-1").as_str(),
+                    legacy_json.as_slice(),
+                )
+                .unwrap();
+                // Legacy pre-PR#4 DBs stored the full row under `nf:<tree>:<nf0>` as well.
+                tbl.insert(
+                    FedStorage::swap_nf_key(0, &nf0_full).as_str(),
+                    legacy_json.as_slice(),
+                )
+                .unwrap();
+            }
+            wtx.commit().unwrap();
+        }
+
+        // Read back via `load_swap_idempotency` (both `req:` and legacy full `nf:` paths).
+        let decoded_req = store
+            .load_swap_idempotency("legacy-swap-1", 0, &nf0_req)
+            .unwrap()
+            .expect("legacy req: swap idempotency row must decode");
+        assert_eq!(decoded_req.request_hash, legacy_entry.request_hash);
+        assert_eq!(decoded_req.response, legacy_entry.response);
+
+        let decoded_nf = store
+            .load_swap_idempotency("different-req-id", 0, &nf0_full)
+            .unwrap()
+            .expect("legacy full nf: swap idempotency row must decode");
+        assert_eq!(decoded_nf.request_hash, legacy_entry.request_hash);
+        assert_eq!(decoded_nf.response, legacy_entry.response);
+
+        // Read back inside a write txn via `load_swap_idempotency_in_wtx`.
+        {
+            let wtx = store.begin_write().unwrap();
+            let decoded_wtx =
+                FedStorage::load_swap_idempotency_in_wtx(&wtx, "legacy-swap-1", 0, &nf0_req)
+                    .unwrap()
+                    .expect("legacy req: swap row must decode in wtx");
+            assert_eq!(decoded_wtx.response, legacy_entry.response);
+            let decoded_wtx_nf =
+                FedStorage::load_swap_idempotency_in_wtx(&wtx, "other-req", 0, &nf0_full)
+                    .unwrap()
+                    .expect("legacy full nf: swap row must decode in wtx");
+            assert_eq!(decoded_wtx_nf.response, legacy_entry.response);
+        }
+
+        // 2. Pre-upgrade `StoredEpochHeader` rows with legacy hex `GuardianSignature` objects
+        //    must decode cleanly, AND bounded `prune_superseded_epochs_in_wtx(..., max_delete)`
+        //    must delete at most `max_delete` rows per call while preserving `keep_tail` + the
+        //    best quorum header for every live tree across successive passes.
+        {
+            let wtx = store.begin_write().unwrap();
+            {
+                let mut tree_tbl = wtx.open_table(MERKLE_TREE_META_TABLE).unwrap();
+                let t0 = StoredTreeMeta {
+                    tree_id: 0,
+                    state: TreeState::Retired,
+                    leaf_count: 10,
+                    current_root: [0x10u8; 32],
+                    final_root: Some([0x10u8; 32]),
+                    created_at_epoch: 1,
+                    retired_at_epoch: Some(5),
+                    sunset_unix: Some(2_000_000_000),
+                    rolling_roots: std::collections::VecDeque::from([[0x10u8; 32]]),
+                };
+                let t1 = StoredTreeMeta {
+                    tree_id: 1,
+                    state: TreeState::Active,
+                    leaf_count: 5,
+                    current_root: [0x20u8; 32],
+                    final_root: None,
+                    created_at_epoch: 6,
+                    retired_at_epoch: None,
+                    sunset_unix: None,
+                    rolling_roots: std::collections::VecDeque::from([[0x20u8; 32]]),
+                };
+                tree_tbl
+                    .insert(0u32, serde_json::to_vec(&t0).unwrap().as_slice())
+                    .unwrap();
+                tree_tbl
+                    .insert(1u32, serde_json::to_vec(&t1).unwrap().as_slice())
+                    .unwrap();
+
+                let mut ep_tbl = wtx.open_table(EPOCHS_TABLE).unwrap();
+                // Legacy JSON shape for epoch 4 (retired tree 0, quorum=2 sigs).
+                let legacy_epoch_json = serde_json::json!({
+                    "epoch_id": 4u64,
+                    "epoch_timestamp": 1_700_000_004u64,
+                    "active_tree_id": 0u32,
+                    "tree_id": 0u32,
+                    "leaf_count": 10u32,
+                    "anchor_root": vec![0x10u8; 32],
+                    "guardian_sigs": [
+                        { "guardian_id": 0, "signature": hex::encode([0x55u8; 32]) },
+                        { "guardian_id": 1, "signature": hex::encode([0x66u8; 32]) }
+                    ]
+                });
+                let legacy_epoch_bytes = serde_json::to_vec(&legacy_epoch_json).unwrap();
+                ep_tbl.insert(4u64, legacy_epoch_bytes.as_slice()).unwrap();
+
+                let quorum_sigs = vec![
+                    GuardianSignature {
+                        guardian_id: 0,
+                        signature: vec![0x77; 32],
+                    },
+                    GuardianSignature {
+                        guardian_id: 1,
+                        signature: vec![0x88; 32],
+                    },
+                ];
+                // Epochs 1..=3 (old tree 0), epoch 5 (non-quorum tree 0), epochs 6..=15 (tree 1).
+                for eid in [1u64, 2, 3, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15] {
+                    let (tid, sigs) = if eid <= 3 {
+                        (0, quorum_sigs.clone())
+                    } else if eid == 5 {
+                        (0, Vec::new()) // non-quorum header above epoch 4
+                    } else {
+                        (1, quorum_sigs.clone())
+                    };
+                    let hdr = StoredEpochHeader {
+                        epoch_id: eid,
+                        epoch_timestamp: 1_700_000_000 + eid,
+                        active_tree_id: tid,
+                        tree_id: tid,
+                        leaf_count: eid as u32,
+                        anchor_root: [eid as u8; 32],
+                        guardian_sigs: sigs,
+                    };
+                    ep_tbl
+                        .insert(eid, serde_json::to_vec(&hdr).unwrap().as_slice())
+                        .unwrap();
+                }
+            }
+            wtx.commit().unwrap();
+        }
+
+        // Verify legacy epoch 4 decodes cleanly.
+        let ep4 = store
+            .load_epoch(4)
+            .unwrap()
+            .expect("legacy StoredEpochHeader must decode");
+        assert_eq!(ep4.guardian_sigs.len(), 2);
+        assert_eq!(ep4.guardian_sigs[0].signature, vec![0x55u8; 32]);
+
+        // Bounded pruning with keep_tail=2 (keeps 13, 14, 15) and max_delete=2 per pass.
+        // Total rows = 15; expected final rows = 4 (tail 13, 14, 15 + retired tree 0 quorum epoch 4).
+        let mut total_deleted = 0usize;
+        let mut passes = 0usize;
+        loop {
+            let wtx = store.begin_write().unwrap();
+            let deleted = FedStorage::prune_superseded_epochs_in_wtx(&wtx, 15, 2, 2, 2).unwrap();
+            wtx.commit().unwrap();
+            assert!(
+                deleted <= 2,
+                "bounded epoch prune must never delete more than max_delete=2 rows per pass, got {deleted}"
+            );
+            total_deleted += deleted;
+            passes += 1;
+            if deleted == 0 || passes > 20 {
+                break;
+            }
+        }
+        assert!(
+            passes >= 4,
+            "should drain incrementally across multiple bounded passes"
+        );
+        assert_eq!(
+            total_deleted, 11,
+            "15 - 4 kept rows = 11 superseded rows pruned"
+        );
+        assert_eq!(store.epoch_count().unwrap(), 4);
+        assert!(
+            store.load_epoch(4).unwrap().is_some(),
+            "retired tree 0's highest quorum epoch (4) MUST survive bounded pruning"
+        );
+        assert!(
+            store.load_epoch(5).unwrap().is_none(),
+            "non-quorum epoch 5 for tree 0 should be pruned once quorum epoch 4 is preserved"
+        );
+        for eid in [13u64, 14, 15] {
+            assert!(
+                store.load_epoch(eid).unwrap().is_some(),
+                "keep_tail epoch {eid} must survive"
+            );
+        }
     }
 }
