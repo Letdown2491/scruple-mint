@@ -219,20 +219,18 @@ enum Commands {
     Pubkey,
 }
 
-fn parse_hash32(hex_str: &str, label: &str) -> Result<Hash32, String> {
+fn parse_hex_array<const N: usize>(hex_str: &str, label: &str) -> Result<[u8; N], String> {
     let raw = hex::decode(hex_str.trim()).map_err(|e| format!("invalid {label} hex: {e}"))?;
     raw.try_into()
-        .map_err(|_| format!("{label} must be exactly 32 bytes (64 hex chars)"))
+        .map_err(|_| format!("{label} must be exactly {N} bytes ({} hex chars)", N * 2))
 }
 
-fn parse_pk83(hex_str: &str, label: &str) -> Result<[u8; PK_LEN], String> {
-    let raw = hex::decode(hex_str.trim()).map_err(|e| format!("invalid {label} hex: {e}"))?;
-    raw.try_into().map_err(|_| {
-        format!(
-            "{label} must be exactly {PK_LEN} bytes ({} hex chars)",
-            PK_LEN * 2
-        )
-    })
+fn print_json<T: serde::Serialize>(val: &T) -> Result<(), String> {
+    println!(
+        "{}",
+        serde_json::to_string_pretty(val).map_err(|e| e.to_string())?
+    );
+    Ok(())
 }
 
 #[tokio::main]
@@ -255,17 +253,12 @@ async fn run(cli: Cli) -> Result<(), String> {
             let (wallet, mnemonic) =
                 Wallet::init(&cli.wallet_dir, network, cli.passphrase, soft_cap)
                     .map_err(|e| e.to_string())?;
-            let out = serde_json::json!({
+            return print_json(&serde_json::json!({
                 "network": network,
                 "wallet_dir": cli.wallet_dir,
                 "mnemonic": mnemonic,
                 "sqisign_pubkey": hex::encode(wallet.sqisign_pubkey()),
-            });
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&out).map_err(|e| e.to_string())?
-            );
-            Ok(())
+            }));
         }
         Commands::Restore {
             mnemonic,
@@ -282,18 +275,20 @@ async fn run(cli: Cli) -> Result<(), String> {
             )
             .await
             .map_err(|e| e.to_string())?;
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&summaries).map_err(|e| e.to_string())?
-            );
-            Ok(())
+            return print_json(&summaries);
         }
+        _ => {}
+    }
+
+    let mut wallet =
+        Wallet::open(&cli.wallet_dir, network, cli.passphrase).map_err(|e| e.to_string())?;
+
+    match cli.command {
+        Commands::Init { .. } | Commands::Restore { .. } => unreachable!(),
         Commands::Balance { fed_id, sync } => {
-            let mut wallet = Wallet::open(&cli.wallet_dir, network, cli.passphrase)
-                .map_err(|e| e.to_string())?;
             if sync {
                 let target_ids: Vec<Hash32> = if let Some(ref fh) = fed_id {
-                    vec![parse_hash32(fh, "fed_id")?]
+                    vec![parse_hex_array::<32>(fh, "fed_id")?]
                 } else {
                     wallet
                         .data()
@@ -325,38 +320,22 @@ async fn run(cli: Cli) -> Result<(), String> {
                     );
                 }
             }
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&balances).map_err(|e| e.to_string())?
-            );
-            Ok(())
+            print_json(&balances)
         }
         Commands::Join { urls, soft_cap } => {
-            let mut wallet = Wallet::open(&cli.wallet_dir, network, cli.passphrase)
-                .map_err(|e| e.to_string())?;
             let info = wallet
                 .join_federation(&urls, soft_cap)
                 .await
                 .map_err(|e| e.to_string())?;
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&info).map_err(|e| e.to_string())?
-            );
-            Ok(())
+            print_json(&info)
         }
         Commands::MintQuote { fed_id, amount } => {
-            let mut wallet = Wallet::open(&cli.wallet_dir, network, cli.passphrase)
-                .map_err(|e| e.to_string())?;
-            let fid = parse_hash32(&fed_id, "fed_id")?;
+            let fid = parse_hex_array::<32>(&fed_id, "fed_id")?;
             let quote = wallet
                 .mint_quote(&fid, amount)
                 .await
                 .map_err(|e| e.to_string())?;
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&quote).map_err(|e| e.to_string())?
-            );
-            Ok(())
+            print_json(&quote)
         }
         Commands::Mint {
             fed_id,
@@ -364,9 +343,7 @@ async fn run(cli: Cli) -> Result<(), String> {
             wait,
             timeout_secs,
         } => {
-            let mut wallet = Wallet::open(&cli.wallet_dir, network, cli.passphrase)
-                .map_err(|e| e.to_string())?;
-            let fid = parse_hash32(&fed_id, "fed_id")?;
+            let fid = parse_hex_array::<32>(&fed_id, "fed_id")?;
             let (note, resp) = if wait {
                 wallet
                     .mint_wait(
@@ -383,53 +360,35 @@ async fn run(cli: Cli) -> Result<(), String> {
                     .await
                     .map_err(|e| e.to_string())?
             };
-            let out = serde_json::json!({
+            print_json(&serde_json::json!({
                 "note_id": note.id,
                 "amount_grains": note.amount,
                 "tree_id": note.tree_id,
                 "leaf_index": note.leaf_index,
                 "mint_response": resp,
-            });
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&out).map_err(|e| e.to_string())?
-            );
-            Ok(())
+            }))
         }
         Commands::Send {
             fed_id,
             amount,
             memo,
         } => {
-            let mut wallet = Wallet::open(&cli.wallet_dir, network, cli.passphrase)
-                .map_err(|e| e.to_string())?;
-            let fid = parse_hash32(&fed_id, "fed_id")?;
+            let fid = parse_hex_array::<32>(&fed_id, "fed_id")?;
             let res = wallet
                 .send(&fid, amount, &memo)
                 .await
                 .map_err(|e| e.to_string())?;
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&res).map_err(|e| e.to_string())?
-            );
-            Ok(())
+            print_json(&res)
         }
         Commands::Receive { token } => {
-            let mut wallet = Wallet::open(&cli.wallet_dir, network, cli.passphrase)
-                .map_err(|e| e.to_string())?;
             let (note, swap) = wallet.receive(&token).await.map_err(|e| e.to_string())?;
-            let out = serde_json::json!({
+            print_json(&serde_json::json!({
                 "received_note_id": note.id,
                 "amount_grains": note.amount,
                 "tree_id": note.tree_id,
                 "leaf_index": note.leaf_index,
                 "swap_response": swap,
-            });
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&out).map_err(|e| e.to_string())?
-            );
-            Ok(())
+            }))
         }
         Commands::Melt {
             fed_id,
@@ -438,60 +397,35 @@ async fn run(cli: Cli) -> Result<(), String> {
             speed,
             refund_note,
         } => {
-            let mut wallet = Wallet::open(&cli.wallet_dir, network, cli.passphrase)
-                .map_err(|e| e.to_string())?;
-            let fid = parse_hash32(&fed_id, "fed_id")?;
+            let fid = parse_hex_array::<32>(&fed_id, "fed_id")?;
             let sub = wallet
                 .melt(&fid, &address, amount, speed.into(), refund_note)
                 .await
                 .map_err(|e| e.to_string())?;
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&sub).map_err(|e| e.to_string())?
-            );
-            Ok(())
+            print_json(&sub)
         }
         Commands::MeltStatus { fed_id, quote_id } => {
-            let mut wallet = Wallet::open(&cli.wallet_dir, network, cli.passphrase)
-                .map_err(|e| e.to_string())?;
-            let fid = parse_hash32(&fed_id, "fed_id")?;
+            let fid = parse_hex_array::<32>(&fed_id, "fed_id")?;
             let quote = wallet
                 .poll_melt(&fid, &quote_id)
                 .await
                 .map_err(|e| e.to_string())?;
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&quote).map_err(|e| e.to_string())?
-            );
-            Ok(())
+            print_json(&quote)
         }
         Commands::RecoverPending => {
-            let mut wallet = Wallet::open(&cli.wallet_dir, network, cli.passphrase)
-                .map_err(|e| e.to_string())?;
             let summary = wallet.recover_pending().await.map_err(|e| e.to_string())?;
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&summary).map_err(|e| e.to_string())?
-            );
-            Ok(())
+            print_json(&summary)
         }
         Commands::Migrate { fed_id } => {
-            let mut wallet = Wallet::open(&cli.wallet_dir, network, cli.passphrase)
-                .map_err(|e| e.to_string())?;
-            let fid = parse_hash32(&fed_id, "fed_id")?;
+            let fid = parse_hex_array::<32>(&fed_id, "fed_id")?;
             let migrated = wallet
                 .migrate_retired_notes(&fid)
                 .await
                 .map_err(|e| e.to_string())?;
-            let out = serde_json::json!({
+            print_json(&serde_json::json!({
                 "federation_id": fed_id,
                 "migrated_notes": migrated,
-            });
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&out).map_err(|e| e.to_string())?
-            );
-            Ok(())
+            }))
         }
         Commands::HtlcCreate {
             invoice,
@@ -502,11 +436,9 @@ async fn run(cli: Cli) -> Result<(), String> {
             locktime_secs,
             memo,
         } => {
-            let mut wallet = Wallet::open(&cli.wallet_dir, network, cli.passphrase)
-                .map_err(|e| e.to_string())?;
             if invoice {
                 let (inv, preimage) = if let Some(ref fid_hex) = fed_id {
-                    let fid = parse_hash32(fid_hex, "fed_id")?;
+                    let fid = parse_hex_array::<32>(fid_hex, "fed_id")?;
                     wallet
                         .htlc_create_invoice_for_federation(&fid, amount)
                         .map_err(|e| e.to_string())?
@@ -515,28 +447,24 @@ async fn run(cli: Cli) -> Result<(), String> {
                         .htlc_create_invoice(amount)
                         .map_err(|e| e.to_string())?
                 };
-                let out = serde_json::json!({
+                print_json(&serde_json::json!({
                     "invoice": inv,
                     "preimage_hex": hex::encode(preimage),
-                });
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&out).map_err(|e| e.to_string())?
-                );
+                }))
             } else {
-                let fid = parse_hash32(
+                let fid = parse_hex_array::<32>(
                     fed_id
                         .as_deref()
                         .ok_or("--fed-id is required when creating an HTLC note")?,
                     "fed_id",
                 )?;
-                let digest = parse_hash32(
+                let digest = parse_hex_array::<32>(
                     htlc_digest
                         .as_deref()
                         .ok_or("--htlc-digest is required when creating an HTLC note")?,
                     "htlc_digest",
                 )?;
-                let rx_pk = parse_pk83(
+                let rx_pk = parse_hex_array::<PK_LEN>(
                     receiver_pk
                         .as_deref()
                         .ok_or("--receiver-pk is required when creating an HTLC note")?,
@@ -546,62 +474,41 @@ async fn run(cli: Cli) -> Result<(), String> {
                     .htlc_create_note(&fid, amount, digest, rx_pk, locktime_secs, &memo)
                     .await
                     .map_err(|e| e.to_string())?;
-                let out = serde_json::json!({
+                print_json(&serde_json::json!({
                     "token": send_res.token,
                     "amount_grains": send_res.amount_grains,
                     "lock": lock,
-                });
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&out).map_err(|e| e.to_string())?
-                );
+                }))
             }
-            Ok(())
         }
         Commands::HtlcClaim { token, preimage } => {
-            let mut wallet = Wallet::open(&cli.wallet_dir, network, cli.passphrase)
-                .map_err(|e| e.to_string())?;
-            let pre = parse_hash32(&preimage, "preimage")?;
+            let pre = parse_hex_array::<32>(&preimage, "preimage")?;
             let (note, swap) = wallet
                 .htlc_claim(&token, pre)
                 .await
                 .map_err(|e| e.to_string())?;
-            let out = serde_json::json!({
+            print_json(&serde_json::json!({
                 "claimed_note_id": note.id,
                 "amount_grains": note.amount,
                 "tree_id": note.tree_id,
                 "leaf_index": note.leaf_index,
                 "swap_response": swap,
-            });
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&out).map_err(|e| e.to_string())?
-            );
-            Ok(())
+            }))
         }
         Commands::HtlcRefund { token } => {
-            let mut wallet = Wallet::open(&cli.wallet_dir, network, cli.passphrase)
-                .map_err(|e| e.to_string())?;
             let (note, swap) = wallet
                 .htlc_refund(&token)
                 .await
                 .map_err(|e| e.to_string())?;
-            let out = serde_json::json!({
+            print_json(&serde_json::json!({
                 "refunded_note_id": note.id,
                 "amount_grains": note.amount,
                 "tree_id": note.tree_id,
                 "leaf_index": note.leaf_index,
                 "swap_response": swap,
-            });
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&out).map_err(|e| e.to_string())?
-            );
-            Ok(())
+            }))
         }
         Commands::Pubkey => {
-            let wallet = Wallet::open(&cli.wallet_dir, network, cli.passphrase)
-                .map_err(|e| e.to_string())?;
             println!("{}", hex::encode(wallet.sqisign_pubkey()));
             Ok(())
         }

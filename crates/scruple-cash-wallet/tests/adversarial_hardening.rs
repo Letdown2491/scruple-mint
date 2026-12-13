@@ -7,6 +7,8 @@
 //! 5. Multi-tree (retired + active) BIP-39 restore with mixed spent/unspent notes, counter gaps,
 //!    monotonic per-tree counters, and cross-tree auto-migration over live HTTP with real STARK proofs.
 
+mod common;
+
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::{Arc, Barrier, Mutex};
@@ -15,21 +17,24 @@ use std::time::Duration;
 
 use base64::engine::general_purpose::{STANDARD as BASE64_STD, URL_SAFE_NO_PAD};
 use base64::Engine;
+use common::{
+    build_engine_3of4, confirm_deposit, fault_interceptor, fund_wallet, make_test_melt_req,
+    make_test_swap_req, spawn_live_federation, spawn_live_federation_1of1, spawn_single_proxy_fed,
+    EngineFixture, ProxyFault,
+};
 use rand::rngs::StdRng;
 use rand::{RngCore, SeedableRng};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::TcpListener;
 use tokio::sync::watch;
 
 use scruple_cash_core::{
-    compute_commitment, compute_htlc_digest, compute_melt_bind_digest, compute_note_id,
-    compute_nullifier, compute_spend_digest, compute_swap_bind_digest, compute_token_checksum,
-    derive_multisig_pubkey, format_address_bech32m, generate_keypair_from_seed,
-    parse_bech32m_for_network, sign_message, CheckStateRequest, CompactNote, Encoder,
-    FederationStatus, GuardianDescriptor, Hash32, HtlcLock, HtlcWitness, LockAuthorization,
-    LockDescriptor, LockWitness, MeltQuoteRequest, MeltRequest, MeltSpeed, MeltState,
-    MintOutputSpec, MintQuoteRequest, MintQuoteState, MintRequest, MonotonicCounterTracker,
-    Network, NullifierState, P2pkLock, P2pkWitness, RestoreRequest, SwapRequest, TokenV1,
+    compute_commitment, compute_htlc_digest, compute_note_id, compute_nullifier,
+    compute_spend_digest, compute_swap_bind_digest, compute_token_checksum, format_address_bech32m,
+    generate_keypair_from_seed, parse_bech32m_for_network, sign_message, CheckStateRequest,
+    CompactNote, Encoder, FederationStatus, Hash32, HtlcLock, HtlcWitness, LockAuthorization,
+    LockDescriptor, LockWitness, MeltQuoteRequest, MeltSpeed, MeltState, MintOutputSpec,
+    MintQuoteRequest, MintQuoteState, MintRequest, MonotonicCounterTracker, Network,
+    NullifierState, P2pkLock, P2pkWitness, RestoreRequest, SwapRequest, TokenV1,
     ADDR_VERSION_SQISIGN_L1, BEARER_LOCK_HASH, MAX_CHECKSTATE_BATCH, MAX_NOTE_AMOUNT_EXCLUSIVE,
     MAX_RESTORE_BATCH, MAX_TREE_LEAVES, SUITE_PQ_STARK_BLAKE3, TOKEN_PREFIX, TOKEN_VERSION_V1,
 };
@@ -40,89 +45,20 @@ use scruple_mint_api::{
     DistributedBftDriver, InitGuardianParams, RateLimitConfig, LOCAL_GUARDIAN_KEY_FILE,
 };
 use scruple_mint_fed::{
-    FedError, FedStorage, FederationConfig, FederationEngine, GuardianBftKeypair, GuardianQuorum,
-    MockScrupleL1Rpc, Output, ScrupleCashZkVerifier, ScrupleL1Rpc, StarkVerifier,
-    SwapMeltStatement, TestDigestStarkVerifier, VaultKeyManager, VaultTier, COLD_VAULT_ACCOUNT,
-    HOT_POOL_ACCOUNT,
+    FedError, FederationEngine, MockScrupleL1Rpc, Output, ScrupleCashZkVerifier, ScrupleL1Rpc,
+    StarkVerifier, TestDigestStarkVerifier,
 };
 
 // ---------------------------------------------------------------------------
 // Shared test harness helpers
 // ---------------------------------------------------------------------------
 
-struct EngineFixture<V: StarkVerifier> {
-    engine: Arc<FederationEngine<MockScrupleL1Rpc, V>>,
-    rpc: MockScrupleL1Rpc,
-    fed_id: Hash32,
-}
-
 fn build_engine<V: StarkVerifier>(
     network: Network,
     seed_salt: u8,
     verifier: V,
 ) -> EngineFixture<V> {
-    build_engine_with_url(network, seed_salt, verifier, None)
-}
-
-fn build_engine_with_url<V: StarkVerifier>(
-    network: Network,
-    seed_salt: u8,
-    verifier: V,
-    guardian_url: Option<&str>,
-) -> EngineFixture<V> {
-    let mut cold_seeds = Vec::new();
-    let mut hot_seeds = Vec::new();
-    let mut descriptors = Vec::new();
-    let mut signers = Vec::new();
-
-    for i in 0u8..4 {
-        let bft = GuardianBftKeypair::from_seed(i, &[seed_salt.wrapping_add(i + 1); 32]);
-        let cold_seed = [seed_salt.wrapping_add(i + 20); 64];
-        let hot_seed = [seed_salt.wrapping_add(i + 60); 64];
-        let cold_pk = derive_multisig_pubkey(&cold_seed, COLD_VAULT_ACCOUNT, 0);
-        let hot_pk = derive_multisig_pubkey(&hot_seed, HOT_POOL_ACCOUNT, 0);
-        descriptors.push(GuardianDescriptor {
-            guardian_id: i,
-            name: format!("g{i}"),
-            url: guardian_url
-                .map(ToOwned::to_owned)
-                .unwrap_or_else(|| format!("http://127.0.0.1:0/g{i}")),
-            mldsa65_pk: bft.public_key.to_vec(),
-            cold_master_pk: cold_pk,
-            hot_master_pk: hot_pk,
-        });
-        signers.push(bft);
-        cold_seeds.push(cold_seed);
-        hot_seeds.push(hot_seed);
-    }
-
-    let quorum = GuardianQuorum::new(3, &descriptors, signers).unwrap();
-    let mut vault_keys =
-        VaultKeyManager::from_seeds_for_setup(network, 3, &cold_seeds, hot_seeds, 16).unwrap();
-    let hot0 = vault_keys
-        .derive_address(VaultTier::HotPayoutPool, 0)
-        .unwrap();
-
-    let mut cfg = FederationConfig::default_for_network(network, 3, descriptors, 1_800_000_000);
-    cfg.fees.swap_fee_grains = 1;
-    cfg.fees.min_melt_fee_reserve_grains = 5_000;
-
-    let rpc = MockScrupleL1Rpc::new(network);
-    rpc.credit_confirmed_outputs(vec![Output::new_v2(hot0.addr_hash, 5_000_000)]);
-    rpc.mine_empty_blocks(3);
-
-    let storage = FedStorage::in_memory().unwrap();
-    let engine = Arc::new(
-        FederationEngine::new(cfg, quorum, vault_keys, storage, rpc.clone(), verifier).unwrap(),
-    );
-    engine.tick_l1_sync().unwrap();
-    let fed_id = engine.federation_id();
-
-    EngineFixture {
-        engine,
-        rpc,
-        fed_id,
-    }
+    build_engine_3of4(network, seed_salt, verifier, &[], &[5_000_000])
 }
 
 struct MintedNote {
@@ -173,49 +109,6 @@ fn mint_note<V: StarkVerifier>(
         amount,
         lock_hash,
         nf,
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn make_test_swap_req(
-    fix: &EngineFixture<TestDigestStarkVerifier>,
-    request_id: &str,
-    in_tree_id: u32,
-    out_tree_id: u32,
-    nullifiers: Vec<Hash32>,
-    in_lock_hashes: Vec<Hash32>,
-    out_commitments: Vec<Hash32>,
-    fee: u64,
-    lock_witnesses: Vec<LockAuthorization>,
-) -> SwapRequest {
-    let anchor_root = fix.engine.merkle_root(in_tree_id).unwrap().anchor_root;
-    let bind_digest = compute_swap_bind_digest(request_id, &[]);
-    let stmt = SwapMeltStatement {
-        federation_id: fix.fed_id,
-        in_tree_id,
-        out_tree_id,
-        anchor_root,
-        nullifiers: nullifiers.clone(),
-        out_commitments: out_commitments.clone(),
-        in_lock_hashes: in_lock_hashes.clone(),
-        melt_amount: 0,
-        fee,
-        bind_digest,
-    };
-    let proof = TestDigestStarkVerifier::make_test_proof(&stmt);
-    SwapRequest {
-        request_id: request_id.to_string(),
-        in_tree_id,
-        out_tree_id,
-        anchor_root,
-        nullifiers,
-        out_commitments,
-        in_lock_hashes,
-        fee,
-        bind_digest,
-        stark_proof_b64: BASE64_STD.encode(proof),
-        lock_witnesses,
-        recovery_hints: Vec::new(),
     }
 }
 
@@ -280,7 +173,6 @@ fn concurrent_double_spend_swap_melt_opposite_order_and_idempotent_retry_races()
             speed: MeltSpeed::Batched,
         })
         .unwrap();
-    let anchor = fix.engine.merkle_root(0).unwrap().anchor_root;
     let melt_change_cm = compute_commitment(
         &fix.fed_id,
         0,
@@ -289,46 +181,16 @@ fn concurrent_double_spend_swap_melt_opposite_order_and_idempotent_retry_races()
         &compute_note_id(&[0xB1; 32]),
     )
     .unwrap();
-    let melt_bind = compute_melt_bind_digest(
+    let melt_req = make_test_melt_req(
+        &fix,
         "race_melt_1",
         &melt_q.quote_id,
-        ADDR_VERSION_SQISIGN_L1,
         &dest_hash,
         50_000,
-        &[0u8; 32],
-        &BEARER_LOCK_HASH,
-        &[],
+        55_000,
+        vec![note2.nf],
+        vec![melt_change_cm],
     );
-    let melt_stmt = SwapMeltStatement {
-        federation_id: fix.fed_id,
-        in_tree_id: 0,
-        out_tree_id: 0,
-        anchor_root: anchor,
-        nullifiers: vec![note2.nf],
-        out_commitments: vec![melt_change_cm],
-        in_lock_hashes: vec![BEARER_LOCK_HASH],
-        melt_amount: 55_000,
-        fee: 0,
-        bind_digest: melt_bind,
-    };
-    let melt_req = MeltRequest {
-        request_id: "race_melt_1".into(),
-        quote_id: melt_q.quote_id.clone(),
-        in_tree_id: 0,
-        out_tree_id: 0,
-        anchor_root: anchor,
-        nullifiers: vec![note2.nf],
-        out_commitments: vec![melt_change_cm],
-        in_lock_hashes: vec![BEARER_LOCK_HASH],
-        fee: 0,
-        bind_digest: melt_bind,
-        stark_proof_b64: BASE64_STD.encode(TestDigestStarkVerifier::make_test_proof(&melt_stmt)),
-        lock_witnesses: vec![],
-        refund_note_id: None,
-        refund_lock_hash: None,
-        refund_recovery_hint: None,
-        recovery_hints: vec![],
-    };
     let swap_out_cm = compute_commitment(
         &fix.fed_id,
         0,
@@ -378,48 +240,17 @@ fn concurrent_double_spend_swap_melt_opposite_order_and_idempotent_retry_races()
             speed: MeltSpeed::Batched,
         })
         .unwrap();
-    let anchor_p = fix.engine.merkle_root(0).unwrap().anchor_root;
-    let bind_p = compute_melt_bind_digest(
-        "req_pend_lock",
-        &mq_pend.quote_id,
-        ADDR_VERSION_SQISIGN_L1,
-        &dest_hash,
-        55_000,
-        &[0u8; 32],
-        &BEARER_LOCK_HASH,
-        &[],
-    );
-    let stmt_p = SwapMeltStatement {
-        federation_id: fix.fed_id,
-        in_tree_id: 0,
-        out_tree_id: 0,
-        anchor_root: anchor_p,
-        nullifiers: vec![note_pend.nf],
-        out_commitments: vec![],
-        in_lock_hashes: vec![BEARER_LOCK_HASH],
-        melt_amount: 60_000,
-        fee: 0,
-        bind_digest: bind_p,
-    };
     fix.engine
-        .melt(MeltRequest {
-            request_id: "req_pend_lock".into(),
-            quote_id: mq_pend.quote_id,
-            in_tree_id: 0,
-            out_tree_id: 0,
-            anchor_root: anchor_p,
-            nullifiers: vec![note_pend.nf],
-            out_commitments: vec![],
-            in_lock_hashes: vec![BEARER_LOCK_HASH],
-            fee: 0,
-            bind_digest: bind_p,
-            stark_proof_b64: BASE64_STD.encode(TestDigestStarkVerifier::make_test_proof(&stmt_p)),
-            lock_witnesses: vec![],
-            refund_note_id: None,
-            refund_lock_hash: None,
-            refund_recovery_hint: None,
-            recovery_hints: vec![],
-        })
+        .melt(make_test_melt_req(
+            &fix,
+            "req_pend_lock",
+            &mq_pend.quote_id,
+            &dest_hash,
+            55_000,
+            60_000,
+            vec![note_pend.nf],
+            vec![],
+        ))
         .unwrap();
 
     // Swap against PENDING nullifier MUST be rejected with NullifierPending!
@@ -455,39 +286,17 @@ fn concurrent_double_spend_swap_melt_opposite_order_and_idempotent_retry_races()
             speed: MeltSpeed::Batched,
         })
         .unwrap();
-    let bind_p2 = compute_melt_bind_digest(
-        "req_pend_lock_2",
-        &mq_pend2.quote_id,
-        ADDR_VERSION_SQISIGN_L1,
-        &dest_hash,
-        55_000,
-        &[0u8; 32],
-        &BEARER_LOCK_HASH,
-        &[],
-    );
-    let stmt_p2 = SwapMeltStatement {
-        bind_digest: bind_p2,
-        ..stmt_p
-    };
     assert!(matches!(
-        fix.engine.melt(MeltRequest {
-            request_id: "req_pend_lock_2".into(),
-            quote_id: mq_pend2.quote_id,
-            in_tree_id: 0,
-            out_tree_id: 0,
-            anchor_root: anchor_p,
-            nullifiers: vec![note_pend.nf],
-            out_commitments: vec![],
-            in_lock_hashes: vec![BEARER_LOCK_HASH],
-            fee: 0,
-            bind_digest: bind_p2,
-            stark_proof_b64: BASE64_STD.encode(TestDigestStarkVerifier::make_test_proof(&stmt_p2)),
-            lock_witnesses: vec![],
-            refund_note_id: None,
-            refund_lock_hash: None,
-            refund_recovery_hint: None,
-            recovery_hints: vec![],
-        }),
+        fix.engine.melt(make_test_melt_req(
+            &fix,
+            "req_pend_lock_2",
+            &mq_pend2.quote_id,
+            &dest_hash,
+            55_000,
+            60_000,
+            vec![note_pend.nf],
+            vec![],
+        )),
         Err(FedError::Conflict(_))
     ));
 
@@ -618,49 +427,18 @@ fn expired_melt_quote_failed_swap_and_paid_quote_after_expiry_never_strand_funds
         .set_consensus_timestamp_for_test(mq.expiry_unix + 10)
         .unwrap();
 
-    let anchor = fix.engine.merkle_root(0).unwrap().anchor_root;
-    let bind = compute_melt_bind_digest(
-        "req_expired_melt",
-        &mq.quote_id,
-        ADDR_VERSION_SQISIGN_L1,
-        &dest_hash,
-        65_000,
-        &[0u8; 32],
-        &BEARER_LOCK_HASH,
-        &[],
-    );
-    let stmt = SwapMeltStatement {
-        federation_id: fix.fed_id,
-        in_tree_id: 0,
-        out_tree_id: 0,
-        anchor_root: anchor,
-        nullifiers: vec![note.nf],
-        out_commitments: vec![],
-        in_lock_hashes: vec![BEARER_LOCK_HASH],
-        melt_amount: 70_000,
-        fee: 0,
-        bind_digest: bind,
-    };
     let err = fix
         .engine
-        .melt(MeltRequest {
-            request_id: "req_expired_melt".into(),
-            quote_id: mq.quote_id,
-            in_tree_id: 0,
-            out_tree_id: 0,
-            anchor_root: anchor,
-            nullifiers: vec![note.nf],
-            out_commitments: vec![],
-            in_lock_hashes: vec![BEARER_LOCK_HASH],
-            fee: 0,
-            bind_digest: bind,
-            stark_proof_b64: BASE64_STD.encode(TestDigestStarkVerifier::make_test_proof(&stmt)),
-            lock_witnesses: vec![],
-            refund_note_id: None,
-            refund_lock_hash: None,
-            refund_recovery_hint: None,
-            recovery_hints: vec![],
-        })
+        .melt(make_test_melt_req(
+            &fix,
+            "req_expired_melt",
+            &mq.quote_id,
+            &dest_hash,
+            65_000,
+            70_000,
+            vec![note.nf],
+            vec![],
+        ))
         .unwrap_err();
     assert!(matches!(err, FedError::QuoteExpired));
 
@@ -1322,57 +1100,21 @@ fn model_bounds_duplicates_and_scasha_adversarial_fuzzing() {
 
 #[tokio::test]
 async fn restore_across_retired_and_active_trees_with_spent_notes_and_cross_tree_migration() {
-    let listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
-        .await
-        .unwrap();
-    let addr = listener.local_addr().unwrap();
-    let base_url = format!("http://{addr}");
-
-    let fix = build_engine_with_url(Network::Devnet, 51, ScrupleCashZkVerifier, Some(&base_url));
-    let fed_id = fix.fed_id;
-
-    let state = ApiState::new(
-        Arc::clone(&fix.engine),
-        ApiConfig {
-            rate_limit: RateLimitConfig::permissive(),
-            ..ApiConfig::default()
-        },
-    );
-    let (shutdown_tx, shutdown_rx) = watch::channel(false);
-    let router = build_router(state);
-    tokio::spawn(async move {
-        let _ = serve_listener(listener, router, shutdown_rx).await;
-    });
+    let fed = spawn_live_federation(Network::Devnet, 51).await;
+    let fed_id = fed.fed_id;
 
     let alice_dir = tempfile::tempdir().unwrap();
     let restore_dir = tempfile::tempdir().unwrap();
     let (mut alice, mnemonic) =
         Wallet::init(alice_dir.path(), Network::Devnet, None, Some(1_000_000)).unwrap();
     alice
-        .join_federation(std::slice::from_ref(&base_url), None)
+        .join_federation(std::slice::from_ref(&fed.base_url), None)
         .await
         .unwrap();
 
-    // Helper: mint an exact note into Alice's wallet on current active tree.
-    let mint_to_alice =
-        |rpc: &MockScrupleL1Rpc,
-         engine: &Arc<FederationEngine<MockScrupleL1Rpc, ScrupleCashZkVerifier>>,
-         amount: u64,
-         quote_addr: &str| {
-            let (_v, h) = parse_bech32m_for_network(quote_addr, Network::Devnet).unwrap();
-            rpc.credit_confirmed_outputs(vec![Output::new_v2(h, amount)]);
-            rpc.mine_empty_blocks(3);
-            engine.tick_l1_sync().unwrap();
-        };
-
     // Tree 0: mint note A (40,000, counter 0) and note B (30,000, counter 1).
-    let qa = alice.mint_quote(&fed_id, 40_000).await.unwrap();
-    mint_to_alice(&fix.rpc, &fix.engine, 40_000, &qa.address);
-    alice.mint(&fed_id, &qa.quote_id).await.unwrap();
-
-    let qb = alice.mint_quote(&fed_id, 30_000).await.unwrap();
-    mint_to_alice(&fix.rpc, &fix.engine, 30_000, &qb.address);
-    alice.mint(&fed_id, &qb.quote_id).await.unwrap();
+    fund_wallet(&fed, &mut alice, 40_000).await;
+    fund_wallet(&fed, &mut alice, 30_000).await;
 
     // Spend 10,000 from Tree 0 via real STARK swap -> leaves spent note + change (29,999, counter 2)
     // plus unspent note B (30,000, counter 1) in Tree 0!
@@ -1380,14 +1122,12 @@ async fn restore_across_retired_and_active_trees_with_spent_notes_and_cross_tree
     assert_eq!(alice.balance_for_federation(&fed_id), 59_999);
 
     // Rotate active tree: Tree 0 -> RETIRED, Tree 1 -> ACTIVE!
-    let new_tree = fix.engine.maybe_rotate_active_tree(true).unwrap();
+    let new_tree = fed.engine.maybe_rotate_active_tree(true).unwrap();
     assert_eq!(new_tree, Some(1));
 
     // Tree 1: mint note C (25,000, counter 0 on tree 1).
     alice.sync_federation(&fed_id).await.unwrap();
-    let qc = alice.mint_quote(&fed_id, 25_000).await.unwrap();
-    mint_to_alice(&fix.rpc, &fix.engine, 25_000, &qc.address);
-    alice.mint(&fed_id, &qc.quote_id).await.unwrap();
+    fund_wallet(&fed, &mut alice, 25_000).await;
     assert_eq!(alice.balance_for_federation(&fed_id), 84_999);
 
     // Restore from 24-word mnemonic into a brand-new wallet directory!
@@ -1396,7 +1136,7 @@ async fn restore_across_retired_and_active_trees_with_spent_notes_and_cross_tree
         Network::Devnet,
         &mnemonic,
         None,
-        std::slice::from_ref(&base_url),
+        std::slice::from_ref(&fed.base_url),
         Some(32),
     )
     .await
@@ -1433,202 +1173,6 @@ async fn restore_across_retired_and_active_trees_with_spent_notes_and_cross_tree
         .unspent_notes(&fed_id)
         .iter()
         .all(|n| n.tree_id == 1));
-
-    let _ = shutdown_tx.send(true);
-}
-
-// ---------------------------------------------------------------------------
-// Fault-injecting HTTP/1.1 reverse proxy helper for C1, C3, C4 live tests
-// ---------------------------------------------------------------------------
-
-#[derive(Clone, Debug)]
-enum ProxyFault {
-    /// Forward request to upstream, wait for upstream commit + full response,
-    /// then drop the client TCP stream without forwarding the response (one-shot).
-    DropAfterCommit(String),
-    /// Forward request to upstream, then rewrite `"leaf_indices":[...]` to `"leaf_indices":[]`
-    /// in the JSON body before replying to the client (one-shot).
-    MutateEmptyLeafIndices(String),
-}
-
-async fn spawn_fault_proxy(
-    upstream: SocketAddr,
-    fault: Arc<Mutex<Option<ProxyFault>>>,
-) -> (String, watch::Sender<bool>) {
-    let listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
-        .await
-        .unwrap();
-    let proxy_addr = listener.local_addr().unwrap();
-    let (tx, mut rx) = watch::channel(false);
-
-    tokio::spawn(async move {
-        loop {
-            tokio::select! {
-                _ = rx.changed() => break,
-                accepted = listener.accept() => {
-                    let Ok((client, _)) = accepted else { break };
-                    let fault_ref = Arc::clone(&fault);
-                    tokio::spawn(async move {
-                        let _ = handle_proxy_conn(client, upstream, fault_ref).await;
-                    });
-                }
-            }
-        }
-    });
-
-    (format!("http://{proxy_addr}"), tx)
-}
-
-async fn handle_proxy_conn(
-    mut client: TcpStream,
-    upstream_addr: SocketAddr,
-    fault: Arc<Mutex<Option<ProxyFault>>>,
-) -> std::io::Result<()> {
-    // 1. Read full HTTP/1.1 request headers from client.
-    let mut req_buf = Vec::with_capacity(4096);
-    let mut tmp = [0u8; 4096];
-    let header_end = loop {
-        if let Some(pos) = req_buf.windows(4).position(|w| w == b"\r\n\r\n") {
-            break pos + 4;
-        }
-        let n = client.read(&mut tmp).await?;
-        if n == 0 {
-            return Ok(());
-        }
-        req_buf.extend_from_slice(&tmp[..n]);
-    };
-
-    let header_str = String::from_utf8_lossy(&req_buf[..header_end]).to_string();
-    let mut lines = header_str.split("\r\n");
-    let request_line = lines.next().unwrap_or("");
-    let path = request_line
-        .split_whitespace()
-        .nth(1)
-        .unwrap_or("")
-        .to_string();
-
-    let mut content_len: usize = 0;
-    let mut rebuilt_headers = format!("{request_line}\r\n");
-    for line in lines {
-        if line.is_empty() {
-            continue;
-        }
-        let lower = line.to_ascii_lowercase();
-        if let Some(v) = lower.strip_prefix("content-length:") {
-            content_len = v.trim().parse().unwrap_or(0);
-        }
-        if lower.starts_with("connection:") {
-            continue;
-        }
-        rebuilt_headers.push_str(line);
-        rebuilt_headers.push_str("\r\n");
-    }
-    rebuilt_headers.push_str("Connection: close\r\n\r\n");
-
-    let mut body = req_buf[header_end..].to_vec();
-    while body.len() < content_len {
-        let n = client.read(&mut tmp).await?;
-        if n == 0 {
-            break;
-        }
-        body.extend_from_slice(&tmp[..n]);
-    }
-
-    // 2. Forward request to upstream and read FULL response (ensuring server commit finishes!).
-    let mut up = TcpStream::connect(upstream_addr).await?;
-    up.write_all(rebuilt_headers.as_bytes()).await?;
-    up.write_all(&body).await?;
-    up.flush().await?;
-
-    let mut resp_buf = Vec::with_capacity(4096);
-    up.read_to_end(&mut resp_buf).await?;
-
-    // 3. Evaluate one-shot fault injection.
-    let active_fault = {
-        let mut g = fault.lock().unwrap();
-        match g.as_ref() {
-            Some(ProxyFault::DropAfterCommit(p)) if p == &path => g.take(),
-            Some(ProxyFault::MutateEmptyLeafIndices(p)) if p == &path => g.take(),
-            _ => None,
-        }
-    };
-
-    match active_fault {
-        Some(ProxyFault::DropAfterCommit(_)) => {
-            // Upstream committed! Drop client stream immediately without replying.
-            drop(client);
-            return Ok(());
-        }
-        Some(ProxyFault::MutateEmptyLeafIndices(_)) => {
-            if let Some(pos) = resp_buf.windows(4).position(|w| w == b"\r\n\r\n") {
-                let resp_hdr = String::from_utf8_lossy(&resp_buf[..pos]).to_string();
-                let resp_body = String::from_utf8_lossy(&resp_buf[pos + 4..]).to_string();
-                let mutated_body = if let Some(start) = resp_body.find("\"leaf_indices\":[") {
-                    let after = &resp_body[start + "\"leaf_indices\":[".len()..];
-                    if let Some(end) = after.find(']') {
-                        format!(
-                            "{}\"leaf_indices\":[]{}",
-                            &resp_body[..start],
-                            &after[end + 1..]
-                        )
-                    } else {
-                        resp_body
-                    }
-                } else {
-                    resp_body
-                };
-                let mut out_hdr = String::new();
-                for (idx, line) in resp_hdr.split("\r\n").enumerate() {
-                    if idx == 0 {
-                        out_hdr.push_str(line);
-                        out_hdr.push_str("\r\n");
-                        continue;
-                    }
-                    let lower = line.to_ascii_lowercase();
-                    if lower.starts_with("content-length:") || lower.starts_with("connection:") {
-                        continue;
-                    }
-                    out_hdr.push_str(line);
-                    out_hdr.push_str("\r\n");
-                }
-                out_hdr.push_str(&format!(
-                    "Content-Length: {}\r\nConnection: close\r\n\r\n",
-                    mutated_body.len()
-                ));
-                client.write_all(out_hdr.as_bytes()).await?;
-                client.write_all(mutated_body.as_bytes()).await?;
-                client.flush().await?;
-                return Ok(());
-            }
-        }
-        None => {}
-    }
-
-    // 4. Normal passthrough (forcing Connection: close so each request gets fresh framing).
-    if let Some(pos) = resp_buf.windows(4).position(|w| w == b"\r\n\r\n") {
-        let resp_hdr = String::from_utf8_lossy(&resp_buf[..pos]).to_string();
-        let resp_body = &resp_buf[pos + 4..];
-        let mut out_hdr = String::new();
-        for (idx, line) in resp_hdr.split("\r\n").enumerate() {
-            if idx == 0 {
-                out_hdr.push_str(line);
-                out_hdr.push_str("\r\n");
-                continue;
-            }
-            if line.to_ascii_lowercase().starts_with("connection:") {
-                continue;
-            }
-            out_hdr.push_str(line);
-            out_hdr.push_str("\r\n");
-        }
-        out_hdr.push_str("Connection: close\r\n\r\n");
-        client.write_all(out_hdr.as_bytes()).await?;
-        client.write_all(resp_body).await?;
-    } else {
-        client.write_all(&resp_buf).await?;
-    }
-    client.flush().await?;
-    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -1639,28 +1183,15 @@ async fn handle_proxy_conn(
 
 #[tokio::test]
 async fn fault_injecting_http_proxy_wal_recovery_for_mint_send_melt_and_path_b_spend() {
-    let listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
-        .await
-        .unwrap();
-    let upstream_addr = listener.local_addr().unwrap();
-
     let fault = Arc::new(Mutex::new(None::<ProxyFault>));
-    let (proxy_url, proxy_shutdown) = spawn_fault_proxy(upstream_addr, Arc::clone(&fault)).await;
-
-    let fix = build_engine_with_url(Network::Devnet, 61, ScrupleCashZkVerifier, Some(&proxy_url));
-    let fed_id = fix.fed_id;
-    let state = ApiState::new(
-        Arc::clone(&fix.engine),
-        ApiConfig {
-            rate_limit: RateLimitConfig::permissive(),
-            ..ApiConfig::default()
-        },
-    );
-    let (shutdown_tx, shutdown_rx) = watch::channel(false);
-    let router = build_router(state);
-    tokio::spawn(async move {
-        let _ = serve_listener(listener, router, shutdown_rx).await;
-    });
+    let fed = spawn_single_proxy_fed(
+        Network::Devnet,
+        61,
+        ScrupleCashZkVerifier,
+        fault_interceptor(Arc::clone(&fault)),
+    )
+    .await;
+    let fed_id = fed.fed_id;
 
     let alice_dir = tempfile::tempdir().unwrap();
     let bob_dir = tempfile::tempdir().unwrap();
@@ -1674,23 +1205,19 @@ async fn fault_injecting_http_proxy_wal_recovery_for_mint_send_melt_and_path_b_s
     )
     .unwrap();
     alice
-        .join_federation(std::slice::from_ref(&proxy_url), None)
+        .join_federation(std::slice::from_ref(&fed.base_url), None)
         .await
         .unwrap();
 
     let (mut bob, _) =
         Wallet::init(bob_dir.path(), Network::Devnet, None, Some(1_000_000)).unwrap();
-    bob.join_federation(std::slice::from_ref(&proxy_url), None)
+    bob.join_federation(std::slice::from_ref(&fed.base_url), None)
         .await
         .unwrap();
 
     // --- (a) C4: Drop HTTP response AFTER server commits `POST /v1/mint/xsl` (`Issued`) ---
     let q = alice.mint_quote(&fed_id, 200_000).await.unwrap();
-    let (_v, dep_hash) = parse_bech32m_for_network(&q.address, Network::Devnet).unwrap();
-    fix.rpc
-        .credit_confirmed_outputs(vec![Output::new_v2(dep_hash, 200_000)]);
-    fix.rpc.mine_empty_blocks(3);
-    fix.engine.tick_l1_sync().unwrap();
+    confirm_deposit(&fed.rpc, &fed.engine, &q.address, 200_000);
 
     *fault.lock().unwrap() = Some(ProxyFault::DropAfterCommit("/v1/mint/xsl".into()));
     let mint_err = alice.mint(&fed_id, &q.quote_id).await.unwrap_err();
@@ -1699,7 +1226,7 @@ async fn fault_injecting_http_proxy_wal_recovery_for_mint_send_melt_and_path_b_s
         "expected dropped HTTP error on mint, got {mint_err:?}"
     );
     assert_eq!(
-        fix.engine.get_mint_quote(&q.quote_id).unwrap().state,
+        fed.engine.get_mint_quote(&q.quote_id).unwrap().state,
         MintQuoteState::Issued,
         "server MUST have committed the mint before proxy dropped response"
     );
@@ -1764,17 +1291,17 @@ async fn fault_injecting_http_proxy_wal_recovery_for_mint_send_melt_and_path_b_s
 
     // --- (d) C2: Drive that recovered Path-B melt to timeout -> anti-zombie -> Refunded,
     //     wipe wallet, restore from 24-word mnemonic, AND SPEND the restored refund note! ---
-    let batch_rep = fix.engine.tick_melt_batch().unwrap();
+    let batch_rep = fed.engine.tick_melt_batch().unwrap();
     let batch_txid = batch_rep.l1_txid.expect("melt batch broadcast");
-    assert!(fix.rpc.evict_from_mempool(&batch_txid));
-    let now = fix.engine.info().unwrap().epoch_timestamp;
-    fix.engine
+    assert!(fed.rpc.evict_from_mempool(&batch_txid));
+    let now = fed.engine.info().unwrap().epoch_timestamp;
+    fed.engine
         .set_consensus_timestamp_for_test(now + 90_000)
         .unwrap();
-    assert_eq!(fix.engine.tick_l1_sync().unwrap().batches_invalidating, 1);
-    fix.rpc.mine_mempool_block();
-    fix.rpc.mine_empty_blocks(1);
-    assert_eq!(fix.engine.tick_l1_sync().unwrap().batches_refunded, 1);
+    assert_eq!(fed.engine.tick_l1_sync().unwrap().batches_invalidating, 1);
+    fed.rpc.mine_mempool_block();
+    fed.rpc.mine_empty_blocks(1);
+    assert_eq!(fed.engine.tick_l1_sync().unwrap().batches_refunded, 1);
 
     let restored_dir = tempfile::tempdir().unwrap();
     let (mut restored_alice, summaries) = Wallet::restore_from_mnemonic(
@@ -1782,7 +1309,7 @@ async fn fault_injecting_http_proxy_wal_recovery_for_mint_send_melt_and_path_b_s
         Network::Devnet,
         &alice_mnemonic,
         None,
-        std::slice::from_ref(&proxy_url),
+        std::slice::from_ref(&fed.base_url),
         Some(64),
     )
     .await
@@ -1798,9 +1325,6 @@ async fn fault_injecting_http_proxy_wal_recovery_for_mint_send_melt_and_path_b_s
     assert_eq!(restored_alice.balance_for_federation(&fed_id), 39_998);
     bob.receive(&spend_refund.token).await.unwrap();
     assert_eq!(bob.balance_for_federation(&fed_id), 159_998);
-
-    let _ = proxy_shutdown.send(true);
-    let _ = shutdown_tx.send(true);
 }
 
 // ---------------------------------------------------------------------------
@@ -1810,49 +1334,27 @@ async fn fault_injecting_http_proxy_wal_recovery_for_mint_send_melt_and_path_b_s
 
 #[tokio::test]
 async fn tree_rotation_before_uncommitted_mint_and_receive_reallocates_on_active_tree() {
-    let listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
-        .await
-        .unwrap();
-    let addr = listener.local_addr().unwrap();
-    let base_url = format!("http://{addr}");
-
-    let fix = build_engine_with_url(Network::Devnet, 71, ScrupleCashZkVerifier, Some(&base_url));
-    let fed_id = fix.fed_id;
-    let state = ApiState::new(
-        Arc::clone(&fix.engine),
-        ApiConfig {
-            rate_limit: RateLimitConfig::permissive(),
-            ..ApiConfig::default()
-        },
-    );
-    let (shutdown_tx, shutdown_rx) = watch::channel(false);
-    let router = build_router(state);
-    tokio::spawn(async move {
-        let _ = serve_listener(listener, router, shutdown_rx).await;
-    });
+    let fed = spawn_live_federation(Network::Devnet, 71).await;
+    let fed_id = fed.fed_id;
 
     let alice_dir = tempfile::tempdir().unwrap();
     let bob_dir = tempfile::tempdir().unwrap();
     let (mut alice, _) =
         Wallet::init(alice_dir.path(), Network::Devnet, None, Some(1_000_000)).unwrap();
     alice
-        .join_federation(std::slice::from_ref(&base_url), None)
+        .join_federation(std::slice::from_ref(&fed.base_url), None)
         .await
         .unwrap();
     let (mut bob, _) =
         Wallet::init(bob_dir.path(), Network::Devnet, None, Some(1_000_000)).unwrap();
-    bob.join_federation(std::slice::from_ref(&base_url), None)
+    bob.join_federation(std::slice::from_ref(&fed.base_url), None)
         .await
         .unwrap();
 
     // 7a. Create & fund a mint quote while active_tree_id == 0, then simulate a persisted
     //     uncommitted `allocated_counter = Some((0, 0))` right before tree rotates 0 -> 1!
     let q = alice.mint_quote(&fed_id, 60_000).await.unwrap();
-    let (_v, dep_hash) = parse_bech32m_for_network(&q.address, Network::Devnet).unwrap();
-    fix.rpc
-        .credit_confirmed_outputs(vec![Output::new_v2(dep_hash, 60_000)]);
-    fix.rpc.mine_empty_blocks(3);
-    fix.engine.tick_l1_sync().unwrap();
+    confirm_deposit(&fed.rpc, &fed.engine, &q.address, 60_000);
 
     let alloc_c0 = alice.data_mut().counters.allocate_next(&fed_id, 0).unwrap();
     alice
@@ -1863,7 +1365,7 @@ async fn tree_rotation_before_uncommitted_mint_and_receive_reallocates_on_active
         .allocated_counter = Some((0, alloc_c0));
 
     // Rotate active tree: 0 -> 1 before Alice retries `mint`!
-    assert_eq!(fix.engine.maybe_rotate_active_tree(true).unwrap(), Some(1));
+    assert_eq!(fed.engine.maybe_rotate_active_tree(true).unwrap(), Some(1));
 
     let (minted, _) = alice.mint(&fed_id, &q.quote_id).await.unwrap();
     assert_eq!(
@@ -1920,8 +1422,6 @@ async fn tree_rotation_before_uncommitted_mint_and_receive_reallocates_on_active
     );
     assert_eq!(bob_note.amount, 19_999);
     assert_eq!(bob.balance_for_federation(&fed_id), 19_999);
-
-    let _ = shutdown_tx.send(true);
 }
 
 // ---------------------------------------------------------------------------
@@ -1932,49 +1432,26 @@ async fn tree_rotation_before_uncommitted_mint_and_receive_reallocates_on_active
 #[tokio::test]
 async fn malicious_empty_leaf_indices_http_and_anti_zombie_small_first_utxo_topup() {
     // --- 8a. C3 over live HTTP: malicious guardian returns `leaf_indices: []` ---
-    let listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
-        .await
-        .unwrap();
-    let upstream_addr = listener.local_addr().unwrap();
-
     let fault = Arc::new(Mutex::new(None::<ProxyFault>));
-    let (proxy_url, proxy_shutdown) = spawn_fault_proxy(upstream_addr, Arc::clone(&fault)).await;
-
-    let fix_http = build_engine_with_url(
+    let fed = spawn_single_proxy_fed(
         Network::Devnet,
         81,
         TestDigestStarkVerifier,
-        Some(&proxy_url),
-    );
-    let fed_id = fix_http.fed_id;
-    let state = ApiState::new(
-        Arc::clone(&fix_http.engine),
-        ApiConfig {
-            rate_limit: RateLimitConfig::permissive(),
-            ..ApiConfig::default()
-        },
-    );
-    let (shutdown_tx, shutdown_rx) = watch::channel(false);
-    let router = build_router(state);
-    tokio::spawn(async move {
-        let _ = serve_listener(listener, router, shutdown_rx).await;
-    });
+        fault_interceptor(Arc::clone(&fault)),
+    )
+    .await;
+    let fed_id = fed.fed_id;
 
     let wdir = tempfile::tempdir().unwrap();
     let (mut wallet, _) =
         Wallet::init(wdir.path(), Network::Devnet, None, Some(1_000_000)).unwrap();
     wallet
-        .join_federation(std::slice::from_ref(&proxy_url), None)
+        .join_federation(std::slice::from_ref(&fed.base_url), None)
         .await
         .unwrap();
 
     let q = wallet.mint_quote(&fed_id, 50_000).await.unwrap();
-    let (_v, dep_hash) = parse_bech32m_for_network(&q.address, Network::Devnet).unwrap();
-    fix_http
-        .rpc
-        .credit_confirmed_outputs(vec![Output::new_v2(dep_hash, 50_000)]);
-    fix_http.rpc.mine_empty_blocks(3);
-    fix_http.engine.tick_l1_sync().unwrap();
+    confirm_deposit(&fed.rpc, &fed.engine, &q.address, 50_000);
 
     *fault.lock().unwrap() = Some(ProxyFault::MutateEmptyLeafIndices("/v1/mint/xsl".into()));
     let err = wallet.mint(&fed_id, &q.quote_id).await.unwrap_err();
@@ -1982,72 +1459,19 @@ async fn malicious_empty_leaf_indices_http_and_anti_zombie_small_first_utxo_topu
         matches!(err, WalletError::InvalidResponse(_)),
         "malicious empty leaf_indices MUST return typed WalletError::InvalidResponse (zero panic), got {err:?}"
     );
-
-    let _ = proxy_shutdown.send(true);
-    let _ = shutdown_tx.send(true);
+    drop(fed);
 
     // --- 8b. Anti-zombie sweep with first Hot Pool UTXO < sweep_fee + DUST_FLOOR ---
     // Construct a fresh federation whose earliest Hot Pool UTXO (sorted first by outpoint) is
     // strictly 5_100 grains (< est_fee + 5_000 DUST_FLOOR), followed by a 100_000 UTXO and a
     // 50_000 unreserved UTXO for anti-zombie top-up!
-    let mut cold_seeds = Vec::new();
-    let mut hot_seeds = Vec::new();
-    let mut descriptors = Vec::new();
-    let mut signers = Vec::new();
-    for i in 0u8..4 {
-        let bft = GuardianBftKeypair::from_seed(i, &[91u8.wrapping_add(i + 1); 32]);
-        let cold_seed = [91u8.wrapping_add(i + 20); 64];
-        let hot_seed = [91u8.wrapping_add(i + 60); 64];
-        descriptors.push(GuardianDescriptor {
-            guardian_id: i,
-            name: format!("g{i}"),
-            url: format!("http://127.0.0.1:0/g{i}"),
-            mldsa65_pk: bft.public_key.to_vec(),
-            cold_master_pk: derive_multisig_pubkey(&cold_seed, COLD_VAULT_ACCOUNT, 0),
-            hot_master_pk: derive_multisig_pubkey(&hot_seed, HOT_POOL_ACCOUNT, 0),
-        });
-        signers.push(bft);
-        cold_seeds.push(cold_seed);
-        hot_seeds.push(hot_seed);
-    }
-    let quorum = GuardianQuorum::new(3, &descriptors, signers).unwrap();
-    let mut vault_keys =
-        VaultKeyManager::from_seeds_for_setup(Network::Devnet, 3, &cold_seeds, hot_seeds, 16)
-            .unwrap();
-    let hot0 = vault_keys
-        .derive_address(VaultTier::HotPayoutPool, 0)
-        .unwrap();
-
-    let mut cfg =
-        FederationConfig::default_for_network(Network::Devnet, 3, descriptors, 1_800_000_000);
-    cfg.fees.min_melt_fee_reserve_grains = 5_000;
-
-    let rpc = MockScrupleL1Rpc::new(Network::Devnet);
-    // Block 1 -> tiny 5_100-grain UTXO (guaranteed first by outpoint sort, < sweep_fee + 5_000!)
-    rpc.credit_confirmed_outputs(vec![Output::new_v2(hot0.addr_hash, 5_100)]);
-    // Block 2 -> 100_000-grain UTXO (combined with 5_100 to fund the 60_000 melt batch)
-    rpc.credit_confirmed_outputs(vec![Output::new_v2(hot0.addr_hash, 100_000)]);
-    // Block 3 -> 50_000-grain unreserved UTXO (available to top up the anti-zombie sweep!)
-    rpc.credit_confirmed_outputs(vec![Output::new_v2(hot0.addr_hash, 50_000)]);
-    rpc.mine_empty_blocks(3);
-
-    let engine = Arc::new(
-        FederationEngine::new(
-            cfg,
-            quorum,
-            vault_keys,
-            FedStorage::in_memory().unwrap(),
-            rpc.clone(),
-            TestDigestStarkVerifier,
-        )
-        .unwrap(),
+    let fix_az = build_engine_3of4(
+        Network::Devnet,
+        91,
+        TestDigestStarkVerifier,
+        &[],
+        &[5_100, 100_000, 50_000],
     );
-    engine.tick_l1_sync().unwrap();
-    let fix_az = EngineFixture {
-        fed_id: engine.federation_id(),
-        engine,
-        rpc,
-    };
 
     // Mint a 65_000-grain note (note: its deposit goes to hot_addr, adding another UTXO at higher height).
     let note = mint_note(&fix_az, 65_000, BEARER_LOCK_HASH, 91);
@@ -2061,49 +1485,18 @@ async fn malicious_empty_leaf_indices_http_and_anti_zombie_small_first_utxo_topu
             speed: MeltSpeed::Batched,
         })
         .unwrap();
-    let anchor = fix_az.engine.merkle_root(0).unwrap().anchor_root;
-    let bind = compute_melt_bind_digest(
-        "req_az_small_first",
-        &mq.quote_id,
-        ADDR_VERSION_SQISIGN_L1,
-        &dest_hash,
-        60_000,
-        &[0u8; 32],
-        &BEARER_LOCK_HASH,
-        &[],
-    );
-    let stmt = SwapMeltStatement {
-        federation_id: fix_az.fed_id,
-        in_tree_id: 0,
-        out_tree_id: 0,
-        anchor_root: anchor,
-        nullifiers: vec![note.nf],
-        out_commitments: vec![],
-        in_lock_hashes: vec![BEARER_LOCK_HASH],
-        melt_amount: 65_000,
-        fee: 0,
-        bind_digest: bind,
-    };
     fix_az
         .engine
-        .melt(MeltRequest {
-            request_id: "req_az_small_first".into(),
-            quote_id: mq.quote_id.clone(),
-            in_tree_id: 0,
-            out_tree_id: 0,
-            anchor_root: anchor,
-            nullifiers: vec![note.nf],
-            out_commitments: vec![],
-            in_lock_hashes: vec![BEARER_LOCK_HASH],
-            fee: 0,
-            bind_digest: bind,
-            stark_proof_b64: BASE64_STD.encode(TestDigestStarkVerifier::make_test_proof(&stmt)),
-            lock_witnesses: vec![],
-            refund_note_id: None,
-            refund_lock_hash: None,
-            refund_recovery_hint: None,
-            recovery_hints: vec![],
-        })
+        .melt(make_test_melt_req(
+            &fix_az,
+            "req_az_small_first",
+            &mq.quote_id,
+            &dest_hash,
+            60_000,
+            65_000,
+            vec![note.nf],
+            vec![],
+        ))
         .unwrap();
 
     let batch_rep = fix_az.engine.tick_melt_batch().unwrap();
@@ -2563,65 +1956,7 @@ async fn distributed_four_server_single_key_bft_real_wallet_stark_failover_and_r
 
 #[tokio::test]
 async fn pentest_wallet_pending_receive_409_reconciles_onchain_note_and_melt_breakdown() {
-    let rpc = MockScrupleL1Rpc::new(Network::Devnet);
-    let cold_seed = [0x51u8; 64];
-    let hot_seed = [0x61u8; 64];
-    let mut cfg = FederationConfig::default_for_network(
-        Network::Devnet,
-        1,
-        vec![GuardianDescriptor {
-            guardian_id: 0,
-            name: "g0".into(),
-            url: "http://127.0.0.1".into(),
-            mldsa65_pk: GuardianBftKeypair::from_seed(0, &[0x41; 32])
-                .public_key
-                .to_vec(),
-            cold_master_pk: scruple_cash_core::derive_multisig_pubkey(
-                &cold_seed,
-                scruple_mint_fed::COLD_VAULT_ACCOUNT,
-                0,
-            ),
-            hot_master_pk: scruple_cash_core::derive_multisig_pubkey(
-                &hot_seed,
-                scruple_mint_fed::HOT_POOL_ACCOUNT,
-                0,
-            ),
-        }],
-        1_800_000_000,
-    );
-    cfg.custody_mode = scruple_cash_core::CustodyMode::SingleNodeDev;
-    cfg.fees.min_melt_fee_reserve_grains = 5_000;
-    let kp0 = GuardianBftKeypair::from_seed(0, &[0x41; 32]);
-    let quorum = GuardianQuorum::new(1, &cfg.guardians, vec![kp0]).unwrap();
-    let vault_keys =
-        VaultKeyManager::from_seeds_for_setup(Network::Devnet, 1, &[cold_seed], vec![hot_seed], 8)
-            .unwrap();
-    let engine = Arc::new(
-        FederationEngine::new(
-            cfg,
-            quorum,
-            vault_keys,
-            FedStorage::in_memory().unwrap(),
-            rpc.clone(),
-            ScrupleCashZkVerifier,
-        )
-        .unwrap(),
-    );
-    let listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
-        .await
-        .unwrap();
-    let base_url = format!("http://{}", listener.local_addr().unwrap());
-    let (tx, rx) = watch::channel(false);
-    let router = build_router(ApiState::new(
-        Arc::clone(&engine),
-        ApiConfig {
-            rate_limit: RateLimitConfig::permissive(),
-            ..ApiConfig::default()
-        },
-    ));
-    let handle = tokio::spawn(async move {
-        let _ = serve_listener(listener, router, rx).await;
-    });
+    let fed = spawn_live_federation_1of1(Network::Devnet, 0x41, &[]).await;
 
     let alice_dir = tempfile::tempdir().unwrap();
     let bob_dir = tempfile::tempdir().unwrap();
@@ -2631,21 +1966,16 @@ async fn pentest_wallet_pending_receive_409_reconciles_onchain_note_and_melt_bre
         Wallet::init(bob_dir.path(), Network::Devnet, None, Some(10_000_000)).unwrap();
 
     let info = alice
-        .join_federation(std::slice::from_ref(&base_url), None)
+        .join_federation(std::slice::from_ref(&fed.base_url), None)
         .await
         .unwrap();
     let fed_id = info.federation_id;
-    bob.join_federation(std::slice::from_ref(&base_url), None)
+    bob.join_federation(std::slice::from_ref(&fed.base_url), None)
         .await
         .unwrap();
 
     // Fund Alice with 1,000,000 grains and send 500,000 grains to Bob.
-    let mq = alice.mint_quote(&fed_id, 1_000_000).await.unwrap();
-    let (_, dep_hash) = parse_bech32m_for_network(&mq.address, Network::Devnet).unwrap();
-    rpc.credit_confirmed_outputs(vec![Output::new_v2(dep_hash, 1_000_000)]);
-    rpc.mine_empty_blocks(3);
-    engine.tick_l1_sync().unwrap();
-    alice.mint(&fed_id, &mq.quote_id).await.unwrap();
+    fund_wallet(&fed, &mut alice, 1_000_000).await;
     let sent = alice.send(&fed_id, 500_000, "for bob").await.unwrap();
 
     // Bob receives the token normally on-chain (counter 0 -> 499,999 grains), then simulate the
@@ -2724,9 +2054,6 @@ async fn pentest_wallet_pending_receive_409_reconciles_onchain_note_and_melt_bre
     assert_eq!(melt_sub.fee_reserve_grains, 5_000);
     assert_eq!(melt_sub.melt_amount_grains, 10_000);
     assert_eq!(melt_sub.change_grains, 489_999);
-
-    let _ = tx.send(true);
-    let _ = handle.await;
 }
 
 /// Pen-test Round 2 wallet regressions:
@@ -2736,72 +2063,8 @@ async fn pentest_wallet_pending_receive_409_reconciles_onchain_note_and_melt_bre
 /// - #6: Cloned-wallet concurrent-melt loser clears stale `pending_melt` cleanly
 #[tokio::test]
 async fn pentest_round2_wallet_regressions() {
-    let rpc = MockScrupleL1Rpc::new(Network::Devnet);
-    let cold_seed = [0x53u8; 64];
-    let hot_seed = [0x63u8; 64];
-    let kp0 = GuardianBftKeypair::from_seed(0, &[0x43; 32]);
-    let mut cfg = FederationConfig::default_for_network(
-        Network::Devnet,
-        1,
-        vec![GuardianDescriptor {
-            guardian_id: 0,
-            name: "g0".into(),
-            url: "http://127.0.0.1".into(),
-            mldsa65_pk: kp0.public_key.to_vec(),
-            cold_master_pk: scruple_cash_core::derive_multisig_pubkey(
-                &cold_seed,
-                scruple_mint_fed::COLD_VAULT_ACCOUNT,
-                0,
-            ),
-            hot_master_pk: scruple_cash_core::derive_multisig_pubkey(
-                &hot_seed,
-                scruple_mint_fed::HOT_POOL_ACCOUNT,
-                0,
-            ),
-        }],
-        1_800_000_000,
-    );
-    cfg.custody_mode = scruple_cash_core::CustodyMode::SingleNodeDev;
-    cfg.fees.swap_fee_grains = 1;
-    cfg.fees.min_melt_fee_reserve_grains = 5_000;
-    let quorum = GuardianQuorum::new(1, &cfg.guardians, vec![kp0]).unwrap();
-    let mut vault_keys =
-        VaultKeyManager::from_seeds_for_setup(Network::Devnet, 1, &[cold_seed], vec![hot_seed], 8)
-            .unwrap();
-    let hot0 = vault_keys
-        .derive_address(scruple_mint_fed::VaultTier::HotPayoutPool, 0)
-        .unwrap();
-    rpc.credit_confirmed_outputs(vec![Output::new_v2(hot0.addr_hash, 5_000_000)]);
-    rpc.mine_empty_blocks(3);
-
-    let engine = Arc::new(
-        FederationEngine::new(
-            cfg,
-            quorum,
-            vault_keys,
-            FedStorage::in_memory().unwrap(),
-            rpc.clone(),
-            ScrupleCashZkVerifier,
-        )
-        .unwrap(),
-    );
-    engine.tick_l1_sync().unwrap();
-
-    let listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
-        .await
-        .unwrap();
-    let base_url = format!("http://{}", listener.local_addr().unwrap());
-    let (tx, rx) = watch::channel(false);
-    let router = build_router(ApiState::new(
-        Arc::clone(&engine),
-        ApiConfig {
-            rate_limit: RateLimitConfig::permissive(),
-            ..ApiConfig::default()
-        },
-    ));
-    let handle = tokio::spawn(async move {
-        let _ = serve_listener(listener, router, rx).await;
-    });
+    let fed = spawn_live_federation_1of1(Network::Devnet, 0x43, &[5_000_000]).await;
+    let (engine, rpc, base_url) = (&fed.engine, &fed.rpc, &fed.base_url);
 
     let tmp = tempfile::tempdir().unwrap();
     let alice_dir = tmp.path().join("alice");
@@ -2812,11 +2075,11 @@ async fn pentest_round2_wallet_regressions() {
     let (mut bob, _) = Wallet::init(&bob_dir, Network::Devnet, None, Some(10_000_000)).unwrap();
 
     let fed_info = alice
-        .join_federation(std::slice::from_ref(&base_url), None)
+        .join_federation(std::slice::from_ref(base_url), None)
         .await
         .unwrap();
     let fed_id = fed_info.federation_id;
-    bob.join_federation(std::slice::from_ref(&base_url), None)
+    bob.join_federation(std::slice::from_ref(base_url), None)
         .await
         .unwrap();
 
@@ -2994,7 +2257,7 @@ async fn pentest_round2_wallet_regressions() {
     let (mut charlie, _) =
         Wallet::init(&charlie_dir, Network::Devnet, None, Some(10_000_000)).unwrap();
     charlie
-        .join_federation(std::slice::from_ref(&base_url), None)
+        .join_federation(std::slice::from_ref(base_url), None)
         .await
         .unwrap();
     let sent_a = alice.send(&fed_id, 25_001, "mixed-a").await.unwrap();
@@ -3086,7 +2349,4 @@ async fn pentest_round2_wallet_regressions() {
         )),
         "zero notes may remain orphaned in PendingMelt after reconciliation"
     );
-
-    let _ = tx.send(true);
-    let _ = handle.await;
 }

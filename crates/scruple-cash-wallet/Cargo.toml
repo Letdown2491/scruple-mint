@@ -11,7 +11,6 @@ scruple-cash-core.workspace = true
 scruple-cash-zk.workspace = true
 argon2 = "0.5"
 base64.workspace = true
-bip39.workspace = true
 blake3.workspace = true
 chacha20poly1305.workspace = true
 clap = { version = "4", features = ["derive"] }

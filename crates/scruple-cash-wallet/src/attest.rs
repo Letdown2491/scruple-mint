@@ -1,45 +1,20 @@
 //! Post-quantum `$M$-of-$N$` NIST FIPS-204 ML-DSA-65 root attestation verification and
 //! 1,024-leaf privacy subtree Merkle path reconstruction per SIP-0002 §5.1, §6.1, & §8.5.
 
-use std::collections::{BTreeMap, BTreeSet};
-
 use fips204::ml_dsa_65;
 use fips204::traits::{SerDes, Verifier};
 
+pub use scruple_cash_core::crypto::{
+    epoch_attestation_digest, DOMAIN_EPOCH_ATTEST, MLDSA65_BFT_CONTEXT,
+};
 use scruple_cash_core::{
-    blake3_domain, compute_federation_id, compute_mint_quote_attestation_digest, merkle_leaf_hash,
+    compute_federation_id, compute_mint_quote_attestation_digest, merkle_leaf_hash,
     merkle_node_hash, validate_bft_quorum_numbers, validate_federation_quorum,
-    validate_guardian_descriptors, FederationInfo, GuardianDescriptor, GuardianSignature, Hash32,
-    MerklePath, MerkleRootResponse, MerkleSubtreeResponse, MintQuote, MintResponse, SwapResponse,
-    TREE_DEPTH,
+    validate_guardian_descriptors, FederationInfo, GuardianSignature, Hash32, MerklePath,
+    MerkleRootResponse, MerkleSubtreeResponse, MintQuote, MintResponse, SwapResponse, TREE_DEPTH,
 };
 
 use crate::error::{WalletError, WalletResult};
-
-/// Must match `scruple_mint_fed::bft::DOMAIN_EPOCH_ATTEST` bit-for-bit.
-pub const DOMAIN_EPOCH_ATTEST: &[u8] = b"scruple-ecash-epoch-v1";
-
-/// Must match `scruple_mint_fed::bft::MLDSA65_BFT_CONTEXT` bit-for-bit.
-pub const MLDSA65_BFT_CONTEXT: &[u8] = b"scruple-ecash-bft-v1";
-
-/// Compute the canonical 32-byte `EpochAttestation` digest matching `scruple-mint-fed` bit-for-bit.
-pub fn epoch_attestation_digest(
-    federation_id: &Hash32,
-    epoch_id: u64,
-    epoch_timestamp: u64,
-    tree_id: u32,
-    leaf_count: u32,
-    anchor_root: &Hash32,
-) -> Hash32 {
-    let mut buf = Vec::with_capacity(32 + 8 + 8 + 4 + 4 + 32);
-    buf.extend_from_slice(federation_id);
-    buf.extend_from_slice(&epoch_id.to_le_bytes());
-    buf.extend_from_slice(&epoch_timestamp.to_le_bytes());
-    buf.extend_from_slice(&tree_id.to_le_bytes());
-    buf.extend_from_slice(&leaf_count.to_le_bytes());
-    buf.extend_from_slice(anchor_root);
-    blake3_domain(DOMAIN_EPOCH_ATTEST, &buf)
-}
 
 /// Verify a single FIPS-204 ML-DSA-65 guardian signature over `digest`.
 pub fn verify_mldsa65_sig(pk_bytes: &[u8], digest: &[u8], sig_bytes: &[u8]) -> bool {
@@ -102,16 +77,12 @@ pub fn verify_federation_info(info: &FederationInfo) -> WalletResult<()> {
 }
 
 /// Verify at least `threshold` distinct registered guardians produced valid ML-DSA-65 signatures
-/// over the canonical `EpochAttestation` digest.
-#[allow(clippy::too_many_arguments)]
-pub fn verify_quorum_epoch_attestation(
+/// over `digest`, enforcing `3M > 2N` quorum numbers and `sigs.len() <= guardians_total` DoS cap.
+fn verify_quorum_digest_sigs(
     info: &FederationInfo,
-    epoch_id: u64,
-    epoch_timestamp: u64,
-    tree_id: u32,
-    leaf_count: u32,
-    anchor_root: &Hash32,
+    digest: &Hash32,
     sigs: &[GuardianSignature],
+    context_label: &str,
 ) -> WalletResult<()> {
     let n_listed = u8::try_from(info.custody.guardians.len()).map_err(|_| {
         WalletError::InvalidAttestation("guardian descriptor count overflows u8".into())
@@ -134,11 +105,50 @@ pub fn verify_quorum_epoch_attestation(
     let max_sigs = info.custody.guardians_total as usize;
     if sigs.len() > max_sigs {
         return Err(WalletError::InvalidAttestation(format!(
-            "guardian signature vector length {} exceeds guardians_total {max_sigs}",
+            "{context_label} guardian signature vector length {} exceeds guardians_total {max_sigs}",
             sigs.len()
         )));
     }
 
+    let threshold = info.custody.threshold as usize;
+    let mut valid_signers = Vec::with_capacity(threshold);
+    for s in sigs {
+        if valid_signers.contains(&s.guardian_id) {
+            continue;
+        }
+        if let Some(desc) = info
+            .custody
+            .guardians
+            .iter()
+            .find(|g| g.guardian_id == s.guardian_id)
+        {
+            if verify_mldsa65_sig(&desc.mldsa65_pk, digest, &s.signature) {
+                valid_signers.push(s.guardian_id);
+                if valid_signers.len() >= threshold {
+                    return Ok(());
+                }
+            }
+        }
+    }
+    Err(WalletError::InvalidAttestation(format!(
+        "{context_label} has {} valid ML-DSA-65 guardian signatures < threshold {}",
+        valid_signers.len(),
+        info.custody.threshold
+    )))
+}
+
+/// Verify at least `threshold` distinct registered guardians produced valid ML-DSA-65 signatures
+/// over the canonical `EpochAttestation` digest.
+#[allow(clippy::too_many_arguments)]
+pub fn verify_quorum_epoch_attestation(
+    info: &FederationInfo,
+    epoch_id: u64,
+    epoch_timestamp: u64,
+    tree_id: u32,
+    leaf_count: u32,
+    anchor_root: &Hash32,
+    sigs: &[GuardianSignature],
+) -> WalletResult<()> {
     let digest = epoch_attestation_digest(
         &info.federation_id,
         epoch_id,
@@ -147,64 +157,12 @@ pub fn verify_quorum_epoch_attestation(
         leaf_count,
         anchor_root,
     );
-    let guardian_map: BTreeMap<u8, &GuardianDescriptor> = info
-        .custody
-        .guardians
-        .iter()
-        .map(|g| (g.guardian_id, g))
-        .collect();
-
-    let mut valid_signers = BTreeSet::new();
-    for s in sigs {
-        if valid_signers.contains(&s.guardian_id) {
-            continue;
-        }
-        if let Some(desc) = guardian_map.get(&s.guardian_id) {
-            if verify_mldsa65_sig(&desc.mldsa65_pk, &digest, &s.signature) {
-                valid_signers.insert(s.guardian_id);
-            }
-        }
-    }
-    if valid_signers.len() < info.custody.threshold as usize {
-        return Err(WalletError::InvalidAttestation(format!(
-            "valid ML-DSA-65 guardian signatures {} < threshold {}",
-            valid_signers.len(),
-            info.custody.threshold
-        )));
-    }
-    Ok(())
+    verify_quorum_digest_sigs(info, &digest, sigs, "epoch attestation")
 }
 
 /// Verify that a `MintQuote` carries at least `threshold` distinct valid NIST FIPS-204 ML-DSA-65
 /// guardian signatures over [`compute_mint_quote_attestation_digest`] (C7).
 pub fn verify_mint_quote_sigs(info: &FederationInfo, quote: &MintQuote) -> WalletResult<()> {
-    let n_listed = u8::try_from(info.custody.guardians.len()).map_err(|_| {
-        WalletError::InvalidAttestation("guardian descriptor count overflows u8".into())
-    })?;
-    if n_listed != info.custody.guardians_total {
-        return Err(WalletError::InvalidAttestation(format!(
-            "guardian list length {n_listed} != guardians_total {}",
-            info.custody.guardians_total
-        )));
-    }
-    validate_bft_quorum_numbers(info.custody.threshold, info.custody.guardians_total)
-        .map_err(|e| WalletError::InvalidAttestation(e.to_string()))?;
-    validate_federation_quorum(
-        info.custody.mode,
-        info.custody.threshold,
-        info.custody.guardians_total,
-    )
-    .map_err(|e| WalletError::InvalidAttestation(e.to_string()))?;
-
-    let max_sigs = info.custody.guardians_total as usize;
-    if quote.guardian_sigs.len() > max_sigs {
-        return Err(WalletError::InvalidAttestation(format!(
-            "mint quote {} guardian signature vector length {} exceeds guardians_total {max_sigs}",
-            quote.quote_id,
-            quote.guardian_sigs.len()
-        )));
-    }
-
     let digest = compute_mint_quote_attestation_digest(
         &info.federation_id,
         &quote.quote_id,
@@ -212,33 +170,12 @@ pub fn verify_mint_quote_sigs(info: &FederationInfo, quote: &MintQuote) -> Walle
         quote.amount_grains,
         quote.expiry_unix,
     );
-    let guardian_map: BTreeMap<u8, &GuardianDescriptor> = info
-        .custody
-        .guardians
-        .iter()
-        .map(|g| (g.guardian_id, g))
-        .collect();
-
-    let mut valid_signers = BTreeSet::new();
-    for s in &quote.guardian_sigs {
-        if valid_signers.contains(&s.guardian_id) {
-            continue;
-        }
-        if let Some(desc) = guardian_map.get(&s.guardian_id) {
-            if verify_mldsa65_sig(&desc.mldsa65_pk, &digest, &s.signature) {
-                valid_signers.insert(s.guardian_id);
-            }
-        }
-    }
-    if valid_signers.len() < info.custody.threshold as usize {
-        return Err(WalletError::InvalidAttestation(format!(
-            "mint quote {} has {} valid ML-DSA-65 guardian signatures < threshold {}",
-            quote.quote_id,
-            valid_signers.len(),
-            info.custody.threshold
-        )));
-    }
-    Ok(())
+    verify_quorum_digest_sigs(
+        info,
+        &digest,
+        &quote.guardian_sigs,
+        &format!("mint quote {}", quote.quote_id),
+    )
 }
 
 /// Verify the `$M$-of-$N$` ML-DSA-65 attestation on `GET /v1/merkle/root/{tree_id}`.
@@ -402,17 +339,17 @@ pub fn verify_and_extract_subtree_path(
         )));
     }
 
-    // Build bottom `bucket_height` levels locally to extract the lower sibling path.
+    // Build bottom `bucket_height` levels in-place to extract the lower sibling path.
     let mut siblings = Vec::with_capacity(TREE_DEPTH);
     let mut level_nodes = subtree.leaves.clone();
     let mut cur_idx = local_idx;
     for _ in 0..subtree.bucket_height {
         siblings.push(level_nodes[cur_idx ^ 1]);
-        let mut next_level = Vec::with_capacity(level_nodes.len() / 2);
-        for [left, right] in level_nodes.as_chunks::<2>().0 {
-            next_level.push(merkle_node_hash(left, right));
+        let half = level_nodes.len() / 2;
+        for i in 0..half {
+            level_nodes[i] = merkle_node_hash(&level_nodes[2 * i], &level_nodes[2 * i + 1]);
         }
-        level_nodes = next_level;
+        level_nodes.truncate(half);
         cur_idx >>= 1;
     }
     siblings.extend_from_slice(&subtree.upper_siblings);

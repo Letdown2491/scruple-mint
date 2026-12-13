@@ -10,285 +10,26 @@
 //! - H9: Quorum-verified `/v1/checkstate` (single lying guardian cannot wipe local notes) & unioned
 //!   `/v1/restore` across `>= (N - M + 1)` guardians
 
-use std::net::SocketAddr;
+mod common;
+
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::watch;
-
+use common::{
+    build_engine_3of4, confirm_deposit, fund_wallet, honest_interceptor, respond_json,
+    spawn_multi_proxy_fed, spawn_single_proxy_fed, InterceptFn,
+};
 use scruple_cash_core::{
-    compute_htlc_digest, compute_mint_quote_attestation_digest, derive_multisig_pubkey,
-    format_address_bech32m, parse_bech32m_for_network, CheckStateResponse, CompactNote,
-    FederationInfo, GuardianDescriptor, GuardianSignature, Hash32, MeltQuote, MeltSpeed, MeltState,
-    MintQuote, MintQuoteState, Network, NullifierState, RestoreResponse, SwapResponse, TokenV1,
-    ADDR_VERSION_MULTISIG_SQISIGN_L1, ADDR_VERSION_SQISIGN_L1,
+    compute_htlc_digest, compute_mint_quote_attestation_digest, format_address_bech32m,
+    CheckStateResponse, CompactNote, FederationInfo, GuardianSignature, Hash32, MeltQuote,
+    MeltSpeed, MeltState, MintQuote, MintQuoteState, Network, NullifierState, RestoreResponse,
+    SwapResponse, TokenV1, ADDR_VERSION_MULTISIG_SQISIGN_L1, ADDR_VERSION_SQISIGN_L1,
 };
 use scruple_cash_wallet::{
     epoch_attestation_digest, verify_mint_quote_sigs, verify_quorum_epoch_attestation,
     verify_swap_response, PendingMeltRecord, Wallet, WalletError, WalletNoteState,
 };
-use scruple_mint_api::{build_router, serve_listener, ApiConfig, ApiState, RateLimitConfig};
-use scruple_mint_fed::{
-    FedStorage, FederationConfig, FederationEngine, GuardianBftKeypair, GuardianQuorum,
-    MockScrupleL1Rpc, Output, ScrupleCashZkVerifier, VaultKeyManager, VaultTier,
-    COLD_VAULT_ACCOUNT, HOT_POOL_ACCOUNT,
-};
-
-// ---------------------------------------------------------------------------
-// Configurable HTTP interceptor proxy for adversarial guardian simulation
-// ---------------------------------------------------------------------------
-
-type InterceptFn = Arc<dyn Fn(&str, &str, &[u8], &[u8]) -> Option<Vec<u8>> + Send + Sync>;
-
-async fn spawn_http_proxy(
-    upstream: SocketAddr,
-    interceptor: InterceptFn,
-) -> (String, watch::Sender<bool>) {
-    let listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
-        .await
-        .unwrap();
-    let proxy_addr = listener.local_addr().unwrap();
-    let (tx, mut rx) = watch::channel(false);
-
-    tokio::spawn(async move {
-        loop {
-            tokio::select! {
-                _ = rx.changed() => break,
-                accepted = listener.accept() => {
-                    let Ok((client, _)) = accepted else { break };
-                    let ic = Arc::clone(&interceptor);
-                    tokio::spawn(async move {
-                        let _ = handle_intercept_conn(client, upstream, ic).await;
-                    });
-                }
-            }
-        }
-    });
-
-    (format!("http://{proxy_addr}"), tx)
-}
-
-async fn handle_intercept_conn(
-    mut client: TcpStream,
-    upstream_addr: SocketAddr,
-    interceptor: InterceptFn,
-) -> std::io::Result<()> {
-    let mut req_buf = Vec::with_capacity(4096);
-    let mut tmp = [0u8; 4096];
-    let header_end = loop {
-        if let Some(pos) = req_buf.windows(4).position(|w| w == b"\r\n\r\n") {
-            break pos + 4;
-        }
-        let n = client.read(&mut tmp).await?;
-        if n == 0 {
-            return Ok(());
-        }
-        req_buf.extend_from_slice(&tmp[..n]);
-    };
-
-    let header_str = String::from_utf8_lossy(&req_buf[..header_end]).to_string();
-    let mut lines = header_str.split("\r\n");
-    let request_line = lines.next().unwrap_or("");
-    let mut parts = request_line.split_whitespace();
-    let method = parts.next().unwrap_or("").to_string();
-    let path = parts.next().unwrap_or("").to_string();
-
-    let mut content_len: usize = 0;
-    let mut rebuilt_headers = format!("{request_line}\r\n");
-    for line in lines {
-        if line.is_empty() {
-            continue;
-        }
-        let lower = line.to_ascii_lowercase();
-        if let Some(v) = lower.strip_prefix("content-length:") {
-            content_len = v.trim().parse().unwrap_or(0);
-        }
-        if lower.starts_with("connection:") {
-            continue;
-        }
-        rebuilt_headers.push_str(line);
-        rebuilt_headers.push_str("\r\n");
-    }
-    rebuilt_headers.push_str("Connection: close\r\n\r\n");
-
-    let mut body = req_buf[header_end..].to_vec();
-    while body.len() < content_len {
-        let n = client.read(&mut tmp).await?;
-        if n == 0 {
-            break;
-        }
-        body.extend_from_slice(&tmp[..n]);
-    }
-
-    // Allow interceptor to short-circuit BEFORE forwarding to upstream (passing empty upstream_body)
-    // OR inspect/mutate upstream response! Here we check a pre-hook marker: if interceptor returns
-    // Some(raw_http_response) when upstream_body is empty (handled by caller convention or
-    // forwarding first). For simplicity, we forward to upstream unless path matches a special
-    // short-circuit, OR we always let the interceptor inspect upstream body!
-    // Wait: for H8 (withholding `/v1/swap`), we want to intercept BEFORE forwarding!
-    if let Some(direct_http) = interceptor(&format!("PRE:{method}"), &path, &body, &[]) {
-        client.write_all(&direct_http).await?;
-        client.flush().await?;
-        return Ok(());
-    }
-
-    let mut up = TcpStream::connect(upstream_addr).await?;
-    up.write_all(rebuilt_headers.as_bytes()).await?;
-    up.write_all(&body).await?;
-    up.flush().await?;
-
-    let mut resp_buf = Vec::with_capacity(4096);
-    up.read_to_end(&mut resp_buf).await?;
-
-    if let Some(pos) = resp_buf.windows(4).position(|w| w == b"\r\n\r\n") {
-        let resp_hdr = String::from_utf8_lossy(&resp_buf[..pos]).to_string();
-        let resp_body = &resp_buf[pos + 4..];
-
-        if let Some(override_http) = interceptor(&method, &path, &body, resp_body) {
-            client.write_all(&override_http).await?;
-            client.flush().await?;
-            return Ok(());
-        }
-
-        let mut out_hdr = String::new();
-        for (idx, line) in resp_hdr.split("\r\n").enumerate() {
-            if idx == 0 {
-                out_hdr.push_str(line);
-                out_hdr.push_str("\r\n");
-                continue;
-            }
-            if line.to_ascii_lowercase().starts_with("connection:") {
-                continue;
-            }
-            out_hdr.push_str(line);
-            out_hdr.push_str("\r\n");
-        }
-        out_hdr.push_str("Connection: close\r\n\r\n");
-        client.write_all(out_hdr.as_bytes()).await?;
-        client.write_all(resp_body).await?;
-    } else {
-        client.write_all(&resp_buf).await?;
-    }
-    client.flush().await?;
-    Ok(())
-}
-
-fn http_json(status: u16, body: &str) -> Vec<u8> {
-    let reason = match status {
-        200 => "OK",
-        404 => "Not Found",
-        _ => "Error",
-    };
-    format!(
-        "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-        body.len()
-    )
-    .into_bytes()
-}
-
-struct TestFed {
-    engine: Arc<FederationEngine<MockScrupleL1Rpc, ScrupleCashZkVerifier>>,
-    rpc: MockScrupleL1Rpc,
-    fed_id: Hash32,
-    shutdown_tx: watch::Sender<bool>,
-}
-
-async fn spawn_single_proxy_fed(
-    network: Network,
-    seed_salt: u8,
-    interceptor: InterceptFn,
-) -> (TestFed, String, watch::Sender<bool>) {
-    let up_listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
-        .await
-        .unwrap();
-    let upstream_addr = up_listener.local_addr().unwrap();
-    let (proxy_url, proxy_tx) = spawn_http_proxy(upstream_addr, interceptor).await;
-
-    let mut cold_seeds = Vec::new();
-    let mut hot_seeds = Vec::new();
-    let mut descriptors = Vec::new();
-    let mut signers = Vec::new();
-    for i in 0u8..4 {
-        let bft = GuardianBftKeypair::from_seed(i, &[seed_salt.wrapping_add(i + 1); 32]);
-        let cold_seed = [seed_salt.wrapping_add(i + 30); 64];
-        let hot_seed = [seed_salt.wrapping_add(i + 60); 64];
-        descriptors.push(GuardianDescriptor {
-            guardian_id: i,
-            name: format!("g{i}"),
-            url: proxy_url.clone(),
-            mldsa65_pk: bft.public_key.to_vec(),
-            cold_master_pk: derive_multisig_pubkey(&cold_seed, COLD_VAULT_ACCOUNT, 0),
-            hot_master_pk: derive_multisig_pubkey(&hot_seed, HOT_POOL_ACCOUNT, 0),
-        });
-        signers.push(bft);
-        cold_seeds.push(cold_seed);
-        hot_seeds.push(hot_seed);
-    }
-
-    let quorum = GuardianQuorum::new(3, &descriptors, signers).unwrap();
-    let mut vault_keys =
-        VaultKeyManager::from_seeds_for_setup(network, 3, &cold_seeds, hot_seeds, 16).unwrap();
-    let hot0 = vault_keys
-        .derive_address(VaultTier::HotPayoutPool, 0)
-        .unwrap();
-    let mut cfg = FederationConfig::default_for_network(network, 3, descriptors, 1_800_000_000);
-    cfg.fees.swap_fee_grains = 1;
-    cfg.fees.min_melt_fee_reserve_grains = 5_000;
-
-    let rpc = MockScrupleL1Rpc::new(network);
-    rpc.credit_confirmed_outputs(vec![Output::new_v2(hot0.addr_hash, 5_000_000)]);
-    rpc.mine_empty_blocks(3);
-
-    let engine = Arc::new(
-        FederationEngine::new(
-            cfg,
-            quorum,
-            vault_keys,
-            FedStorage::in_memory().unwrap(),
-            rpc.clone(),
-            ScrupleCashZkVerifier,
-        )
-        .unwrap(),
-    );
-    engine.tick_l1_sync().unwrap();
-    let fed_id = engine.federation_id();
-
-    let state = ApiState::new(
-        Arc::clone(&engine),
-        ApiConfig {
-            rate_limit: RateLimitConfig::permissive(),
-            ..ApiConfig::default()
-        },
-    );
-    let router = build_router(state);
-    let (shutdown_tx, shutdown_rx) = watch::channel(false);
-    tokio::spawn(async move {
-        let _ = serve_listener(up_listener, router, shutdown_rx).await;
-    });
-
-    (
-        TestFed {
-            engine,
-            rpc,
-            fed_id,
-            shutdown_tx,
-        },
-        proxy_url,
-        proxy_tx,
-    )
-}
-
-async fn fund_wallet(fed: &TestFed, wallet: &mut Wallet, amount_grains: u64) {
-    let q = wallet.mint_quote(&fed.fed_id, amount_grains).await.unwrap();
-    let (_v, h) = parse_bech32m_for_network(&q.address, fed.engine.network()).unwrap();
-    fed.rpc
-        .credit_confirmed_outputs(vec![Output::new_v2(h, amount_grains)]);
-    fed.rpc.mine_empty_blocks(3);
-    fed.engine.tick_l1_sync().unwrap();
-    wallet.mint(&fed.fed_id, &q.quote_id).await.unwrap();
-}
+use scruple_mint_fed::{GuardianBftKeypair, ScrupleCashZkVerifier};
 
 // ---------------------------------------------------------------------------
 // C7: MintQuote v2 multisig address validation, ML-DSA-65 guardian_sigs,
@@ -309,11 +50,6 @@ async fn c7_mint_quote_rejects_v1_address_and_quorum_disagreement() {
 
     // Spin up 4 distinct proxy ports pointing at 1 backing engine.
     // Proxy 0 is Byzantine (controlled by `mode`), Proxies 1..3 are honest (except StripPeerGetSigs).
-    let up_listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
-        .await
-        .unwrap();
-    let upstream_addr = up_listener.local_addr().unwrap();
-
     // Shared test signers/fed_id populated once engine boots, so SpoofV2SignedDisagreeOnQuorum
     // can produce a validly-signed alternative quote to specifically exercise the >= M GET cross-check.
     type SpoofCtx = Arc<Mutex<Option<(Hash32, Vec<GuardianBftKeypair>)>>>;
@@ -333,7 +69,7 @@ async fn c7_mint_quote_rejects_v1_address_and_quorum_disagreement() {
                             ADDR_VERSION_SQISIGN_L1,
                             &[0xEE; 32],
                         );
-                        return Some(http_json(200, &serde_json::to_string(&q).unwrap()));
+                        return respond_json(200, &serde_json::to_string(&q).unwrap());
                     }
                     C7Mode::SpoofV2TamperedUnsigned => {
                         q.address = format_address_bech32m(
@@ -341,7 +77,7 @@ async fn c7_mint_quote_rejects_v1_address_and_quorum_disagreement() {
                             ADDR_VERSION_MULTISIG_SQISIGN_L1,
                             &[0xDD; 32],
                         );
-                        return Some(http_json(200, &serde_json::to_string(&q).unwrap()));
+                        return respond_json(200, &serde_json::to_string(&q).unwrap());
                     }
                     C7Mode::SpoofV2SignedDisagreeOnQuorum => {
                         q.address = format_address_bech32m(
@@ -364,7 +100,7 @@ async fn c7_mint_quote_rejects_v1_address_and_quorum_disagreement() {
                                 .map(|k| k.sign(&digest).unwrap())
                                 .collect();
                         }
-                        return Some(http_json(200, &serde_json::to_string(&q).unwrap()));
+                        return respond_json(200, &serde_json::to_string(&q).unwrap());
                     }
                 }
             }
@@ -380,77 +116,24 @@ async fn c7_mint_quote_rejects_v1_address_and_quorum_disagreement() {
         {
             if let Ok(mut q) = serde_json::from_slice::<MintQuote>(resp_body) {
                 q.guardian_sigs.clear();
-                return Some(http_json(200, &serde_json::to_string(&q).unwrap()));
+                return respond_json(200, &serde_json::to_string(&q).unwrap());
             }
         }
         None
     });
 
-    let (u0, tx0) = spawn_http_proxy(upstream_addr, g0_ic).await;
-    let (u1, tx1) = spawn_http_proxy(upstream_addr, Arc::clone(&peer_ic)).await;
-    let (u2, tx2) = spawn_http_proxy(upstream_addr, Arc::clone(&peer_ic)).await;
-    let (u3, tx3) = spawn_http_proxy(upstream_addr, peer_ic).await;
-    let urls = vec![u0, u1, u2, u3];
-
-    // Boot backing engine with those 4 distinct guardian URLs.
-    let mut cold_seeds = Vec::new();
-    let mut hot_seeds = Vec::new();
-    let mut descriptors = Vec::new();
-    let mut signers = Vec::new();
-    let mut signers_for_spoof = Vec::new();
-    for i in 0u8..4 {
-        let seed = [11u8.wrapping_add(i + 1); 32];
-        let bft = GuardianBftKeypair::from_seed(i, &seed);
-        signers_for_spoof.push(GuardianBftKeypair::from_seed(i, &seed));
-        let cold_seed = [11u8.wrapping_add(i + 30); 64];
-        let hot_seed = [11u8.wrapping_add(i + 60); 64];
-        descriptors.push(GuardianDescriptor {
-            guardian_id: i,
-            name: format!("g{i}"),
-            url: urls[i as usize].clone(),
-            mldsa65_pk: bft.public_key.to_vec(),
-            cold_master_pk: derive_multisig_pubkey(&cold_seed, COLD_VAULT_ACCOUNT, 0),
-            hot_master_pk: derive_multisig_pubkey(&hot_seed, HOT_POOL_ACCOUNT, 0),
-        });
-        signers.push(bft);
-        cold_seeds.push(cold_seed);
-        hot_seeds.push(hot_seed);
-    }
-    let quorum = GuardianQuorum::new(3, &descriptors, signers).unwrap();
-    let vault_keys =
-        VaultKeyManager::from_seeds_for_setup(Network::Devnet, 3, &cold_seeds, hot_seeds, 16)
-            .unwrap();
-    let cfg = FederationConfig::default_for_network(Network::Devnet, 3, descriptors, 1_800_000_000);
-    let rpc = MockScrupleL1Rpc::new(Network::Devnet);
-    let engine = Arc::new(
-        FederationEngine::new(
-            cfg,
-            quorum,
-            vault_keys,
-            FedStorage::in_memory().unwrap(),
-            rpc,
-            ScrupleCashZkVerifier,
-        )
-        .unwrap(),
-    );
-    let fed_id = engine.federation_id();
-    *spoof_ctx.lock().unwrap() = Some((fed_id, signers_for_spoof));
-
-    let state = ApiState::new(
-        Arc::clone(&engine),
-        ApiConfig {
-            rate_limit: RateLimitConfig::permissive(),
-            ..ApiConfig::default()
-        },
-    );
-    let (fed_tx, fed_rx) = watch::channel(false);
-    tokio::spawn(async move {
-        let _ = serve_listener(up_listener, build_router(state), fed_rx).await;
-    });
+    let fed = spawn_multi_proxy_fed(
+        Network::Devnet,
+        11,
+        [g0_ic, Arc::clone(&peer_ic), Arc::clone(&peer_ic), peer_ic],
+    )
+    .await;
+    let fed_id = fed.fed_id;
+    *spoof_ctx.lock().unwrap() = Some((fed_id, fed.signers.clone()));
 
     let dir = tempfile::tempdir().unwrap();
     let (mut wallet, _) = Wallet::init(dir.path(), Network::Devnet, None, None).unwrap();
-    wallet.join_federation(&urls, None).await.unwrap();
+    wallet.join_federation(&fed.urls, None).await.unwrap();
 
     // 1. Spoofed v1 single-sig address MUST be rejected in FederatedXsl2Tiered mode!
     *mode.lock().unwrap() = C7Mode::SpoofV1Address;
@@ -493,12 +176,6 @@ async fn c7_mint_quote_rejects_v1_address_and_quorum_disagreement() {
     let ok_q = wallet.mint_quote(&fed_id, 50_000).await.unwrap();
     assert_eq!(ok_q.amount_grains, 50_000);
     assert!(ok_q.guardian_sigs.len() >= 3);
-
-    let _ = tx0.send(true);
-    let _ = tx1.send(true);
-    let _ = tx2.send(true);
-    let _ = tx3.send(true);
-    let _ = fed_tx.send(true);
 }
 
 #[tokio::test]
@@ -546,7 +223,7 @@ async fn c7_mint_quote_rejects_missing_forged_and_subthreshold_guardian_sigs() {
                         q.expiry_unix = q.expiry_unix.saturating_add(1);
                     }
                 }
-                return Some(http_json(200, &serde_json::to_string(&q).unwrap()));
+                return respond_json(200, &serde_json::to_string(&q).unwrap());
             }
         }
         if method == "GET"
@@ -555,7 +232,7 @@ async fn c7_mint_quote_rejects_missing_forged_and_subthreshold_guardian_sigs() {
         {
             if let Ok(mut q) = serde_json::from_slice::<MintQuote>(resp_body) {
                 q.guardian_sigs.clear();
-                return Some(http_json(200, &serde_json::to_string(&q).unwrap()));
+                return respond_json(200, &serde_json::to_string(&q).unwrap());
             }
         }
         None
@@ -563,11 +240,11 @@ async fn c7_mint_quote_rejects_missing_forged_and_subthreshold_guardian_sigs() {
 
     // Single hijacked/eclipsed proxy URL in front of a 3-of-4 federation:
     // even with 0 peer cross-checks possible, ML-DSA-65 verification MUST reject every tamper!
-    let (fed, proxy_url, proxy_tx) = spawn_single_proxy_fed(Network::Devnet, 71, ic).await;
+    let fed = spawn_single_proxy_fed(Network::Devnet, 71, ScrupleCashZkVerifier, ic).await;
     let dir = tempfile::tempdir().unwrap();
     let (mut wallet, _) = Wallet::init(dir.path(), Network::Devnet, None, None).unwrap();
     wallet
-        .join_federation(std::slice::from_ref(&proxy_url), None)
+        .join_federation(std::slice::from_ref(&fed.base_url), None)
         .await
         .unwrap();
 
@@ -605,9 +282,6 @@ async fn c7_mint_quote_rejects_missing_forged_and_subthreshold_guardian_sigs() {
         matches!(err_poll, WalletError::InvalidAttestation(_)),
         "expected InvalidAttestation on poll_mint_quote with missing sigs, got {err_poll:?}"
     );
-
-    let _ = proxy_tx.send(true);
-    let _ = fed.shutdown_tx.send(true);
 }
 
 // ---------------------------------------------------------------------------
@@ -627,7 +301,7 @@ async fn c8_blocks_auto_join_plain_receive_htlc_and_preimage_leak_on_underpaid_h
         None
     });
 
-    let (fed, proxy_url, proxy_tx) = spawn_single_proxy_fed(Network::Devnet, 21, spy_ic).await;
+    let fed = spawn_single_proxy_fed(Network::Devnet, 21, ScrupleCashZkVerifier, spy_ic).await;
 
     let alice_dir = tempfile::tempdir().unwrap();
     let bob_dir = tempfile::tempdir().unwrap();
@@ -638,10 +312,10 @@ async fn c8_blocks_auto_join_plain_receive_htlc_and_preimage_leak_on_underpaid_h
     let (mut unjoined, _) = Wallet::init(unjoined_dir.path(), Network::Devnet, None, None).unwrap();
 
     alice
-        .join_federation(std::slice::from_ref(&proxy_url), None)
+        .join_federation(std::slice::from_ref(&fed.base_url), None)
         .await
         .unwrap();
-    bob.join_federation(std::slice::from_ref(&proxy_url), None)
+    bob.join_federation(std::slice::from_ref(&fed.base_url), None)
         .await
         .unwrap();
 
@@ -764,9 +438,6 @@ async fn c8_blocks_auto_join_plain_receive_htlc_and_preimage_leak_on_underpaid_h
         0,
         "already-spent HTLC MUST NOT re-post preimage to /v1/swap"
     );
-
-    let _ = proxy_tx.send(true);
-    let _ = fed.shutdown_tx.send(true);
 }
 
 // ---------------------------------------------------------------------------
@@ -783,21 +454,21 @@ async fn c9_ignores_spoofed_info_epoch_timestamp_and_rejects_zero_locktime() {
             if let Some(fake_ts) = *spoof_ic_ts.lock().unwrap() {
                 if let Ok(mut info) = serde_json::from_slice::<FederationInfo>(resp) {
                     info.epoch_timestamp = fake_ts;
-                    return Some(http_json(200, &serde_json::to_string(&info).unwrap()));
+                    return respond_json(200, &serde_json::to_string(&info).unwrap());
                 }
             }
         }
         None
     });
 
-    let (fed, proxy_url, proxy_tx) = spawn_single_proxy_fed(Network::Devnet, 31, ic).await;
+    let fed = spawn_single_proxy_fed(Network::Devnet, 31, ScrupleCashZkVerifier, ic).await;
     let genuine_ts = fed.engine.info().unwrap().epoch_timestamp;
     assert_eq!(genuine_ts, 1_800_000_000);
 
     let alice_dir = tempfile::tempdir().unwrap();
     let (mut alice, _) = Wallet::init(alice_dir.path(), Network::Devnet, None, None).unwrap();
     let joined = alice
-        .join_federation(std::slice::from_ref(&proxy_url), None)
+        .join_federation(std::slice::from_ref(&fed.base_url), None)
         .await
         .unwrap();
     // Spoofed `u64::MAX - 10` in `/v1/info` MUST be ignored in favor of ML-DSA-65 attested root timestamp!
@@ -858,9 +529,6 @@ async fn c9_ignores_spoofed_info_epoch_timestamp_and_rejects_zero_locktime() {
         matches!(stale_err, WalletError::InvalidAttestation(_)),
         "expected InvalidAttestation on stale-root replay regression, got {stale_err:?}"
     );
-
-    let _ = proxy_tx.send(true);
-    let _ = fed.shutdown_tx.send(true);
 }
 
 // ---------------------------------------------------------------------------
@@ -888,7 +556,7 @@ async fn h6_rejects_mismatched_melt_quote_fields_and_fee_spikes() {
                 match m {
                     H6Mode::TamperAmount => {
                         q.amount_grains += 25_000;
-                        return Some(http_json(200, &serde_json::to_string(&q).unwrap()));
+                        return respond_json(200, &serde_json::to_string(&q).unwrap());
                     }
                     H6Mode::TamperAddress => {
                         q.address = format_address_bech32m(
@@ -896,11 +564,11 @@ async fn h6_rejects_mismatched_melt_quote_fields_and_fee_spikes() {
                             ADDR_VERSION_SQISIGN_L1,
                             &[0xFA; 32],
                         );
-                        return Some(http_json(200, &serde_json::to_string(&q).unwrap()));
+                        return respond_json(200, &serde_json::to_string(&q).unwrap());
                     }
                     H6Mode::InflateFeeReserve => {
                         q.fee_reserve_grains = 250_000;
-                        return Some(http_json(200, &serde_json::to_string(&q).unwrap()));
+                        return respond_json(200, &serde_json::to_string(&q).unwrap());
                     }
                     _ => {}
                 }
@@ -909,17 +577,17 @@ async fn h6_rejects_mismatched_melt_quote_fields_and_fee_spikes() {
         if method == "GET" && path == "/v1/info" && matches!(m, H6Mode::InflateSwapFee) {
             if let Ok(mut info) = serde_json::from_slice::<FederationInfo>(resp) {
                 info.fees.swap_fee_grains = 150_000;
-                return Some(http_json(200, &serde_json::to_string(&info).unwrap()));
+                return respond_json(200, &serde_json::to_string(&info).unwrap());
             }
         }
         None
     });
 
-    let (fed, proxy_url, proxy_tx) = spawn_single_proxy_fed(Network::Devnet, 41, ic).await;
+    let fed = spawn_single_proxy_fed(Network::Devnet, 41, ScrupleCashZkVerifier, ic).await;
     let dir = tempfile::tempdir().unwrap();
     let (mut alice, _) = Wallet::init(dir.path(), Network::Devnet, None, None).unwrap();
     alice
-        .join_federation(std::slice::from_ref(&proxy_url), None)
+        .join_federation(std::slice::from_ref(&fed.base_url), None)
         .await
         .unwrap();
     fund_wallet(&fed, &mut alice, 200_000).await;
@@ -955,9 +623,6 @@ async fn h6_rejects_mismatched_melt_quote_fields_and_fee_spikes() {
         "expected InvalidResponse for absurd swap_fee_grains spike, got {fee_err:?}"
     );
     assert_eq!(alice.balance_for_federation(&fed.fed_id), 200_000);
-
-    let _ = proxy_tx.send(true);
-    let _ = fed.shutdown_tx.send(true);
 }
 
 // ---------------------------------------------------------------------------
@@ -987,7 +652,7 @@ async fn h7_poll_melt_rejects_malformed_path_a_b_refunds_and_rolls_back_404_pend
                         q.state = MeltState::Refunded;
                         q.refund_leaf_index = Some(0);
                         q.change_leaf_indices = vec![];
-                        return Some(http_json(200, &serde_json::to_string(&q).unwrap()));
+                        return respond_json(200, &serde_json::to_string(&q).unwrap());
                     }
                 }
                 H7Mode::FakePathBRefundMissingChange => {
@@ -995,25 +660,22 @@ async fn h7_poll_melt_rejects_malformed_path_a_b_refunds_and_rolls_back_404_pend
                         q.state = MeltState::Refunded;
                         q.refund_leaf_index = Some(0);
                         q.change_leaf_indices = vec![]; // missing expected change leaf!
-                        return Some(http_json(200, &serde_json::to_string(&q).unwrap()));
+                        return respond_json(200, &serde_json::to_string(&q).unwrap());
                     }
                 }
                 H7Mode::Return404MeltQuote => {
-                    return Some(http_json(
-                        404,
-                        r#"{"code":404,"detail":"melt quote not found"}"#,
-                    ));
+                    return respond_json(404, r#"{"code":404,"detail":"melt quote not found"}"#);
                 }
             }
         }
         None
     });
 
-    let (fed, proxy_url, proxy_tx) = spawn_single_proxy_fed(Network::Devnet, 51, ic).await;
+    let fed = spawn_single_proxy_fed(Network::Devnet, 51, ScrupleCashZkVerifier, ic).await;
     let dir = tempfile::tempdir().unwrap();
     let (mut alice, _) = Wallet::init(dir.path(), Network::Devnet, None, None).unwrap();
     alice
-        .join_federation(std::slice::from_ref(&proxy_url), None)
+        .join_federation(std::slice::from_ref(&fed.base_url), None)
         .await
         .unwrap();
     fund_wallet(&fed, &mut alice, 200_000).await;
@@ -1134,9 +796,6 @@ async fn h7_poll_melt_rejects_malformed_path_a_b_refunds_and_rolls_back_404_pend
         80_000,
         "WAL rollback MUST restore input note to Unspent"
     );
-
-    let _ = proxy_tx.send(true);
-    let _ = fed.shutdown_tx.send(true);
 }
 
 // ---------------------------------------------------------------------------
@@ -1160,13 +819,13 @@ async fn h8_verify_swap_response_and_exact_send_rejects_replayed_epoch_attestati
                         forged.request_id = rid.to_string();
                     }
                 }
-                return Some(http_json(200, &serde_json::to_string(&forged).unwrap()));
+                return respond_json(200, &serde_json::to_string(&forged).unwrap());
             }
         }
         None
     });
 
-    let (fed, proxy_url, proxy_tx) = spawn_single_proxy_fed(Network::Devnet, 61, ic).await;
+    let fed = spawn_single_proxy_fed(Network::Devnet, 61, ScrupleCashZkVerifier, ic).await;
     let info = fed.engine.info().unwrap();
 
     // 1. Direct unit test: `verify_swap_response` rejects wrong `request_id` and wrong `out_tree_id`.
@@ -1194,7 +853,7 @@ async fn h8_verify_swap_response_and_exact_send_rejects_replayed_epoch_attestati
     let dir = tempfile::tempdir().unwrap();
     let (mut alice, _) = Wallet::init(dir.path(), Network::Devnet, None, None).unwrap();
     alice
-        .join_federation(std::slice::from_ref(&proxy_url), None)
+        .join_federation(std::slice::from_ref(&fed.base_url), None)
         .await
         .unwrap();
     fund_wallet(&fed, &mut alice, 50_000).await;
@@ -1234,9 +893,6 @@ async fn h8_verify_swap_response_and_exact_send_rejects_replayed_epoch_attestati
     let rec = alice.recover_pending().await.unwrap();
     assert_eq!(rec.recovered_sends.len(), 1);
     assert!(alice.data().pending_sends.is_empty());
-
-    let _ = proxy_tx.send(true);
-    let _ = fed.shutdown_tx.send(true);
 }
 
 // ---------------------------------------------------------------------------
@@ -1247,107 +903,50 @@ async fn h8_verify_swap_response_and_exact_send_rejects_replayed_epoch_attestati
 
 #[tokio::test]
 async fn h9_single_lying_guardian_cannot_wipe_notes_or_hide_restore_hints() {
-    let up_listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
-        .await
-        .unwrap();
-    let upstream_addr = up_listener.local_addr().unwrap();
-
     // Guardian 0 is Byzantine: lies `SPENT` on every `/v1/checkstate`, returns empty `hints: []`
     // on `/v1/restore`, and returns absurd `swap_fee_grains = 999_999` on `/v1/info`!
     let liar_ic: InterceptFn = Arc::new(|method, path, _req, resp| {
         if method == "POST" && path == "/v1/checkstate" {
             if let Ok(mut cs) = serde_json::from_slice::<CheckStateResponse>(resp) {
                 cs.states.fill(NullifierState::Spent);
-                return Some(http_json(200, &serde_json::to_string(&cs).unwrap()));
+                return respond_json(200, &serde_json::to_string(&cs).unwrap());
             }
         }
         if method == "POST" && path == "/v1/restore" {
             let empty = RestoreResponse { hints: vec![] };
-            return Some(http_json(200, &serde_json::to_string(&empty).unwrap()));
+            return respond_json(200, &serde_json::to_string(&empty).unwrap());
         }
         if method == "GET" && path == "/v1/info" {
             if let Ok(mut info) = serde_json::from_slice::<FederationInfo>(resp) {
                 info.fees.swap_fee_grains = 999_999;
-                return Some(http_json(200, &serde_json::to_string(&info).unwrap()));
+                return respond_json(200, &serde_json::to_string(&info).unwrap());
             }
         }
         None
     });
-    let honest_ic: InterceptFn = Arc::new(|_, _, _, _| None);
 
-    let (u0, tx0) = spawn_http_proxy(upstream_addr, liar_ic).await;
-    let (u1, tx1) = spawn_http_proxy(upstream_addr, Arc::clone(&honest_ic)).await;
-    let (u2, tx2) = spawn_http_proxy(upstream_addr, Arc::clone(&honest_ic)).await;
-    let (u3, tx3) = spawn_http_proxy(upstream_addr, honest_ic).await;
-    let urls = vec![u0, u1, u2, u3];
-
-    // Boot backing 3-of-4 engine with these 4 guardian URLs.
-    let mut cold_seeds = Vec::new();
-    let mut hot_seeds = Vec::new();
-    let mut descriptors = Vec::new();
-    let mut signers = Vec::new();
-    for i in 0u8..4 {
-        let bft = GuardianBftKeypair::from_seed(i, &[71u8.wrapping_add(i + 1); 32]);
-        let cold_seed = [71u8.wrapping_add(i + 30); 64];
-        let hot_seed = [71u8.wrapping_add(i + 60); 64];
-        descriptors.push(GuardianDescriptor {
-            guardian_id: i,
-            name: format!("g{i}"),
-            url: urls[i as usize].clone(),
-            mldsa65_pk: bft.public_key.to_vec(),
-            cold_master_pk: derive_multisig_pubkey(&cold_seed, COLD_VAULT_ACCOUNT, 0),
-            hot_master_pk: derive_multisig_pubkey(&hot_seed, HOT_POOL_ACCOUNT, 0),
-        });
-        signers.push(bft);
-        cold_seeds.push(cold_seed);
-        hot_seeds.push(hot_seed);
-    }
-    let quorum = GuardianQuorum::new(3, &descriptors, signers).unwrap();
-    let vault_keys =
-        VaultKeyManager::from_seeds_for_setup(Network::Devnet, 3, &cold_seeds, hot_seeds, 16)
-            .unwrap();
-    let mut cfg =
-        FederationConfig::default_for_network(Network::Devnet, 3, descriptors, 1_800_000_000);
-    cfg.fees.swap_fee_grains = 1;
-    let rpc = MockScrupleL1Rpc::new(Network::Devnet);
-    let engine = Arc::new(
-        FederationEngine::new(
-            cfg,
-            quorum,
-            vault_keys,
-            FedStorage::in_memory().unwrap(),
-            rpc.clone(),
-            ScrupleCashZkVerifier,
-        )
-        .unwrap(),
-    );
-    let fed_id = engine.federation_id();
-    let state = ApiState::new(
-        Arc::clone(&engine),
-        ApiConfig {
-            rate_limit: RateLimitConfig::permissive(),
-            ..ApiConfig::default()
-        },
-    );
-    let (fed_tx, fed_rx) = watch::channel(false);
-    tokio::spawn(async move {
-        let _ = serve_listener(up_listener, build_router(state), fed_rx).await;
-    });
+    let fed = spawn_multi_proxy_fed(
+        Network::Devnet,
+        71,
+        [
+            liar_ic,
+            honest_interceptor(),
+            honest_interceptor(),
+            honest_interceptor(),
+        ],
+    )
+    .await;
+    let fed_id = fed.fed_id;
 
     let alice_dir = tempfile::tempdir().unwrap();
     let (mut alice, alice_mnemonic) =
         Wallet::init(alice_dir.path(), Network::Devnet, None, None).unwrap();
     // Join with lying guardian 0 FIRST! Quorum `/v1/info` MUST adopt honest `swap_fee_grains = 1`!
-    let joined = alice.join_federation(&urls, None).await.unwrap();
+    let joined = alice.join_federation(&fed.urls, None).await.unwrap();
     assert_eq!(joined.fees.swap_fee_grains, 1);
 
     // Mint 100,000 grains for Alice.
-    let q = alice.mint_quote(&fed_id, 100_000).await.unwrap();
-    let (_v, h) = parse_bech32m_for_network(&q.address, Network::Devnet).unwrap();
-    rpc.credit_confirmed_outputs(vec![Output::new_v2(h, 100_000)]);
-    rpc.mine_empty_blocks(3);
-    engine.tick_l1_sync().unwrap();
-    alice.mint(&fed_id, &q.quote_id).await.unwrap();
+    fund_wallet(&fed, &mut alice, 100_000).await;
     assert_eq!(alice.balance_for_federation(&fed_id), 100_000);
 
     // H9: `sync_note_states` MUST NOT mark Alice's note Spent despite lying Guardian 0 at index 0!
@@ -1363,7 +962,7 @@ async fn h9_single_lying_guardian_cannot_wipe_notes_or_hide_restore_hints() {
         Network::Devnet,
         &alice_mnemonic,
         None,
-        std::slice::from_ref(&urls[0]),
+        std::slice::from_ref(&fed.urls[0]),
         Some(16),
     )
     .await
@@ -1372,12 +971,6 @@ async fn h9_single_lying_guardian_cannot_wipe_notes_or_hide_restore_hints() {
     assert_eq!(summaries[0].unspent_notes_restored, 1);
     assert_eq!(summaries[0].restored_balance_grains, 100_000);
     assert_eq!(restored.balance_for_federation(&fed_id), 100_000);
-
-    let _ = tx0.send(true);
-    let _ = tx1.send(true);
-    let _ = tx2.send(true);
-    let _ = tx3.send(true);
-    let _ = fed_tx.send(true);
 }
 
 // ---------------------------------------------------------------------------
@@ -1407,15 +1000,15 @@ async fn pr1_review_4_poll_mint_quote_survives_lagging_and_byzantine_guardians()
                 match *fault.lock().unwrap() {
                     PollFault::Honest => return None,
                     PollFault::NotFound404 => {
-                        return Some(http_json(
+                        return respond_json(
                             404,
                             r#"{"code":404,"detail":"quote not yet replicated"}"#,
-                        ));
+                        );
                     }
                     PollFault::StripSigs => {
                         if let Ok(mut q) = serde_json::from_slice::<MintQuote>(resp) {
                             q.guardian_sigs.clear();
-                            return Some(http_json(200, &serde_json::to_string(&q).unwrap()));
+                            return respond_json(200, &serde_json::to_string(&q).unwrap());
                         }
                     }
                     PollFault::LaggingUnpaid => {
@@ -1424,13 +1017,13 @@ async fn pr1_review_4_poll_mint_quote_survives_lagging_and_byzantine_guardians()
                             q.confirmations = 0;
                             q.credited_grains = 0;
                             q.l1_txid = None;
-                            return Some(http_json(200, &serde_json::to_string(&q).unwrap()));
+                            return respond_json(200, &serde_json::to_string(&q).unwrap());
                         }
                     }
                     PollFault::WrongQuoteId => {
                         if let Ok(mut q) = serde_json::from_slice::<MintQuote>(resp) {
                             q.quote_id = "mq_wrong_id".to_string();
-                            return Some(http_json(200, &serde_json::to_string(&q).unwrap()));
+                            return respond_json(200, &serde_json::to_string(&q).unwrap());
                         }
                     }
                 }
@@ -1439,77 +1032,26 @@ async fn pr1_review_4_poll_mint_quote_survives_lagging_and_byzantine_guardians()
         })
     };
 
-    let up_listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
-        .await
-        .unwrap();
-    let upstream_addr = up_listener.local_addr().unwrap();
-
-    let (u0, tx0) = spawn_http_proxy(upstream_addr, make_ic(Arc::clone(&g0_fault))).await;
-    let (u1, tx1) = spawn_http_proxy(upstream_addr, make_ic(Arc::clone(&g1_fault))).await;
-    let (u2, tx2) = spawn_http_proxy(upstream_addr, make_ic(Arc::clone(&g2_fault))).await;
-    let (u3, tx3) = spawn_http_proxy(upstream_addr, make_ic(Arc::clone(&g3_fault))).await;
-    let urls = vec![u0, u1, u2, u3];
-
-    let mut cold_seeds = Vec::new();
-    let mut hot_seeds = Vec::new();
-    let mut descriptors = Vec::new();
-    let mut signers = Vec::new();
-    for i in 0u8..4 {
-        let bft = GuardianBftKeypair::from_seed(i, &[81u8.wrapping_add(i + 1); 32]);
-        let cold_seed = [81u8.wrapping_add(i + 30); 64];
-        let hot_seed = [81u8.wrapping_add(i + 60); 64];
-        descriptors.push(GuardianDescriptor {
-            guardian_id: i,
-            name: format!("g{i}"),
-            url: urls[i as usize].clone(),
-            mldsa65_pk: bft.public_key.to_vec(),
-            cold_master_pk: derive_multisig_pubkey(&cold_seed, COLD_VAULT_ACCOUNT, 0),
-            hot_master_pk: derive_multisig_pubkey(&hot_seed, HOT_POOL_ACCOUNT, 0),
-        });
-        signers.push(bft);
-        cold_seeds.push(cold_seed);
-        hot_seeds.push(hot_seed);
-    }
-    let quorum = GuardianQuorum::new(3, &descriptors, signers).unwrap();
-    let vault_keys =
-        VaultKeyManager::from_seeds_for_setup(Network::Devnet, 3, &cold_seeds, hot_seeds, 16)
-            .unwrap();
-    let cfg = FederationConfig::default_for_network(Network::Devnet, 3, descriptors, 1_800_000_000);
-    let rpc = MockScrupleL1Rpc::new(Network::Devnet);
-    let engine = Arc::new(
-        FederationEngine::new(
-            cfg,
-            quorum,
-            vault_keys,
-            FedStorage::in_memory().unwrap(),
-            rpc.clone(),
-            ScrupleCashZkVerifier,
-        )
-        .unwrap(),
-    );
-    let fed_id = engine.federation_id();
-    let state = ApiState::new(
-        Arc::clone(&engine),
-        ApiConfig {
-            rate_limit: RateLimitConfig::permissive(),
-            ..ApiConfig::default()
-        },
-    );
-    let (fed_tx, fed_rx) = watch::channel(false);
-    tokio::spawn(async move {
-        let _ = serve_listener(up_listener, build_router(state), fed_rx).await;
-    });
+    let fed = spawn_multi_proxy_fed(
+        Network::Devnet,
+        81,
+        [
+            make_ic(Arc::clone(&g0_fault)),
+            make_ic(Arc::clone(&g1_fault)),
+            make_ic(Arc::clone(&g2_fault)),
+            make_ic(Arc::clone(&g3_fault)),
+        ],
+    )
+    .await;
+    let fed_id = fed.fed_id;
 
     let dir = tempfile::tempdir().unwrap();
     let (mut wallet, _) = Wallet::init(dir.path(), Network::Devnet, None, None).unwrap();
-    wallet.join_federation(&urls, None).await.unwrap();
+    wallet.join_federation(&fed.urls, None).await.unwrap();
 
     // Create quote and fund L1 deposit so backing engine transitions quote to `Paid`.
     let q = wallet.mint_quote(&fed_id, 75_000).await.unwrap();
-    let (_v, h) = parse_bech32m_for_network(&q.address, Network::Devnet).unwrap();
-    rpc.credit_confirmed_outputs(vec![Output::new_v2(h, 75_000)]);
-    rpc.mine_empty_blocks(3);
-    engine.tick_l1_sync().unwrap();
+    confirm_deposit(&fed.rpc, &fed.engine, &q.address, 75_000);
 
     // Case 1: g0 returns 404, g1 strips guardian_sigs, g2 returns wrong quote_id, g3 is honest Paid.
     *g0_fault.lock().unwrap() = PollFault::NotFound404;
@@ -1551,12 +1093,6 @@ async fn pr1_review_4_poll_mint_quote_survives_lagging_and_byzantine_guardians()
     let (note, _resp) = wallet.mint(&fed_id, &q.quote_id).await.unwrap();
     assert_eq!(note.amount, 75_000);
     assert_eq!(wallet.balance_for_federation(&fed_id), 75_000);
-
-    let _ = tx0.send(true);
-    let _ = tx1.send(true);
-    let _ = tx2.send(true);
-    let _ = tx3.send(true);
-    let _ = fed_tx.send(true);
 }
 
 // ---------------------------------------------------------------------------
@@ -1565,42 +1101,9 @@ async fn pr1_review_4_poll_mint_quote_survives_lagging_and_byzantine_guardians()
 
 #[test]
 fn pr1_review_5_rejects_oversized_signature_vectors() {
-    let mut cold_seeds = Vec::new();
-    let mut hot_seeds = Vec::new();
-    let mut descriptors = Vec::new();
-    let mut signers = Vec::new();
-    for i in 0u8..4 {
-        let bft = GuardianBftKeypair::from_seed(i, &[91u8.wrapping_add(i + 1); 32]);
-        let cold_seed = [91u8.wrapping_add(i + 30); 64];
-        let hot_seed = [91u8.wrapping_add(i + 60); 64];
-        descriptors.push(GuardianDescriptor {
-            guardian_id: i,
-            name: format!("g{i}"),
-            url: format!("http://127.0.0.1:{}", 18000 + i as u16),
-            mldsa65_pk: bft.public_key.to_vec(),
-            cold_master_pk: derive_multisig_pubkey(&cold_seed, COLD_VAULT_ACCOUNT, 0),
-            hot_master_pk: derive_multisig_pubkey(&hot_seed, HOT_POOL_ACCOUNT, 0),
-        });
-        signers.push(bft);
-        cold_seeds.push(cold_seed);
-        hot_seeds.push(hot_seed);
-    }
-    let quorum = GuardianQuorum::new(3, &descriptors, signers.clone()).unwrap();
-    let vault_keys =
-        VaultKeyManager::from_seeds_for_setup(Network::Devnet, 3, &cold_seeds, hot_seeds, 16)
-            .unwrap();
-    let cfg = FederationConfig::default_for_network(Network::Devnet, 3, descriptors, 1_800_000_000);
-    let rpc = MockScrupleL1Rpc::new(Network::Devnet);
-    let engine = FederationEngine::new(
-        cfg,
-        quorum,
-        vault_keys,
-        FedStorage::in_memory().unwrap(),
-        rpc,
-        ScrupleCashZkVerifier,
-    )
-    .unwrap();
-    let info = engine.info().unwrap();
+    let fix = build_engine_3of4(Network::Devnet, 91, ScrupleCashZkVerifier, &[], &[]);
+    let info = fix.engine.info().unwrap();
+    let signers = &fix.signers;
     assert_eq!(info.custody.guardians_total, 4);
 
     // 1. `verify_quorum_epoch_attestation`: 4 valid sigs pass; 5 sigs (> guardians_total) fail immediately.
@@ -1694,11 +1197,6 @@ fn pr1_review_5_rejects_oversized_signature_vectors() {
 
 #[tokio::test]
 async fn pr1_review_13_mint_quote_crosscheck_recovers_after_delayed_peer_replication() {
-    let up_listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
-        .await
-        .unwrap();
-    let upstream_addr = up_listener.local_addr().unwrap();
-
     // Simulate WAN replication lag: peers 1, 2, 3 return 404 on their first 2 GET attempts
     // (exceeding the old single 50ms retry) and succeed on the 3rd attempt.
     let make_lagging_peer = || -> InterceptFn {
@@ -1707,86 +1205,35 @@ async fn pr1_review_13_mint_quote_crosscheck_recovers_after_delayed_peer_replica
             if method == "PRE:GET" && path.starts_with("/v1/mint/quote/xsl/") {
                 let n = gets.fetch_add(1, Ordering::SeqCst);
                 if n < 2 {
-                    return Some(http_json(
+                    return respond_json(
                         404,
                         r#"{"code":404,"detail":"CommitQc not yet persisted on peer"}"#,
-                    ));
+                    );
                 }
             }
             None
         })
     };
 
-    let honest_ic: InterceptFn = Arc::new(|_, _, _, _| None);
-    let (u0, tx0) = spawn_http_proxy(upstream_addr, honest_ic).await;
-    let (u1, tx1) = spawn_http_proxy(upstream_addr, make_lagging_peer()).await;
-    let (u2, tx2) = spawn_http_proxy(upstream_addr, make_lagging_peer()).await;
-    let (u3, tx3) = spawn_http_proxy(upstream_addr, make_lagging_peer()).await;
-    let urls = vec![u0, u1, u2, u3];
-
-    let mut cold_seeds = Vec::new();
-    let mut hot_seeds = Vec::new();
-    let mut descriptors = Vec::new();
-    let mut signers = Vec::new();
-    for i in 0u8..4 {
-        let bft = GuardianBftKeypair::from_seed(i, &[101u8.wrapping_add(i + 1); 32]);
-        let cold_seed = [101u8.wrapping_add(i + 30); 64];
-        let hot_seed = [101u8.wrapping_add(i + 60); 64];
-        descriptors.push(GuardianDescriptor {
-            guardian_id: i,
-            name: format!("g{i}"),
-            url: urls[i as usize].clone(),
-            mldsa65_pk: bft.public_key.to_vec(),
-            cold_master_pk: derive_multisig_pubkey(&cold_seed, COLD_VAULT_ACCOUNT, 0),
-            hot_master_pk: derive_multisig_pubkey(&hot_seed, HOT_POOL_ACCOUNT, 0),
-        });
-        signers.push(bft);
-        cold_seeds.push(cold_seed);
-        hot_seeds.push(hot_seed);
-    }
-    let quorum = GuardianQuorum::new(3, &descriptors, signers).unwrap();
-    let vault_keys =
-        VaultKeyManager::from_seeds_for_setup(Network::Devnet, 3, &cold_seeds, hot_seeds, 16)
-            .unwrap();
-    let cfg = FederationConfig::default_for_network(Network::Devnet, 3, descriptors, 1_800_000_000);
-    let rpc = MockScrupleL1Rpc::new(Network::Devnet);
-    let engine = Arc::new(
-        FederationEngine::new(
-            cfg,
-            quorum,
-            vault_keys,
-            FedStorage::in_memory().unwrap(),
-            rpc,
-            ScrupleCashZkVerifier,
-        )
-        .unwrap(),
-    );
-    let fed_id = engine.federation_id();
-    let state = ApiState::new(
-        Arc::clone(&engine),
-        ApiConfig {
-            rate_limit: RateLimitConfig::permissive(),
-            ..ApiConfig::default()
-        },
-    );
-    let (fed_tx, fed_rx) = watch::channel(false);
-    tokio::spawn(async move {
-        let _ = serve_listener(up_listener, build_router(state), fed_rx).await;
-    });
+    let fed = spawn_multi_proxy_fed(
+        Network::Devnet,
+        101,
+        [
+            honest_interceptor(),
+            make_lagging_peer(),
+            make_lagging_peer(),
+            make_lagging_peer(),
+        ],
+    )
+    .await;
 
     let dir = tempfile::tempdir().unwrap();
     let (mut wallet, _) = Wallet::init(dir.path(), Network::Devnet, None, None).unwrap();
-    wallet.join_federation(&urls, None).await.unwrap();
+    wallet.join_federation(&fed.urls, None).await.unwrap();
 
     let q = wallet
-        .mint_quote(&fed_id, 50_000)
+        .mint_quote(&fed.fed_id, 50_000)
         .await
         .expect("mint_quote cross-check must succeed on 3rd attempt with WAN retry backoff");
     assert_eq!(q.amount_grains, 50_000);
-
-    let _ = tx0.send(true);
-    let _ = tx1.send(true);
-    let _ = tx2.send(true);
-    let _ = tx3.send(true);
-    let _ = fed_tx.send(true);
 }

@@ -1,15 +1,12 @@
-use std::net::SocketAddr;
-use std::sync::Arc;
+mod common;
 
-use tokio::net::TcpListener;
-use tokio::sync::watch;
+use std::net::SocketAddr;
 
 use scruple_cash_core::{
-    derive_multisig_pubkey, format_address_bech32m, parse_bech32m_for_network, CustodyConfig,
-    CustodyMode, FederationInfo, FederationStatus, FeePolicy, GuardianDescriptor, L1Policy,
-    MeltSpeed, MeltState, MintLimits, MintQuoteState, MintResponse, MonotonicCounterTracker,
-    Network, SwapResponse, TokenV1, TreesInfo, ADDR_VERSION_SQISIGN_L1, DUST_FLOOR,
-    MAX_STARK_PROOF_BYTES, SUITE_PQ_STARK_BLAKE3,
+    format_address_bech32m, CustodyConfig, CustodyMode, FederationInfo, FederationStatus,
+    FeePolicy, GuardianDescriptor, L1Policy, MeltSpeed, MeltState, MintLimits, MintQuoteState,
+    MintResponse, MonotonicCounterTracker, Network, SwapResponse, TokenV1, TreesInfo,
+    ADDR_VERSION_SQISIGN_L1, DUST_FLOOR, MAX_STARK_PROOF_BYTES, SUITE_PQ_STARK_BLAKE3,
 };
 use scruple_cash_wallet::{
     cross_fed_htlc_swap, epoch_attestation_digest, verify_htlc_locktime_margin,
@@ -17,116 +14,9 @@ use scruple_cash_wallet::{
     verify_swap_response, PendingMintQuoteRecord, Wallet, WalletError,
     MIN_HTLC_LOCKTIME_MARGIN_SECS,
 };
-use scruple_mint_api::{build_router, serve_listener, ApiConfig, ApiState, RateLimitConfig};
-use scruple_mint_fed::{
-    FedStorage, FederationConfig, FederationEngine, GuardianBftKeypair, GuardianQuorum,
-    MockScrupleL1Rpc, Output, ScrupleCashZkVerifier, ScrupleL1Rpc, VaultKeyManager, VaultTier,
-    COLD_VAULT_ACCOUNT, HOT_POOL_ACCOUNT,
-};
+use scruple_mint_fed::{GuardianBftKeypair, ScrupleL1Rpc};
 
-struct LiveFederation {
-    base_url: String,
-    engine: Arc<FederationEngine<MockScrupleL1Rpc, ScrupleCashZkVerifier>>,
-    rpc: MockScrupleL1Rpc,
-    shutdown_tx: watch::Sender<bool>,
-}
-
-async fn spawn_live_federation(network: Network, seed_salt: u8) -> LiveFederation {
-    let listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
-        .await
-        .unwrap();
-    let addr = listener.local_addr().unwrap();
-    let base_url = format!("http://{addr}");
-
-    let mut cold_seeds = Vec::new();
-    let mut hot_seeds = Vec::new();
-    let mut descriptors = Vec::new();
-    let mut signers = Vec::new();
-
-    for i in 0u8..4 {
-        let bft = GuardianBftKeypair::from_seed(i, &[seed_salt.wrapping_add(i + 1); 32]);
-        let cold_seed = [seed_salt.wrapping_add(i + 30); 64];
-        let hot_seed = [seed_salt.wrapping_add(i + 60); 64];
-        let cold_pk = derive_multisig_pubkey(&cold_seed, COLD_VAULT_ACCOUNT, 0);
-        let hot_pk = derive_multisig_pubkey(&hot_seed, HOT_POOL_ACCOUNT, 0);
-        descriptors.push(GuardianDescriptor {
-            guardian_id: i,
-            name: format!("g{i}"),
-            url: base_url.clone(),
-            mldsa65_pk: bft.public_key.to_vec(),
-            cold_master_pk: cold_pk,
-            hot_master_pk: hot_pk,
-        });
-        signers.push(bft);
-        cold_seeds.push(cold_seed);
-        hot_seeds.push(hot_seed);
-    }
-
-    let quorum = GuardianQuorum::new(3, &descriptors, signers).unwrap();
-    let mut vault_keys =
-        VaultKeyManager::from_seeds_for_setup(network, 3, &cold_seeds, hot_seeds, 16).unwrap();
-    let hot0 = vault_keys
-        .derive_address(VaultTier::HotPayoutPool, 0)
-        .unwrap();
-
-    let mut cfg = FederationConfig::default_for_network(network, 3, descriptors, 1_800_000_000);
-    cfg.fees.swap_fee_grains = 1;
-    cfg.fees.min_melt_fee_reserve_grains = 5_000;
-
-    let rpc = MockScrupleL1Rpc::new(network);
-    // Seed Hot Pool liquidity so automated batched L1 melts confirm cleanly.
-    rpc.credit_confirmed_outputs(vec![Output::new_v2(hot0.addr_hash, 5_000_000)]);
-    rpc.mine_empty_blocks(3);
-
-    let storage = FedStorage::in_memory().unwrap();
-    let engine = Arc::new(
-        FederationEngine::new(
-            cfg,
-            quorum,
-            vault_keys,
-            storage,
-            rpc.clone(),
-            ScrupleCashZkVerifier,
-        )
-        .unwrap(),
-    );
-    engine.tick_l1_sync().unwrap();
-
-    let state = ApiState::new(
-        Arc::clone(&engine),
-        ApiConfig {
-            rate_limit: RateLimitConfig::permissive(),
-            ..ApiConfig::default()
-        },
-    );
-    let router = build_router(state);
-    let (shutdown_tx, shutdown_rx) = watch::channel(false);
-    tokio::spawn(async move {
-        let _ = serve_listener(listener, router, shutdown_rx).await;
-    });
-
-    LiveFederation {
-        base_url,
-        engine,
-        rpc,
-        shutdown_tx,
-    }
-}
-
-async fn fund_wallet_via_mint(fed: &LiveFederation, wallet: &mut Wallet, amount_grains: u64) {
-    let fed_id = fed.engine.federation_id();
-    let quote = wallet.mint_quote(&fed_id, amount_grains).await.unwrap();
-    assert_eq!(quote.state, MintQuoteState::Unpaid);
-
-    let (_ver, dep_hash) = parse_bech32m_for_network(&quote.address, fed.engine.network()).unwrap();
-    fed.rpc
-        .credit_confirmed_outputs(vec![Output::new_v2(dep_hash, amount_grains)]);
-    fed.rpc.mine_empty_blocks(3);
-    fed.engine.tick_l1_sync().unwrap();
-
-    let (note, _resp) = wallet.mint(&fed_id, &quote.quote_id).await.unwrap();
-    assert_eq!(note.amount, amount_grains);
-}
+use common::{confirm_deposit, fund_wallet, spawn_live_federation};
 
 #[tokio::test]
 async fn full_e2e_live_http_real_stark_mint_send_receive_melt_confirm_restore() {
@@ -152,7 +42,7 @@ async fn full_e2e_live_http_real_stark_mint_send_receive_melt_confirm_restore() 
     assert_eq!(info.federation_id, fed_id);
 
     // 2. Mint 200,000 grains for Alice via L1 deposit + confirmation.
-    fund_wallet_via_mint(&fed, &mut alice, 200_000).await;
+    fund_wallet(&fed, &mut alice, 200_000).await;
     assert_eq!(alice.balance_for_federation(&fed_id), 200_000);
 
     // 3. Alice sends 50,000 grains via REAL STARK `/v1/swap` -> `scashA...` bearer note + 149,999 change!
@@ -252,8 +142,6 @@ async fn full_e2e_live_http_real_stark_mint_send_receive_melt_confirm_restore() 
         restored_alice.data().counters.peek(&fed_id, 0),
         expected_min_counter
     );
-
-    let _ = fed.shutdown_tx.send(true);
 }
 
 #[tokio::test]
@@ -311,8 +199,6 @@ async fn failover_soft_cap_network_guard_and_attestation_verification() {
         verify_merkle_root_response(&info, &root),
         Err(WalletError::InvalidAttestation(_))
     ));
-
-    let _ = fed.shutdown_tx.send(true);
 }
 
 #[tokio::test]
@@ -348,8 +234,8 @@ async fn cross_federation_post_quantum_htlc_atomic_swap_live_http() {
         .unwrap();
 
     // Fund Alice on Federation A (100,000 grains) and Liquidity Router on Federation B (100,000 grains).
-    fund_wallet_via_mint(&fed_a, &mut alice, 100_000).await;
-    fund_wallet_via_mint(&fed_b, &mut router, 100_000).await;
+    fund_wallet(&fed_a, &mut alice, 100_000).await;
+    fund_wallet(&fed_b, &mut router, 100_000).await;
 
     // Execute full 100% post-quantum BLAKE3 + SQIsign + STARK cross-federation HTLC swap!
     let res = cross_fed_htlc_swap(
@@ -372,9 +258,6 @@ async fn cross_federation_post_quantum_htlc_atomic_swap_live_http() {
     assert_eq!(router.balance_for_federation(&fed_a_id), 20_499);
     assert_eq!(router.balance_for_federation(&fed_b_id), 79_999); // 100,000 - 20,000 - 1
     assert_eq!(alice.balance_for_federation(&fed_a_id), 79_499); // 100,000 - 20,500 - 1
-
-    let _ = fed_a.shutdown_tx.send(true);
-    let _ = fed_b.shutdown_tx.send(true);
 }
 
 #[tokio::test]
@@ -584,11 +467,7 @@ async fn adversarial_wal_issued_mint_path_b_refund_restore_and_checked_leaves() 
         .unwrap();
 
     let quote = alice.mint_quote(&fed_id, 200_000).await.unwrap();
-    let (_ver, dep_hash) = parse_bech32m_for_network(&quote.address, Network::Devnet).unwrap();
-    fed.rpc
-        .credit_confirmed_outputs(vec![Output::new_v2(dep_hash, 200_000)]);
-    fed.rpc.mine_empty_blocks(3);
-    fed.engine.tick_l1_sync().unwrap();
+    confirm_deposit(&fed.rpc, &fed.engine, &quote.address, 200_000);
 
     let (minted, _mint_resp) = alice.mint(&fed_id, &quote.quote_id).await.unwrap();
     assert_eq!(minted.amount, 200_000);
@@ -687,6 +566,4 @@ async fn adversarial_wal_issued_mint_path_b_refund_restore_and_checked_leaves() 
         169_999,
         "BIP-39 restore MUST recover full change (114_999) + Path-B refund (55_000) via refund_recovery_hint!"
     );
-
-    let _ = fed.shutdown_tx.send(true);
 }

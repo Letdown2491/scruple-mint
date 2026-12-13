@@ -75,17 +75,18 @@ impl FederationClient {
         (0..n).map(|offset| (start + offset) % n).collect()
     }
 
-    async fn get_json<T: DeserializeOwned>(
+    async fn send_with_failover<T: DeserializeOwned>(
         &self,
         path: &str,
         preferred_guardian: Option<usize>,
-    ) -> WalletResult<T> {
+        build: impl Fn(&Client, &str) -> reqwest::RequestBuilder,
+    ) -> WalletResult<(T, usize)> {
         let mut last_err = None;
         for idx in self.ordered_indices(preferred_guardian) {
             let url = format!("{}{path}", self.urls[idx]);
-            match self.http.get(&url).send().await {
+            match build(&self.http, &url).send().await {
                 Ok(resp) => match decode_response(resp).await {
-                    Ok(val) => return Ok(val),
+                    Ok(val) => return Ok((val, idx)),
                     Err(err) if is_failover_error(&err) => {
                         last_err = Some(format!("{url}: {err}"));
                     }
@@ -99,6 +100,34 @@ impl FederationClient {
         Err(WalletError::Transport(
             last_err.unwrap_or_else(|| "no guardian URLs available".into()),
         ))
+    }
+
+    async fn send_at<T: DeserializeOwned>(
+        &self,
+        path: &str,
+        guardian_idx: usize,
+        build: impl Fn(&Client, &str) -> reqwest::RequestBuilder,
+    ) -> WalletResult<T> {
+        let base = self.urls.get(guardian_idx).ok_or_else(|| {
+            WalletError::InvalidArgument(format!("guardian index {guardian_idx} out of range"))
+        })?;
+        let url = format!("{base}{path}");
+        let resp = build(&self.http, &url)
+            .send()
+            .await
+            .map_err(|e| WalletError::Transport(format!("{url}: {e}")))?;
+        decode_response(resp).await
+    }
+
+    async fn get_json<T: DeserializeOwned>(
+        &self,
+        path: &str,
+        preferred_guardian: Option<usize>,
+    ) -> WalletResult<T> {
+        let (val, _) = self
+            .send_with_failover(path, preferred_guardian, |http, url| http.get(url))
+            .await?;
+        Ok(val)
     }
 
     async fn post_json<Req: Serialize, Resp: DeserializeOwned>(
@@ -119,25 +148,10 @@ impl FederationClient {
         body: &Req,
         preferred_guardian: Option<usize>,
     ) -> WalletResult<(Resp, usize)> {
-        let mut last_err = None;
-        for idx in self.ordered_indices(preferred_guardian) {
-            let url = format!("{}{path}", self.urls[idx]);
-            match self.http.post(&url).json(body).send().await {
-                Ok(resp) => match decode_response(resp).await {
-                    Ok(val) => return Ok((val, idx)),
-                    Err(err) if is_failover_error(&err) => {
-                        last_err = Some(format!("{url}: {err}"));
-                    }
-                    Err(err) => return Err(err),
-                },
-                Err(e) => {
-                    last_err = Some(format!("{url}: {e}"));
-                }
-            }
-        }
-        Err(WalletError::Transport(
-            last_err.unwrap_or_else(|| "no guardian URLs available".into()),
-        ))
+        self.send_with_failover(path, preferred_guardian, |http, url| {
+            http.post(url).json(body)
+        })
+        .await
     }
 
     async fn get_json_at<T: DeserializeOwned>(
@@ -145,17 +159,8 @@ impl FederationClient {
         path: &str,
         guardian_idx: usize,
     ) -> WalletResult<T> {
-        let base = self.urls.get(guardian_idx).ok_or_else(|| {
-            WalletError::InvalidArgument(format!("guardian index {guardian_idx} out of range"))
-        })?;
-        let url = format!("{base}{path}");
-        let resp = self
-            .http
-            .get(&url)
-            .send()
+        self.send_at(path, guardian_idx, |http, url| http.get(url))
             .await
-            .map_err(|e| WalletError::Transport(format!("{url}: {e}")))?;
-        decode_response(resp).await
     }
 
     async fn post_json_at<Req: Serialize, Resp: DeserializeOwned>(
@@ -164,18 +169,8 @@ impl FederationClient {
         body: &Req,
         guardian_idx: usize,
     ) -> WalletResult<Resp> {
-        let base = self.urls.get(guardian_idx).ok_or_else(|| {
-            WalletError::InvalidArgument(format!("guardian index {guardian_idx} out of range"))
-        })?;
-        let url = format!("{base}{path}");
-        let resp = self
-            .http
-            .post(&url)
-            .json(body)
-            .send()
+        self.send_at(path, guardian_idx, |http, url| http.post(url).json(body))
             .await
-            .map_err(|e| WalletError::Transport(format!("{url}: {e}")))?;
-        decode_response(resp).await
     }
 
     pub async fn info(&self) -> WalletResult<FederationInfo> {
