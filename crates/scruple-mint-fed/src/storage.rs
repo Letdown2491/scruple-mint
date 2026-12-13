@@ -29,6 +29,11 @@ use crate::vault::{IsolatedHotSigner, VaultTier, VaultUtxoRecord};
 pub const EPOCHS_TABLE: TableDefinition<u64, &[u8]> = TableDefinition::new("EPOCHS_TABLE");
 pub const FED_DEPOSITS_TABLE: TableDefinition<&str, &[u8]> =
     TableDefinition::new("FED_DEPOSITS_TABLE");
+/// Time-ordered secondary index `(expiry_unix, quote_id) -> ()` tracking only `Unpaid | SeenMempool`
+/// deposit quotes so `AdvanceClock` expiry runs in `O(expired)` and active-quote cap checks run in
+/// `O(active)` without decoding historical quotes.
+pub const UNPAID_DEPOSIT_EXPIRY_TABLE: TableDefinition<(u64, &str), ()> =
+    TableDefinition::new("UNPAID_DEPOSIT_EXPIRY_TABLE");
 pub const MERKLE_TREES_TABLE: TableDefinition<(u32, u8, u32), [u8; 32]> =
     TableDefinition::new("MERKLE_TREES_TABLE");
 pub const MERKLE_TREE_META_TABLE: TableDefinition<u32, &[u8]> =
@@ -38,6 +43,10 @@ pub const SPENT_NULLIFIERS_TABLE: TableDefinition<(u32, &[u8]), u64> =
 pub const PENDING_NULLIFIERS_TABLE: TableDefinition<(u32, &[u8]), &str> =
     TableDefinition::new("PENDING_NULLIFIERS_TABLE");
 pub const MELTS_TABLE: TableDefinition<&str, &[u8]> = TableDefinition::new("MELTS_TABLE");
+/// Time-ordered secondary index `(expiry_unix, quote_id) -> ()` tracking only `Unpaid` melt quotes
+/// so `AdvanceClock` expiry runs in `O(expired)` and active-quote cap checks run in `O(active)`.
+pub const UNPAID_MELT_EXPIRY_TABLE: TableDefinition<(u64, &str), ()> =
+    TableDefinition::new("UNPAID_MELT_EXPIRY_TABLE");
 pub const SWAP_IDEMPOTENCY_TABLE: TableDefinition<&str, &[u8]> =
     TableDefinition::new("SWAP_IDEMPOTENCY_TABLE");
 /// Time-ordered secondary index `(epoch_timestamp, request_id) -> in_tree_id(4B) || nf0(32B)`
@@ -63,6 +72,7 @@ pub const USED_GOV_CERTS_TABLE: TableDefinition<&[u8; 32], u64> =
     TableDefinition::new("USED_GOV_CERTS_TABLE");
 
 const META_KEY_STATE: &str = "federation_state";
+const META_KEY_UNPAID_EXPIRY_IDX_V1: &str = "unpaid_expiry_idx_v1";
 const VAULT_KEY_HOT_SIGNER: &str = "signer:hot";
 const BFT_LOCK_KEY: &str = "lock";
 const IDEMPOTENCY_PTR_PREFIX: &[u8] = b"ptr:";
@@ -589,6 +599,9 @@ impl FedStorage {
                 .open_table(FED_DEPOSITS_TABLE)
                 .map_err(|e| FedError::Storage(e.to_string()))?;
             let _ = wtx
+                .open_table(UNPAID_DEPOSIT_EXPIRY_TABLE)
+                .map_err(|e| FedError::Storage(e.to_string()))?;
+            let _ = wtx
                 .open_table(MERKLE_TREES_TABLE)
                 .map_err(|e| FedError::Storage(e.to_string()))?;
             let _ = wtx
@@ -602,6 +615,9 @@ impl FedStorage {
                 .map_err(|e| FedError::Storage(e.to_string()))?;
             let _ = wtx
                 .open_table(MELTS_TABLE)
+                .map_err(|e| FedError::Storage(e.to_string()))?;
+            let _ = wtx
+                .open_table(UNPAID_MELT_EXPIRY_TABLE)
                 .map_err(|e| FedError::Storage(e.to_string()))?;
             let _ = wtx
                 .open_table(SWAP_IDEMPOTENCY_TABLE)
@@ -633,6 +649,75 @@ impl FedStorage {
             let _ = wtx
                 .open_table(USED_GOV_CERTS_TABLE)
                 .map_err(|e| FedError::Storage(e.to_string()))?;
+            // One-time backfill of unpaid quote expiry secondary indexes for existing databases.
+            let needs_expiry_backfill = {
+                let meta = wtx
+                    .open_table(FED_META_TABLE)
+                    .map_err(|e| FedError::Storage(e.to_string()))?;
+                let missing = meta
+                    .get(META_KEY_UNPAID_EXPIRY_IDX_V1)
+                    .map_err(|e| FedError::Storage(e.to_string()))?
+                    .is_none();
+                missing
+            };
+            if needs_expiry_backfill {
+                let dep_entries: Vec<(u64, String)> = {
+                    let tbl = wtx
+                        .open_table(FED_DEPOSITS_TABLE)
+                        .map_err(|e| FedError::Storage(e.to_string()))?;
+                    let mut out = Vec::new();
+                    for item in tbl.iter().map_err(|e| FedError::Storage(e.to_string()))? {
+                        let (_, val) = item.map_err(|e| FedError::Storage(e.to_string()))?;
+                        let q: StoredDepositQuote = serde_json::from_slice(val.value())
+                            .map_err(|e| FedError::Storage(format!("decode deposit quote: {e}")))?;
+                        if matches!(
+                            q.state,
+                            MintQuoteState::Unpaid | MintQuoteState::SeenMempool
+                        ) {
+                            out.push((q.expiry_unix, q.quote_id));
+                        }
+                    }
+                    out
+                };
+                {
+                    let mut idx = wtx
+                        .open_table(UNPAID_DEPOSIT_EXPIRY_TABLE)
+                        .map_err(|e| FedError::Storage(e.to_string()))?;
+                    for (exp, qid) in &dep_entries {
+                        idx.insert((*exp, qid.as_str()), ())
+                            .map_err(|e| FedError::Storage(e.to_string()))?;
+                    }
+                }
+                let melt_entries: Vec<(u64, String)> = {
+                    let tbl = wtx
+                        .open_table(MELTS_TABLE)
+                        .map_err(|e| FedError::Storage(e.to_string()))?;
+                    let mut out = Vec::new();
+                    for item in tbl.iter().map_err(|e| FedError::Storage(e.to_string()))? {
+                        let (_, val) = item.map_err(|e| FedError::Storage(e.to_string()))?;
+                        let m: StoredMeltRecord = serde_json::from_slice(val.value())
+                            .map_err(|e| FedError::Storage(format!("decode melt record: {e}")))?;
+                        if m.state == MeltState::Unpaid {
+                            out.push((m.expiry_unix, m.quote_id));
+                        }
+                    }
+                    out
+                };
+                {
+                    let mut idx = wtx
+                        .open_table(UNPAID_MELT_EXPIRY_TABLE)
+                        .map_err(|e| FedError::Storage(e.to_string()))?;
+                    for (exp, qid) in &melt_entries {
+                        idx.insert((*exp, qid.as_str()), ())
+                            .map_err(|e| FedError::Storage(e.to_string()))?;
+                    }
+                }
+                let mut meta = wtx
+                    .open_table(FED_META_TABLE)
+                    .map_err(|e| FedError::Storage(e.to_string()))?;
+                meta.insert(META_KEY_UNPAID_EXPIRY_IDX_V1, b"1".as_slice())
+                    .map_err(|e| FedError::Storage(e.to_string()))?;
+            }
         }
         wtx.commit().map_err(|e| FedError::Storage(e.to_string()))?;
         Ok(())
@@ -1644,11 +1729,26 @@ impl FedStorage {
     ) -> FedResult<()> {
         let bytes = serde_json::to_vec(quote)
             .map_err(|e| FedError::Storage(format!("encode deposit quote: {e}")))?;
-        let mut tbl = wtx
-            .open_table(FED_DEPOSITS_TABLE)
+        {
+            let mut tbl = wtx
+                .open_table(FED_DEPOSITS_TABLE)
+                .map_err(|e| FedError::Storage(e.to_string()))?;
+            tbl.insert(quote.quote_id.as_str(), bytes.as_slice())
+                .map_err(|e| FedError::Storage(e.to_string()))?;
+        }
+        let mut idx = wtx
+            .open_table(UNPAID_DEPOSIT_EXPIRY_TABLE)
             .map_err(|e| FedError::Storage(e.to_string()))?;
-        tbl.insert(quote.quote_id.as_str(), bytes.as_slice())
-            .map_err(|e| FedError::Storage(e.to_string()))?;
+        if matches!(
+            quote.state,
+            MintQuoteState::Unpaid | MintQuoteState::SeenMempool
+        ) {
+            idx.insert((quote.expiry_unix, quote.quote_id.as_str()), ())
+                .map_err(|e| FedError::Storage(e.to_string()))?;
+        } else {
+            idx.remove((quote.expiry_unix, quote.quote_id.as_str()))
+                .map_err(|e| FedError::Storage(e.to_string()))?;
+        }
         Ok(())
     }
 
@@ -1672,32 +1772,49 @@ impl FedStorage {
 
     /// Deterministically transition all `Unpaid | SeenMempool` deposit quotes with
     /// `now_unix > expiry_unix` to `Expired` inside `wtx` (leaving `monitor_until_unix` intact).
+    /// Uses `UNPAID_DEPOSIT_EXPIRY_TABLE` so cost is `O(expired)` rather than scanning all history.
     pub fn expire_unpaid_deposits_in_wtx(
         wtx: &WriteTransaction,
         now_unix: u64,
     ) -> FedResult<usize> {
-        let mut to_expire = Vec::new();
-        {
-            let tbl = wtx
-                .open_table(FED_DEPOSITS_TABLE)
+        if now_unix == 0 {
+            return Ok(0);
+        }
+        let expired_keys: Vec<(u64, String)> = {
+            let idx = wtx
+                .open_table(UNPAID_DEPOSIT_EXPIRY_TABLE)
                 .map_err(|e| FedError::Storage(e.to_string()))?;
-            for item in tbl.iter().map_err(|e| FedError::Storage(e.to_string()))? {
-                let (_, val) = item.map_err(|e| FedError::Storage(e.to_string()))?;
-                let mut q: StoredDepositQuote = serde_json::from_slice(val.value())
-                    .map_err(|e| FedError::Storage(format!("decode deposit quote: {e}")))?;
+            let mut out = Vec::new();
+            for item in idx
+                .range(..(now_unix, ""))
+                .map_err(|e| FedError::Storage(e.to_string()))?
+            {
+                let (k, _) = item.map_err(|e| FedError::Storage(e.to_string()))?;
+                let (exp, qid) = k.value();
+                out.push((exp, qid.to_string()));
+            }
+            out
+        };
+        let mut count = 0usize;
+        for (exp, qid) in expired_keys {
+            if let Some(mut q) = Self::load_deposit_in_wtx(wtx, &qid)? {
                 if matches!(
                     q.state,
                     MintQuoteState::Unpaid | MintQuoteState::SeenMempool
                 ) && now_unix > q.expiry_unix
                 {
                     q.state = MintQuoteState::Expired;
-                    to_expire.push(q);
+                    Self::write_deposit_in_wtx(wtx, &q)?;
+                    count += 1;
+                    continue;
                 }
             }
-        }
-        let count = to_expire.len();
-        for q in &to_expire {
-            Self::write_deposit_in_wtx(wtx, q)?;
+            // Remove any stale index entry whose primary record is already non-unpaid or absent.
+            let mut idx = wtx
+                .open_table(UNPAID_DEPOSIT_EXPIRY_TABLE)
+                .map_err(|e| FedError::Storage(e.to_string()))?;
+            idx.remove((exp, qid.as_str()))
+                .map_err(|e| FedError::Storage(e.to_string()))?;
         }
         Ok(count)
     }
@@ -1780,28 +1897,23 @@ impl FedStorage {
     }
 
     /// Count currently active (unpaid & unexpired) mint quotes (H1 HD-pool exhaustion cap).
-    /// Counts both `Unpaid` and `SeenMempool` (pre-confirmation) so distributed BFT validation
-    /// remains 100% deterministic regardless of local mempool or confirmation progress state.
+    /// Counts both `Unpaid` and `SeenMempool` (pre-confirmation) via `UNPAID_DEPOSIT_EXPIRY_TABLE`
+    /// in `O(active)` without decoding historical quotes.
     pub fn count_active_unpaid_deposits(&self, now_unix: u64) -> FedResult<usize> {
         let rtx = self
             .db
             .begin_read()
             .map_err(|e| FedError::Storage(e.to_string()))?;
-        let tbl = rtx
-            .open_table(FED_DEPOSITS_TABLE)
+        let idx = rtx
+            .open_table(UNPAID_DEPOSIT_EXPIRY_TABLE)
             .map_err(|e| FedError::Storage(e.to_string()))?;
         let mut count = 0usize;
-        for item in tbl.iter().map_err(|e| FedError::Storage(e.to_string()))? {
-            let (_, val) = item.map_err(|e| FedError::Storage(e.to_string()))?;
-            let q: StoredDepositQuote = serde_json::from_slice(val.value())
-                .map_err(|e| FedError::Storage(format!("decode deposit quote: {e}")))?;
-            if matches!(
-                q.state,
-                MintQuoteState::Unpaid | MintQuoteState::SeenMempool
-            ) && now_unix <= q.expiry_unix
-            {
-                count += 1;
-            }
+        for item in idx
+            .range((now_unix, "")..)
+            .map_err(|e| FedError::Storage(e.to_string()))?
+        {
+            let _ = item.map_err(|e| FedError::Storage(e.to_string()))?;
+            count += 1;
         }
         Ok(count)
     }
@@ -1811,17 +1923,16 @@ impl FedStorage {
             .db
             .begin_read()
             .map_err(|e| FedError::Storage(e.to_string()))?;
-        let tbl = rtx
-            .open_table(MELTS_TABLE)
+        let idx = rtx
+            .open_table(UNPAID_MELT_EXPIRY_TABLE)
             .map_err(|e| FedError::Storage(e.to_string()))?;
         let mut count = 0usize;
-        for item in tbl.iter().map_err(|e| FedError::Storage(e.to_string()))? {
-            let (_, val) = item.map_err(|e| FedError::Storage(e.to_string()))?;
-            let m: StoredMeltRecord = serde_json::from_slice(val.value())
-                .map_err(|e| FedError::Storage(format!("decode melt record: {e}")))?;
-            if m.state == MeltState::Unpaid && now_unix <= m.expiry_unix {
-                count += 1;
-            }
+        for item in idx
+            .range((now_unix, "")..)
+            .map_err(|e| FedError::Storage(e.to_string()))?
+        {
+            let _ = item.map_err(|e| FedError::Storage(e.to_string()))?;
+            count += 1;
         }
         Ok(count)
     }
@@ -1928,11 +2039,23 @@ impl FedStorage {
     pub fn write_melt_in_wtx(wtx: &WriteTransaction, melt: &StoredMeltRecord) -> FedResult<()> {
         let bytes = serde_json::to_vec(melt)
             .map_err(|e| FedError::Storage(format!("encode melt record: {e}")))?;
-        let mut tbl = wtx
-            .open_table(MELTS_TABLE)
+        {
+            let mut tbl = wtx
+                .open_table(MELTS_TABLE)
+                .map_err(|e| FedError::Storage(e.to_string()))?;
+            tbl.insert(melt.quote_id.as_str(), bytes.as_slice())
+                .map_err(|e| FedError::Storage(e.to_string()))?;
+        }
+        let mut idx = wtx
+            .open_table(UNPAID_MELT_EXPIRY_TABLE)
             .map_err(|e| FedError::Storage(e.to_string()))?;
-        tbl.insert(melt.quote_id.as_str(), bytes.as_slice())
-            .map_err(|e| FedError::Storage(e.to_string()))?;
+        if melt.state == MeltState::Unpaid {
+            idx.insert((melt.expiry_unix, melt.quote_id.as_str()), ())
+                .map_err(|e| FedError::Storage(e.to_string()))?;
+        } else {
+            idx.remove((melt.expiry_unix, melt.quote_id.as_str()))
+                .map_err(|e| FedError::Storage(e.to_string()))?;
+        }
         Ok(())
     }
 
@@ -1956,25 +2079,41 @@ impl FedStorage {
 
     /// Deterministically transition all `Unpaid` melt quotes with `now_unix > expiry_unix` to
     /// `Expired` inside `wtx`.
+    /// Uses `UNPAID_MELT_EXPIRY_TABLE` so cost is `O(expired)` rather than scanning all history.
     pub fn expire_unpaid_melts_in_wtx(wtx: &WriteTransaction, now_unix: u64) -> FedResult<usize> {
-        let mut to_expire = Vec::new();
-        {
-            let tbl = wtx
-                .open_table(MELTS_TABLE)
+        if now_unix == 0 {
+            return Ok(0);
+        }
+        let expired_keys: Vec<(u64, String)> = {
+            let idx = wtx
+                .open_table(UNPAID_MELT_EXPIRY_TABLE)
                 .map_err(|e| FedError::Storage(e.to_string()))?;
-            for item in tbl.iter().map_err(|e| FedError::Storage(e.to_string()))? {
-                let (_, val) = item.map_err(|e| FedError::Storage(e.to_string()))?;
-                let mut m: StoredMeltRecord = serde_json::from_slice(val.value())
-                    .map_err(|e| FedError::Storage(format!("decode melt record: {e}")))?;
+            let mut out = Vec::new();
+            for item in idx
+                .range(..(now_unix, ""))
+                .map_err(|e| FedError::Storage(e.to_string()))?
+            {
+                let (k, _) = item.map_err(|e| FedError::Storage(e.to_string()))?;
+                let (exp, qid) = k.value();
+                out.push((exp, qid.to_string()));
+            }
+            out
+        };
+        let mut count = 0usize;
+        for (exp, qid) in expired_keys {
+            if let Some(mut m) = Self::load_melt_in_wtx(wtx, &qid)? {
                 if m.state == MeltState::Unpaid && now_unix > m.expiry_unix {
                     m.state = MeltState::Expired;
-                    to_expire.push(m);
+                    Self::write_melt_in_wtx(wtx, &m)?;
+                    count += 1;
+                    continue;
                 }
             }
-        }
-        let count = to_expire.len();
-        for m in &to_expire {
-            Self::write_melt_in_wtx(wtx, m)?;
+            let mut idx = wtx
+                .open_table(UNPAID_MELT_EXPIRY_TABLE)
+                .map_err(|e| FedError::Storage(e.to_string()))?;
+            idx.remove((exp, qid.as_str()))
+                .map_err(|e| FedError::Storage(e.to_string()))?;
         }
         Ok(count)
     }

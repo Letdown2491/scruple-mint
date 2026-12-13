@@ -291,13 +291,16 @@ pub struct IssuedMintQuoteRef {
     pub monitor_until_unix: u64,
 }
 
-/// Cached result of a completed token receive keyed by `(fed_id, in_tree_id, input_nullifiers_hash)`
-/// so replaying an already-received bearer token to the same wallet returns idempotent success
-/// without burning an HD counter, proving a STARK, or hitting a 409 conflict.
+/// Cached result of a completed plain bearer token receive keyed by
+/// `(fed_id, in_tree_id, input_nullifiers_hash)` so replaying an already-received bearer token to
+/// the same wallet returns idempotent success without burning an HD counter, proving a STARK, or
+/// hitting a 409 conflict.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CompletedReceiveRecord {
     pub note_id: String,
     pub swap_response: SwapResponse,
+    #[serde(default)]
+    pub recorded_seq: u64,
 }
 
 /// Complete serializable multi-federation wallet database.
@@ -370,7 +373,7 @@ impl WalletData {
 #[serde(tag = "format", rename_all = "snake_case")]
 enum DiskEnvelope {
     Plain {
-        data: WalletData,
+        data: Box<WalletData>,
     },
     /// Legacy pre-Argon2id BLAKE3-KDF envelope (read-only backward compatibility).
     EncryptedChaCha20Poly1305 {
@@ -508,7 +511,9 @@ impl WalletStore {
                     p_cost: ARGON2_P_COST,
                 }
             }
-            None => DiskEnvelope::Plain { data: data.clone() },
+            None => DiskEnvelope::Plain {
+                data: Box::new(data.clone()),
+            },
         };
 
         let bytes = Zeroizing::new(
@@ -567,7 +572,7 @@ impl WalletStore {
             .map_err(|e| WalletError::Storage(format!("corrupt wallet file: {e}")))?;
 
         match envelope {
-            DiskEnvelope::Plain { data } => Ok(data),
+            DiskEnvelope::Plain { data } => Ok(*data),
             DiskEnvelope::EncryptedArgon2idChaCha20Poly1305 {
                 salt_hex,
                 nonce_hex,

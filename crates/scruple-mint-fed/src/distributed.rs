@@ -1154,6 +1154,62 @@ impl CommitQc {
         Ok(att_sigs)
     }
 
+    fn verify_and_extract_mint_quote_sigs_with<F>(
+        &self,
+        quorum: &GuardianQuorum,
+        expected_fed_id: &Hash32,
+        mq_digest: &Hash32,
+        label: &str,
+        extract_sig: F,
+    ) -> FedResult<Vec<GuardianSignature>>
+    where
+        F: Fn(&CommitVote) -> Option<&[u8]>,
+    {
+        if &self.federation_id != expected_fed_id {
+            return Err(FedError::Quorum(format!(
+                "CommitQc federation_id mismatch for {label}"
+            )));
+        }
+        if self.votes.len() > quorum.guardians.len() {
+            return Err(FedError::Quorum(format!(
+                "CommitQc votes length {} exceeds guardian count {}",
+                self.votes.len(),
+                quorum.guardians.len()
+            )));
+        }
+        let mut seen = BTreeSet::new();
+        let mut mq_sigs = Vec::with_capacity(quorum.threshold as usize);
+        for v in &self.votes {
+            let Some(sig) = extract_sig(v) else {
+                continue;
+            };
+            if v.federation_id != self.federation_id
+                || v.epoch_seq != self.epoch_seq
+                || v.view != self.view
+                || v.proposal_hash != self.proposal_hash
+            {
+                continue;
+            }
+            if !seen.contains(&v.voter_id)
+                && quorum.verify_single_sig(v.voter_id, mq_digest, sig).is_ok()
+            {
+                seen.insert(v.voter_id);
+                mq_sigs.push(GuardianSignature {
+                    guardian_id: v.voter_id,
+                    signature: sig.to_vec(),
+                });
+            }
+        }
+        if mq_sigs.len() < quorum.threshold as usize {
+            return Err(FedError::Quorum(format!(
+                "CommitQc has {} valid ML-DSA-65 {label} sigs, need >= {}",
+                mq_sigs.len(),
+                quorum.threshold
+            )));
+        }
+        Ok(mq_sigs)
+    }
+
     /// Verify `>= M` distinct valid ML-DSA-65 [`MintQuote`] attestation signatures carried in
     /// [`CommitVote::mint_quote_sig`] for a committed `BftAction::CreateMintQuote` (C7).
     pub fn verify_and_extract_mint_quote_sigs(
@@ -1165,18 +1221,6 @@ impl CommitQc {
         amount_grains: u64,
         expiry_unix: u64,
     ) -> FedResult<Vec<GuardianSignature>> {
-        if &self.federation_id != expected_fed_id {
-            return Err(FedError::Quorum(
-                "CommitQc federation_id mismatch for MintQuote attestation".into(),
-            ));
-        }
-        if self.votes.len() > quorum.guardians.len() {
-            return Err(FedError::Quorum(format!(
-                "CommitQc votes length {} exceeds guardian count {}",
-                self.votes.len(),
-                quorum.guardians.len()
-            )));
-        }
         let mq_digest = compute_mint_quote_attestation_digest(
             expected_fed_id,
             quote_id,
@@ -1184,39 +1228,13 @@ impl CommitQc {
             amount_grains,
             expiry_unix,
         );
-        let mut seen = BTreeSet::new();
-        let mut mq_sigs = Vec::with_capacity(quorum.threshold as usize);
-        for v in &self.votes {
-            let Some(sig) = &v.mint_quote_sig else {
-                continue;
-            };
-            if v.federation_id != self.federation_id
-                || v.epoch_seq != self.epoch_seq
-                || v.view != self.view
-                || v.proposal_hash != self.proposal_hash
-            {
-                continue;
-            }
-            if !seen.contains(&v.voter_id)
-                && quorum
-                    .verify_single_sig(v.voter_id, &mq_digest, sig)
-                    .is_ok()
-            {
-                seen.insert(v.voter_id);
-                mq_sigs.push(GuardianSignature {
-                    guardian_id: v.voter_id,
-                    signature: sig.clone(),
-                });
-            }
-        }
-        if mq_sigs.len() < quorum.threshold as usize {
-            return Err(FedError::Quorum(format!(
-                "CommitQc has {} valid ML-DSA-65 MintQuote attestation sigs, need >= {}",
-                mq_sigs.len(),
-                quorum.threshold
-            )));
-        }
-        Ok(mq_sigs)
+        self.verify_and_extract_mint_quote_sigs_with(
+            quorum,
+            expected_fed_id,
+            &mq_digest,
+            "MintQuote attestation",
+            |v| v.mint_quote_sig.as_deref(),
+        )
     }
 
     /// Verify and extract `>= threshold` ML-DSA-65 guardian signatures for an additional
@@ -1230,18 +1248,6 @@ impl CommitQc {
         amount_grains: u64,
         expiry_unix: u64,
     ) -> FedResult<Vec<GuardianSignature>> {
-        if &self.federation_id != expected_fed_id {
-            return Err(FedError::Quorum(
-                "CommitQc federation_id mismatch for extra MintQuote attestation".into(),
-            ));
-        }
-        if self.votes.len() > quorum.guardians.len() {
-            return Err(FedError::Quorum(format!(
-                "CommitQc votes length {} exceeds guardian count {}",
-                self.votes.len(),
-                quorum.guardians.len()
-            )));
-        }
         let mq_digest = compute_mint_quote_attestation_digest(
             expected_fed_id,
             quote_id,
@@ -1249,44 +1255,19 @@ impl CommitQc {
             amount_grains,
             expiry_unix,
         );
-        let mut seen = BTreeSet::new();
-        let mut mq_sigs = Vec::with_capacity(quorum.threshold as usize);
-        for v in &self.votes {
-            let Some(sig) = v
-                .extra_mint_quote_sigs
-                .iter()
-                .find(|s| s.quote_id == quote_id)
-                .map(|s| &s.signature)
-            else {
-                continue;
-            };
-            if v.federation_id != self.federation_id
-                || v.epoch_seq != self.epoch_seq
-                || v.view != self.view
-                || v.proposal_hash != self.proposal_hash
-            {
-                continue;
-            }
-            if !seen.contains(&v.voter_id)
-                && quorum
-                    .verify_single_sig(v.voter_id, &mq_digest, sig)
-                    .is_ok()
-            {
-                seen.insert(v.voter_id);
-                mq_sigs.push(GuardianSignature {
-                    guardian_id: v.voter_id,
-                    signature: sig.clone(),
-                });
-            }
-        }
-        if mq_sigs.len() < quorum.threshold as usize {
-            return Err(FedError::Quorum(format!(
-                "CommitQc has {} valid ML-DSA-65 extra MintQuote attestation sigs for {quote_id}, need >= {}",
-                mq_sigs.len(),
-                quorum.threshold
-            )));
-        }
-        Ok(mq_sigs)
+        let label = format!("extra MintQuote attestation ({quote_id})");
+        self.verify_and_extract_mint_quote_sigs_with(
+            quorum,
+            expected_fed_id,
+            &mq_digest,
+            &label,
+            |v| {
+                v.extra_mint_quote_sigs
+                    .iter()
+                    .find(|s| s.quote_id == quote_id)
+                    .map(|s| s.signature.as_slice())
+            },
+        )
     }
 }
 

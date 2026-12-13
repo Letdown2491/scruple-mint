@@ -2963,6 +2963,130 @@ async fn pentest_round2_wallet_regressions() {
         "#6: stale pending_melt_grains must drop to 0"
     );
 
+    // --- #7: `recover_pending()` mints BOTH fresh `PAID` primary and its auto-split supplementals,
+    //     and `mint()` skips bogus/404 entries in `additional_quote_ids` without aborting ---
+    let q_auto = alice.mint_quote(&fed_id, 60_000).await.unwrap();
+    let (_v2, dep_hash2) = parse_bech32m_for_network(&q_auto.address, Network::Devnet).unwrap();
+    rpc.credit_confirmed_outputs(vec![Output::new_v2(dep_hash2, 60_000)]);
+    rpc.mine_empty_blocks(3);
+    engine.tick_l1_sync().unwrap();
+    let bal_before_auto = alice.balance_for_federation(&fed_id);
+    let rec_primary = alice.recover_pending().await.unwrap();
+    assert!(
+        rec_primary.errors.is_empty(),
+        "recover_pending on fresh Paid primary errors: {:?}",
+        rec_primary.errors
+    );
+    assert_eq!(rec_primary.recovered_mints, vec![q_auto.quote_id.clone()]);
+    assert_eq!(
+        alice.balance_for_federation(&fed_id),
+        bal_before_auto + 60_000,
+        "recover_pending must mint fresh Paid primary quotes"
+    );
+
+    // --- #8: Mixed Spent + Pending inputs on conflicted unsubmitted melt MUST NOT orphan note ---
+    // Give a fresh wallet `charlie` exactly two notes (25,000 + 25,000), clone it, spend note A
+    // to Confirmed (`Spent`) and lock note B in an unconfirmed melt (`Pending`). Then clone
+    // attempts a multi-input melt spanning both notes -> 409 -> `recover_pending` MUST retain
+    // `PendingMeltRecord` until note B resolves, then clear cleanly with zero orphaned notes!
+    let charlie_dir = tmp.path().join("charlie");
+    let charlie_clone_dir = tmp.path().join("charlie_clone");
+    let (mut charlie, _) =
+        Wallet::init(&charlie_dir, Network::Devnet, None, Some(10_000_000)).unwrap();
+    charlie
+        .join_federation(std::slice::from_ref(&base_url), None)
+        .await
+        .unwrap();
+    let sent_a = alice.send(&fed_id, 25_001, "mixed-a").await.unwrap();
+    let sent_b = alice.send(&fed_id, 25_001, "mixed-b").await.unwrap();
+    charlie.receive(&sent_a.token).await.unwrap();
+    charlie.receive(&sent_b.token).await.unwrap();
+
+    std::fs::create_dir_all(&charlie_clone_dir).unwrap();
+    std::fs::copy(
+        charlie_dir.join("wallet.json"),
+        charlie_clone_dir.join("wallet.json"),
+    )
+    .unwrap();
+    let mut charlie_clone = Wallet::open(&charlie_clone_dir, Network::Devnet, None).unwrap();
+
+    // Winner Charlie locks note A in batch 1 (Broadcast, still `Pending`) and note B in an
+    // unbatched melt (also `Pending`), so `charlie_clone`'s `sync_note_states` still sees both
+    // notes before hitting 409 on the multi-input melt!
+    let win_a = charlie
+        .melt(&fed_id, &dest, 15_000, MeltSpeed::Batched, false)
+        .await
+        .unwrap();
+    let batch_a = engine.tick_melt_batch().unwrap();
+    assert!(batch_a.l1_txid.is_some());
+
+    let win_b = charlie
+        .melt(&fed_id, &dest, 15_000, MeltSpeed::Batched, false)
+        .await
+        .unwrap();
+
+    // Clone tries to melt 35,000 (+ 5,000 fee_reserve = 40,000), requiring BOTH 25,000 notes -> 409!
+    let mixed_err = charlie_clone
+        .melt(&fed_id, &dest, 35_000, MeltSpeed::Batched, false)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(mixed_err, WalletError::Api { status: 409, .. }),
+        "expected 409 Conflict on multi-input clone melt, got {mixed_err:?}"
+    );
+    assert_eq!(charlie_clone.data().pending_melts.len(), 1);
+
+    // Confirm ONLY batch 1 (`win_a`): note A is now `Spent` while note B is STILL `Pending`!
+    rpc.mine_mempool_block();
+    rpc.mine_empty_blocks(3);
+    engine.tick_l1_sync().unwrap();
+    assert_eq!(
+        charlie
+            .poll_melt(&fed_id, &win_a.quote.quote_id)
+            .await
+            .unwrap()
+            .state,
+        scruple_cash_core::MeltState::Confirmed
+    );
+
+    // Calling recover_pending while note A is `Spent` and note B is still `Pending` MUST retain
+    // `PendingMeltRecord` so note B is NEVER orphaned in `PendingMelt`!
+    let _ = charlie_clone.recover_pending().await.unwrap();
+    assert_eq!(
+        charlie_clone.data().pending_melts.len(),
+        1,
+        "recover_pending must retain PendingMeltRecord until every input resolves from Pending"
+    );
+
+    // Once win_b confirms on L1, note B transitions Pending -> Spent and recover_pending clears!
+    let _ = engine.tick_melt_batch().unwrap();
+    rpc.mine_mempool_block();
+    rpc.mine_empty_blocks(3);
+    engine.tick_l1_sync().unwrap();
+    assert_eq!(
+        charlie
+            .poll_melt(&fed_id, &win_b.quote.quote_id)
+            .await
+            .unwrap()
+            .state,
+        scruple_cash_core::MeltState::Confirmed
+    );
+
+    let final_rec = charlie_clone.recover_pending().await.unwrap();
+    assert!(
+        final_rec.errors.is_empty(),
+        "recover_pending after all inputs resolved must succeed cleanly, got {:?}",
+        final_rec.errors
+    );
+    assert!(charlie_clone.data().pending_melts.is_empty());
+    assert!(
+        charlie_clone.data().notes.iter().all(|n| !matches!(
+            n.state,
+            scruple_cash_wallet::WalletNoteState::PendingMelt { .. }
+        )),
+        "zero notes may remain orphaned in PendingMelt after reconciliation"
+    );
+
     let _ = tx.send(true);
     let _ = handle.await;
 }

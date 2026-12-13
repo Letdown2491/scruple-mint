@@ -86,8 +86,9 @@ const ADDRESS_HISTORY_BATCH_CHUNK: usize = 32;
 const ADDRESS_HISTORY_PAGE_LIMIT: usize = 256;
 
 /// Maximum number of `<= max_mint_grains` quotes a single oversized L1 deposit may auto-split
-/// into atomically inside one `ConfirmDeposit` epoch (bounds `CommitQc` signature payload size).
-const MAX_DEPOSIT_SPLIT_CHUNKS: usize = 64;
+/// into atomically inside one `ConfirmDeposit` epoch (bounds `CommitQc` ML-DSA-65 signature
+/// payload well below the 2 MiB peer catch-up log budget).
+pub const MAX_DEPOSIT_SPLIT_CHUNKS: usize = 16;
 
 /// Configuration for initializing a `FederationEngine`.
 #[derive(Debug, Clone)]
@@ -221,6 +222,8 @@ pub struct L1SyncReport {
     pub l1_height: u64,
     pub deposits_seen_mempool: usize,
     pub deposits_paid: usize,
+    #[serde(default)]
+    pub deposits_exceeding_split_cap: usize,
     pub late_deposits_reopened: usize,
     pub deposits_expired: usize,
     pub deposits_double_spend_detected: usize,
@@ -2256,7 +2259,17 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
             // Handle additional confirmed deposits on already-Paid or already-Issued quotes (#4),
             // auto-splitting oversized deposits (> max_mint_grains) into <= max_mint_grains quotes.
             if matches!(q.state, MintQuoteState::Paid | MintQuoteState::Issued) {
-                if ready_amount >= self.config.limits.min_mint_grains
+                if ready_amount > self.max_confirmable_deposit_grains()
+                    && !ready_outpoints.is_empty()
+                {
+                    report.deposits_exceeding_split_cap += 1;
+                    eprintln!(
+                        "[scruple-mint] warning: top-up deposit on quote {} ({ready_amount} grains) exceeds auto-split cap ({} grains = {} x max_mint_grains); manual intervention required",
+                        q.quote_id,
+                        self.max_confirmable_deposit_grains(),
+                        MAX_DEPOSIT_SPLIT_CHUNKS
+                    );
+                } else if ready_amount >= self.config.limits.min_mint_grains
                     && ready_amount <= self.max_confirmable_deposit_grains()
                     && !ready_outpoints.is_empty()
                 {
@@ -2352,8 +2365,17 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
                     q.l1_txid = Some(txid);
                 }
                 q.confirmations = ready_min_confs.unwrap_or(needed);
+                let max_confirmable = self.max_confirmable_deposit_grains();
+                if ready_amount > max_confirmable && !ready_outpoints.is_empty() {
+                    report.deposits_exceeding_split_cap += 1;
+                    eprintln!(
+                        "[scruple-mint] warning: deposit on quote {} ({ready_amount} grains) exceeds auto-split cap ({max_confirmable} grains = {} x max_mint_grains); manual intervention required",
+                        q.quote_id,
+                        MAX_DEPOSIT_SPLIT_CHUNKS
+                    );
+                }
                 let within_bounds = ready_amount >= self.config.limits.min_mint_grains
-                    && ready_amount <= self.max_confirmable_deposit_grains();
+                    && ready_amount <= max_confirmable;
                 if within_bounds {
                     let was_expired = q.state == MintQuoteState::Expired;
                     let (primary_new_credit, supplementals) = plan_confirm_deposit_chunks(
@@ -2507,7 +2529,9 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
             }
             wtx.commit().map_err(|e| FedError::Storage(e.to_string()))?;
         }
-        {
+        // In distributed BFT mode, unpaid melt expiry runs deterministically inside `AdvanceClock`
+        // across all replicas; only run local melt expiry here in standalone single-process mode.
+        if !self.quorum.is_distributed_single_key() {
             let wtx = self.storage.begin_write()?;
             let expired_melts = FedStorage::expire_unpaid_melts_in_wtx(&wtx, now)?;
             if expired_melts > 0 {
@@ -5350,7 +5374,7 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
 
     /// Maximum total grains accepted in a single `ConfirmDeposit` observation before hitting the
     /// per-epoch auto-split chunk cap (`max_mint_grains * MAX_DEPOSIT_SPLIT_CHUNKS`).
-    fn max_confirmable_deposit_grains(&self) -> u64 {
+    pub fn max_confirmable_deposit_grains(&self) -> u64 {
         self.config
             .limits
             .max_mint_grains
@@ -5676,9 +5700,18 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
                     {
                         progress_updates.push((q.quote_id.clone(), l1_txid, confs));
                     }
-                    if out.len() < max_obs_effective
+                    let max_confirmable = self.max_confirmable_deposit_grains();
+                    if ready_amount > max_confirmable && !ready_outpoints.is_empty() {
+                        if update_progress {
+                            eprintln!(
+                                "[scruple-mint] warning: observed deposit on quote {} ({ready_amount} grains) exceeds auto-split cap ({max_confirmable} grains = {} x max_mint_grains); skipping observation",
+                                q.quote_id,
+                                MAX_DEPOSIT_SPLIT_CHUNKS
+                            );
+                        }
+                    } else if out.len() < max_obs_effective
                         && ready_amount >= self.config.limits.min_mint_grains
-                        && ready_amount <= self.max_confirmable_deposit_grains()
+                        && ready_amount <= max_confirmable
                         && !ready_outpoints.is_empty()
                     {
                         let mut obs = DepositObservation {
@@ -7000,12 +7033,14 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
                         q.state
                     )));
                 }
+                let max_confirmable = self.max_confirmable_deposit_grains();
                 if *confirmed_grains < self.config.limits.min_mint_grains
-                    || *confirmed_grains > self.max_confirmable_deposit_grains()
+                    || *confirmed_grains > max_confirmable
                 {
-                    return Err(FedError::InvalidRequest(
-                        "confirmed deposit amount out of bounds".into(),
-                    ));
+                    return Err(FedError::InvalidRequest(format!(
+                        "confirmed deposit amount {confirmed_grains} grains is outside allowed auto-split bounds [{}..={max_confirmable}]",
+                        self.config.limits.min_mint_grains
+                    )));
                 }
                 if !is_replay && credited_outpoints.is_empty() {
                     return Err(FedError::InvalidRequest(
@@ -9832,28 +9867,31 @@ fn derive_supplemental_quote_id_indexed(
     }
 }
 
-/// Deterministically split `total` grains into chunks each `<= max_mint_grains` (and `>= min_mint_grains`
-/// whenever mathematically possible), ensuring oversized single/aggregate L1 deposits never strand.
+/// Deterministically split `total` grains into `k = ceil(total / max_mint_grains)` chunks each
+/// `<= max_mint_grains` (and every chunk `>= min_mint_grains` whenever mathematically possible,
+/// i.e. whenever `k * min_mint_grains <= total`), ensuring oversized single/aggregate L1 deposits
+/// never strand.
 fn split_deposit_amount(total: u64, min_mint_grains: u64, max_mint_grains: u64) -> Vec<u64> {
     if total == 0 || max_mint_grains == 0 || total <= max_mint_grains {
         return vec![total];
     }
-    let mut chunks = Vec::new();
-    let mut remaining = total;
-    while remaining > max_mint_grains {
-        let after_full = remaining - max_mint_grains;
-        if after_full < min_mint_grains && remaining >= min_mint_grains.saturating_mul(2) {
-            let first = remaining / 2;
-            let second = remaining - first;
-            chunks.push(first);
-            chunks.push(second);
-            return chunks;
-        }
-        chunks.push(max_mint_grains);
-        remaining = after_full;
+    let k = total.div_ceil(max_mint_grains);
+    let rem = total % max_mint_grains;
+    if rem > 0
+        && rem < min_mint_grains
+        && (k as u128).saturating_mul(min_mint_grains as u128) <= total as u128
+    {
+        // Distribute evenly across all `k` chunks so every chunk lies in `[min_mint_grains, max_mint_grains]`.
+        let base = total / k;
+        let extra = total % k;
+        return (0..k)
+            .map(|i| if i < extra { base + 1 } else { base })
+            .collect();
     }
-    if remaining > 0 {
-        chunks.push(remaining);
+    let full_chunks = (total / max_mint_grains) as usize;
+    let mut chunks = vec![max_mint_grains; full_chunks];
+    if rem > 0 {
+        chunks.push(rem);
     }
     chunks
 }
@@ -17498,18 +17536,24 @@ mod tests {
 
     #[test]
     fn pentest_round2_distributed_expiry_and_oversized_deposit_auto_split() {
-        // 1. Unit tests for `split_deposit_amount`: exact, uneven, and dust-remainder balancing.
+        // 1. Unit tests for `split_deposit_amount`: exact, uneven, and even-distribution balancing
+        //    whenever a valid `[min, max]` partition exists.
         assert_eq!(split_deposit_amount(5_000, 1_000, 10_000), vec![5_000]);
         assert_eq!(split_deposit_amount(10_000, 1_000, 10_000), vec![10_000]);
         assert_eq!(
             split_deposit_amount(25_000, 1_000, 10_000),
             vec![10_000, 10_000, 5_000]
         );
-        // 20,500 with min=1,000, max=10,000 -> [10_000, 5_250, 5_250] (no <min remainder!)
+        // 20,500 with min=1,000, max=10,000 -> even distribution across 3 chunks (no <min remainder!)
         let balanced = split_deposit_amount(20_500, 1_000, 10_000);
         assert_eq!(balanced.iter().sum::<u64>(), 20_500);
         assert!(balanced.iter().all(|&c| (1_000..=10_000).contains(&c)));
-        assert_eq!(balanced, vec![10_000, 5_250, 5_250]);
+        assert_eq!(balanced, vec![6_834, 6_833, 6_833]);
+        // Tight bounds edge case: 15,500 with min=5,000, max=6,000 -> [5,167, 5,167, 5,166]
+        let tight = split_deposit_amount(15_500, 5_000, 6_000);
+        assert_eq!(tight.iter().sum::<u64>(), 15_500);
+        assert!(tight.iter().all(|&c| (5_000..=6_000).contains(&c)));
+        assert_eq!(tight, vec![5_167, 5_167, 5_166]);
 
         // 2. Build a 4-guardian distributed cluster (default max_mint_grains = 100B grains).
         let rpc = MockScrupleL1Rpc::new(Network::Devnet);
@@ -17679,6 +17723,45 @@ mod tests {
         assert_eq!(
             expected_total, big_deposit,
             "every single grain of oversized deposit must be credited"
+        );
+
+        // Verify secondary expiry indexes track active unpaid counts accurately across transitions.
+        for &i in &all {
+            assert_eq!(
+                nodes[i].storage.count_active_unpaid_deposits(ts).unwrap(),
+                0
+            );
+            assert_eq!(nodes[i].storage.count_active_unpaid_melts(ts).unwrap(), 0);
+        }
+
+        // Verify deposits exceeding `max_confirmable_deposit_grains()` are rejected with explicit bounds.
+        let over_cap = nodes[0].max_confirmable_deposit_grains() + 1;
+        let next_seq = nodes[0].bft_replica_state().unwrap().current_epoch_seq + 1;
+        let leader_gid = nodes[0].expected_leader(next_seq, 0);
+        let leader_node = nodes
+            .iter()
+            .find(|n| n.quorum.local_guardian_id() == Some(leader_gid))
+            .unwrap();
+        let over_prop = leader_node
+            .build_proposal(
+                0,
+                ts,
+                BftAction::ConfirmDeposit {
+                    quote_id: mq_big.quote_id.clone(),
+                    l1_txid: [0xEE; 32],
+                    confirmed_grains: over_cap,
+                    confirmations: 3,
+                    credited_outpoints: vec![([0xEE; 32], 0)],
+                    observations: vec![],
+                },
+            )
+            .unwrap();
+        let over_err = leader_node.handle_prepare(&over_prop).unwrap_err();
+        assert!(
+            over_err
+                .to_string()
+                .contains("outside allowed auto-split bounds"),
+            "expected explicit auto-split bounds error, got {over_err}"
         );
     }
 }
