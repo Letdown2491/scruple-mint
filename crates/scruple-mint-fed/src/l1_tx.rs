@@ -770,6 +770,103 @@ impl PartialTx {
         Ok(added)
     }
 
+    /// Merge verified partial SQIsign signatures from `other` into `self` for an identical
+    /// unsigned transaction and descriptor set. Rejects mismatched transactions or invalid
+    /// signatures and deduplicates by `(addr_hash, pubkey)`.
+    pub fn merge_signatures(&mut self, other: &PartialTx) -> FedResult<usize> {
+        self.validate()?;
+        other.validate()?;
+        if self.spent_inputs != other.spent_inputs
+            || self.outputs != other.outputs
+            || self.multisig_descriptors != other.multisig_descriptors
+        {
+            return Err(FedError::MultisigQr(
+                "cannot merge PartialTx signatures: unsigned transaction or descriptors differ"
+                    .into(),
+            ));
+        }
+        let sh = self.sighash()?;
+        let mut to_add: Vec<PartialSig> = Vec::new();
+        {
+            let desc_map = self.validate_and_index_descriptors()?;
+            for ps in &other.signatures {
+                let (ah, pk, sig) = decode_partial_sig(ps).ok_or_else(|| {
+                    FedError::MultisigQr(format!(
+                        "malformed partial signature for addr_hash {}",
+                        ps.addr_hash_hex
+                    ))
+                })?;
+                let desc = desc_map.get(&ah).ok_or_else(|| {
+                    FedError::MultisigQr(format!(
+                        "partial signature references unknown multisig addr_hash {}",
+                        hex::encode(ah)
+                    ))
+                })?;
+                if !desc.pubkeys.contains(&pk) {
+                    return Err(FedError::Quorum(format!(
+                        "partial signature pubkey {} is not a cosigner for {}",
+                        hex::encode(pk),
+                        hex::encode(ah)
+                    )));
+                }
+                verify_signature(&pk, &sh, &sig).map_err(|e| {
+                    FedError::Quorum(format!(
+                        "invalid SQIsign partial signature for {}: {e}",
+                        hex::encode(ah)
+                    ))
+                })?;
+                let ah_hex = hex::encode(ah);
+                let pk_hex = hex::encode(pk);
+                let already_present = self.signatures.iter().chain(to_add.iter()).any(|existing| {
+                    existing.addr_hash_hex.eq_ignore_ascii_case(&ah_hex)
+                        && existing.pubkey_hex.eq_ignore_ascii_case(&pk_hex)
+                });
+                if already_present {
+                    continue;
+                }
+                to_add.push(PartialSig {
+                    addr_hash_hex: ah_hex,
+                    pubkey_hex: pk_hex,
+                    sig_hex: hex::encode(sig),
+                });
+            }
+        }
+        let added = to_add.len();
+        self.signatures.extend(to_add);
+        Ok(added)
+    }
+
+    /// Report `(addr_hash, valid_sig_count, threshold)` for every spent `xsl2:` multisig address.
+    pub fn signature_progress(&self) -> FedResult<Vec<(Hash32, usize, u8)>> {
+        let desc_map = self.validate_and_index_descriptors()?;
+        let sh = self.sighash()?;
+        let mut required_v2: BTreeSet<Hash32> = BTreeSet::new();
+        for inp in &self.spent_inputs {
+            if inp.utxo.output.addr_version == ADDR_VERSION_MULTISIG_SQISIGN_L1 {
+                required_v2.insert(inp.utxo.output.addr_hash);
+            }
+        }
+        let decoded_sigs: Vec<(Hash32, [u8; PK_LEN], [u8; SIG_LEN])> = self
+            .signatures
+            .iter()
+            .filter_map(decode_partial_sig)
+            .collect();
+        let mut progress = Vec::with_capacity(required_v2.len());
+        for ah in required_v2 {
+            let desc = desc_map
+                .get(&ah)
+                .ok_or_else(|| FedError::MultisigQr("missing multisig descriptor".into()))?;
+            let mut valid = 0usize;
+            for pk in &desc.pubkeys {
+                if find_valid_sig(&decoded_sigs, &ah, pk, &sh).is_some() {
+                    valid += 1;
+                }
+            }
+            progress.push((ah, valid, desc.threshold));
+        }
+        Ok(progress)
+    }
+
     /// Finalize a `PartialTx` once at least `M` valid SQIsign signatures exist for every spent
     /// multisig address, producing a canonical Scruple L1 `Transaction`.
     pub fn finalize(&self) -> FedResult<Transaction> {

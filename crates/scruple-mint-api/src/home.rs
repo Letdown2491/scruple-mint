@@ -1635,6 +1635,7 @@ mod tests {
                 min_melt_grains: DUST_FLOOR,
                 max_melt_grains: 50_000_000_000,
                 max_stark_proof_bytes: MAX_STARK_PROOF_BYTES,
+                max_total_deposits_grains: None,
             },
             l1_policy: L1Policy {
                 standard_confirmations: 6,

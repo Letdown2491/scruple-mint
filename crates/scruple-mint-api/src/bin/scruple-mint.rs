@@ -1,6 +1,7 @@
 //! `scruple-mint` — SIP-0002 Post-Quantum Federated eCash Mint Gateway Daemon & Admin CLI.
 
 use std::fs;
+use std::io::{self, BufRead};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -10,22 +11,28 @@ use std::time::Duration;
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use tokio::net::TcpListener;
 use tokio::sync::watch;
+use zeroize::Zeroizing;
 
 use scruple_cash_core::{
     min_bft_threshold, validate_federation_quorum, CustodyMode, Hash32, Network,
 };
 use scruple_mint_api::{
     assemble_federation_dir, build_peer_router, build_router, build_router_with_peers,
-    init_federation_dir, init_guardian_dir, load_federation_auto, load_federation_engine,
-    serve_listener, spawn_background_tasks, spawn_distributed_background_tasks, ApiConfig,
-    ApiState, AssembleFederationParams, BackgroundTaskConfig, DistributedBftDriver,
-    InitFederationOutput, InitFederationParams, InitGuardianParams, IpCidr, PolicyOverrides,
-    DEFAULT_EXPLORER_BASE_URL, FEDERATION_CONFIG_FILE, STATE_DB_FILE,
+    combine_governance_bundles_dir, combine_refill_offline, export_distributed_cold_refill_dir,
+    finalize_and_broadcast_refill, init_federation_dir, init_guardian_dir, load_federation_auto,
+    load_federation_engine, load_federation_file_config, serve_listener,
+    sign_governance_action_dir, sign_refill_offline, spawn_background_tasks,
+    spawn_distributed_background_tasks, submit_governance_bundle_dir, ApiConfig, ApiState,
+    AssembleFederationParams, BackgroundTaskConfig, DistributedBftDriver, InitFederationOutput,
+    InitFederationParams, InitGuardianParams, IpCidr, PolicyOverrides,
+    DEFAULT_COLD_SIGN_MAX_SCAN_INDEX, DEFAULT_EXPLORER_BASE_URL, FEDERATION_CONFIG_FILE,
+    STATE_DB_FILE,
 };
 use scruple_mint_fed::{
-    FedStorage, FederationEngine, HttpScrupleL1Rpc, RpcCookieSource, ScrupleCashZkVerifier,
-    DEFAULT_BFT_LOG_MIN_KEEP_EPOCHS, DEFAULT_BFT_LOG_RETENTION_SECS, DEFAULT_COLD_HD_COUNT,
-    DEFAULT_HOT_HD_COUNT, DEFAULT_SWAP_IDEMPOTENCY_RETENTION_SECS,
+    FedStorage, FederationEngine, GovernanceActionSpec, GovernanceBundle, HttpScrupleL1Rpc,
+    RpcCookieSource, ScrupleCashZkVerifier, DEFAULT_BFT_LOG_MIN_KEEP_EPOCHS,
+    DEFAULT_BFT_LOG_RETENTION_SECS, DEFAULT_COLD_HD_COUNT, DEFAULT_HOT_HD_COUNT,
+    DEFAULT_SWAP_IDEMPOTENCY_RETENTION_SECS,
 };
 
 const DEFAULT_HOT_CAP_GRAINS: u64 = 50_000_000_000;
@@ -144,6 +151,12 @@ enum Commands {
         /// Number of pre-derived Cold Reserve deposit pubkey slots to generate.
         #[arg(long, default_value_t = 64)]
         cold_pool_size: u32,
+        /// Required L1 block confirmations before crediting deposits (defaults to 6 Mainnet/Testnet, 2 Devnet).
+        #[arg(long)]
+        standard_confirmations: Option<u64>,
+        /// Optional soft cap on total federation deposits / liabilities in grains (omit for unlimited).
+        #[arg(long)]
+        max_total_deposits: Option<u64>,
         /// Explicitly allow overwriting an existing federation.json / guardian_keys.json.
         #[arg(long, default_value_t = false)]
         force: bool,
@@ -182,21 +195,76 @@ enum Commands {
         /// Paths to all N guardians' GuardianPublicBundle JSON files.
         #[arg(long, num_args = 1.., required = true)]
         public_files: Vec<PathBuf>,
+        /// Required L1 block confirmations before crediting deposits (defaults to 6 Mainnet/Testnet, 2 Devnet).
+        #[arg(long)]
+        standard_confirmations: Option<u64>,
+        /// Optional soft cap on total federation deposits / liabilities in grains (omit for unlimited).
+        #[arg(long)]
+        max_total_deposits: Option<u64>,
         /// Explicitly allow overwriting an existing federation.json.
         #[arg(long, default_value_t = false)]
         force: bool,
     },
     /// Export an air-gapped Cold Reserve -> Hot Payout Pool refill PartialTx (JSON + xslms1:p: QR).
+    /// In distributed mode this is strictly read-only against federation.json + local L1 RPC so it
+    /// works while `serve` is running and never mutates local redb or next_batch_seq.
     ExportRefill {
         /// Amount in grains to transfer from Cold Reserve Vault into Hot Payout Pool.
         #[arg(long)]
         amount: u64,
-        /// Optional file path to write the full JSON export.
+        /// Optional file path to write the full ColdRefillExport JSON.
         #[arg(long)]
         out: Option<PathBuf>,
-        /// Skip calling tick_l1_sync before exporting (use cached vault UTXOs only).
+        /// Optional file path to write the raw PartialTx JSON directly.
+        #[arg(long)]
+        partial_out: Option<PathBuf>,
+        /// Skip calling tick_l1_sync before exporting in single-host mode (ignored in distributed mode).
         #[arg(long, default_value_t = false)]
         skip_sync: bool,
+    },
+    /// Offline air-gapped Cold Reserve refill signer using a guardian's 64-byte hex Cold master seed
+    /// (`cold_master_seed_once_hex` from `init-guardian`). Reads seed from --seed-file,
+    /// `SCRUPLE_COLD_SEED_HEX`, or stdin (never CLI argv).
+    SignRefill {
+        /// Input refill file (ColdRefillExport JSON, PartialTx JSON, or xslms1:p: QR file).
+        #[arg(long = "in")]
+        input: PathBuf,
+        /// Optional output path to write the updated PartialTx JSON (defaults to stdout).
+        #[arg(long)]
+        out: Option<PathBuf>,
+        /// Optional file containing the 64-byte Cold master seed hex (defaults to SCRUPLE_COLD_SEED_HEX or stdin).
+        #[arg(long)]
+        seed_file: Option<PathBuf>,
+        /// Optional path to federation.json for O(1) Cold derivation index lookup.
+        #[arg(long)]
+        federation: Option<PathBuf>,
+        /// Fallback Cold HD derivation scan limit if neither export indices nor federation.json cover an input.
+        #[arg(long, default_value_t = DEFAULT_COLD_SIGN_MAX_SCAN_INDEX)]
+        max_scan_index: u32,
+    },
+    /// Offline combiner merging partial SQIsign signatures from multiple guardian-signed refill files.
+    CombineRefill {
+        /// Paths to two or more signed refill PartialTx / ColdRefillExport files.
+        #[arg(long, num_args = 1.., required = true)]
+        inputs: Vec<PathBuf>,
+        /// Optional output path to write the merged PartialTx JSON (defaults to stdout).
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
+    /// Finalize a >= M-signed Cold -> Hot refill PartialTx and broadcast it via local Scruple L1 RPC.
+    BroadcastRefill {
+        /// Input refill file (PartialTx JSON, ColdRefillExport JSON, or xslms1:p: QR file) with >= M signatures.
+        #[arg(long = "in")]
+        input: PathBuf,
+        /// Verify and finalize without broadcasting to L1 RPC.
+        #[arg(long, default_value_t = false)]
+        dry_run: bool,
+    },
+    /// Out-of-band M-of-N ML-DSA-65 operator governance ceremony (sign -> combine -> submit) for
+    /// distributed BFT federations (never exports keys and never opens federation.redb).
+    Gov {
+        #[command(subcommand)]
+        action: GovCommand,
     },
     /// Start the HTTP/JSON guardian gateway server and background L1 sync / melt batch tasks.
     Serve {
@@ -273,6 +341,67 @@ enum Commands {
     },
 }
 
+#[derive(Debug, Subcommand)]
+enum GovCommand {
+    /// Step 1: sign a governance action with this server's local ML-DSA-65 key (no redb access).
+    Sign {
+        /// Operator-agreed unique nonce for this governance certificate (must match across all M signers).
+        #[arg(long)]
+        nonce: u64,
+        /// Maximum BFT epoch_seq at which this certificate may commit (must match across all M signers).
+        #[arg(long)]
+        max_epoch_seq: u64,
+        /// Optional output file path for this guardian's signed GovernanceBundle JSON (defaults to stdout).
+        #[arg(long)]
+        out: Option<PathBuf>,
+        #[command(subcommand)]
+        target: GovTarget,
+    },
+    /// Step 2: combine >= M guardian-signed GovernanceBundle files into one verified certificate (no keys needed).
+    Combine {
+        /// Paths to guardian-signed GovernanceBundle JSON files.
+        #[arg(long, num_args = 1.., required = true)]
+        inputs: Vec<PathBuf>,
+        /// Optional output file path for the combined GovernanceBundle JSON (defaults to stdout).
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
+    /// Step 3: submit a combined >= M-signed GovernanceBundle through the running guardian's BFT forward path.
+    Submit {
+        /// Path to the combined GovernanceBundle JSON file.
+        #[arg(long = "in")]
+        input: PathBuf,
+        /// Optional peer BFT URL override (defaults to this guardian's peer_url in federation.json).
+        #[arg(long)]
+        peer_url: Option<String>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum GovTarget {
+    /// Reset a tripped Isolated Hot Signer circuit breaker after operator investigation.
+    ResetCircuitBreaker,
+    /// Resume fast-confirmations after investigating a double-spend or L1 reorg pause.
+    ResetFastConfs,
+    /// Force immediate active Merkle tree rotation.
+    ForceRotateTree,
+    /// Prune a retired Merkle tree past its sunset_unix.
+    PruneTree {
+        /// Retired tree_id to prune.
+        #[arg(long)]
+        tree_id: u32,
+    },
+    /// Transition the federation into MIGRATING mode for guardian rotation.
+    EnterMigrating {
+        /// 64-hex successor federation_id.
+        #[arg(long)]
+        target_fed_id: String,
+        /// Migration grace deadline (Unix timestamp seconds; >= 90 days on Mainnet).
+        #[arg(long)]
+        deadline_unix: u64,
+    },
+}
+
 fn resolve_rpc_url(cli: &Cli, network: Network) -> String {
     cli.rpc_url
         .clone()
@@ -324,11 +453,40 @@ fn print_json<T: serde::Serialize>(val: &T) -> Result<(), String> {
     Ok(())
 }
 
+fn parse_hash32_hex(raw: &str, label: &str) -> Result<Hash32, String> {
+    let bytes = hex::decode(raw.trim()).map_err(|e| format!("invalid {label} hex: {e}"))?;
+    bytes
+        .try_into()
+        .map_err(|_| format!("{label} must be 32 bytes (64 hex chars)"))
+}
+
+fn read_cold_seed_hex(seed_file: Option<&PathBuf>) -> Result<Zeroizing<String>, String> {
+    if let Some(path) = seed_file {
+        let content = fs::read_to_string(path)
+            .map_err(|e| format!("failed to read --seed-file {}: {e}", path.display()))?;
+        return Ok(Zeroizing::new(content));
+    }
+    if let Ok(env_val) = std::env::var("SCRUPLE_COLD_SEED_HEX") {
+        if !env_val.trim().is_empty() {
+            return Ok(Zeroizing::new(env_val));
+        }
+    }
+    eprint!("Enter 64-byte Cold master seed hex (128 hex chars): ");
+    let mut line = String::new();
+    io::stdin()
+        .lock()
+        .read_line(&mut line)
+        .map_err(|e| format!("failed to read cold seed from stdin: {e}"))?;
+    Ok(Zeroizing::new(line))
+}
+
 fn init_federation_from_cli(
     cli: &Cli,
     network: Network,
     base_url: String,
     cold_pool_size: u32,
+    standard_confirmations: Option<u64>,
+    max_total_deposits_grains: Option<u64>,
     force: bool,
 ) -> Result<InitFederationOutput, String> {
     let (threshold, guardians_total) = resolve_quorum(cli.mode, cli.threshold, cli.guardians)?;
@@ -343,6 +501,8 @@ fn init_federation_from_cli(
             hot_pool_cap_grains: cli.hot_cap.unwrap_or(DEFAULT_HOT_CAP_GRAINS),
             hot_hourly_rate_limit_grains: cli.hourly_limit.unwrap_or(DEFAULT_HOURLY_LIMIT_GRAINS),
             hot_daily_rate_limit_grains: cli.daily_limit.unwrap_or(DEFAULT_DAILY_LIMIT_GRAINS),
+            standard_confirmations,
+            max_total_deposits_grains,
             cold_pool_size,
             force,
         },
@@ -363,7 +523,7 @@ fn load_local_mutable_engine(
         load_federation_auto(&cli.data_dir, rpc, Some(network), None).map_err(|e| e.to_string())?;
     if loaded.distributed {
         return Err(format!(
-            "{cmd_name} cannot mutate local redb directly in distributed BFT mode; execute BftAction::{bft_action} through guardian consensus"
+            "{cmd_name} cannot mutate local redb directly in distributed BFT mode; execute BftAction::{bft_action} via `scruple-mint gov sign`, `scruple-mint gov combine`, and `scruple-mint gov submit`"
         ));
     }
     Ok(loaded.engine)
@@ -388,13 +548,22 @@ async fn run(cli: Cli) -> Result<(), String> {
         Commands::InitFederation {
             public_url,
             cold_pool_size,
+            standard_confirmations,
+            max_total_deposits,
             force,
         } => {
             let base_url = public_url
                 .clone()
                 .unwrap_or_else(|| format!("http://{}", cli.bind));
-            let output =
-                init_federation_from_cli(&cli, network, base_url, *cold_pool_size, *force)?;
+            let output = init_federation_from_cli(
+                &cli,
+                network,
+                base_url,
+                *cold_pool_size,
+                *standard_confirmations,
+                *max_total_deposits,
+                *force,
+            )?;
             print_json(&output)?;
             eprintln!(
                 "NOTE: Back up cold_master_seeds_once_hex offline immediately; cold private seeds were NOT saved to {}.",
@@ -436,6 +605,8 @@ async fn run(cli: Cli) -> Result<(), String> {
         }
         Commands::AssembleFederation {
             public_files,
+            standard_confirmations,
+            max_total_deposits,
             force,
         } => {
             let n = u8::try_from(public_files.len())
@@ -462,34 +633,49 @@ async fn run(cli: Cli) -> Result<(), String> {
                     hot_daily_rate_limit_grains: cli
                         .daily_limit
                         .unwrap_or(DEFAULT_DAILY_LIMIT_GRAINS),
+                    standard_confirmations: *standard_confirmations,
+                    max_total_deposits_grains: *max_total_deposits,
                     force: *force,
                 },
             )
             .map_err(|e| e.to_string())?;
             print_json(&output)?;
             eprintln!(
-                "Verify federation_id {} out-of-band across all {} guardian operators before starting `scruple-mint serve`.",
-                output.federation_id, output.guardians_total
+                "Verify federation_id {} and policy_fingerprint {} out-of-band across all {} guardian operators before starting `scruple-mint serve`.",
+                output.federation_id, output.policy_fingerprint, output.guardians_total
             );
             Ok(())
         }
         Commands::ExportRefill {
             amount,
             out,
+            partial_out,
             skip_sync,
         } => {
             let rpc = HttpScrupleL1Rpc::with_cookie_source(rpc_url, rpc_cookie);
-            let engine = load_federation_engine(&cli.data_dir, rpc, Some(network), None)
-                .map_err(|e| e.to_string())?;
-            if !*skip_sync {
-                if let Err(e) = engine.tick_l1_sync() {
-                    eprintln!("warning: tick_l1_sync failed before export-refill: {e}");
+            let file_cfg = load_federation_file_config(&cli.data_dir).map_err(|e| e.to_string())?;
+            let export = if file_cfg.distributed {
+                // Strictly read-only in distributed mode: never opens federation.redb and never
+                // mutates local next_batch_seq or VAULT_UTXOS_TABLE outside BFT consensus.
+                export_distributed_cold_refill_dir(&cli.data_dir, &rpc, Some(network), *amount)
+                    .map_err(|e| e.to_string())?
+            } else {
+                let engine = load_federation_engine(&cli.data_dir, rpc, Some(network), None)
+                    .map_err(|e| e.to_string())?;
+                if !*skip_sync {
+                    if let Err(e) = engine.tick_l1_sync() {
+                        eprintln!("warning: tick_l1_sync failed before export-refill: {e}");
+                    }
                 }
-            }
-            let export = engine
-                .export_cold_refill(*amount)
-                .map_err(|e| e.to_string())?;
+                engine
+                    .export_cold_refill(*amount)
+                    .map_err(|e| e.to_string())?
+            };
             let json = serde_json::to_string_pretty(&export).map_err(|e| e.to_string())?;
+            if let Some(partial_path) = partial_out {
+                fs::write(partial_path, &export.partial_tx_json).map_err(|e| e.to_string())?;
+                eprintln!("wrote raw PartialTx JSON to {}", partial_path.display());
+            }
             if let Some(out_path) = out {
                 fs::write(out_path, &json).map_err(|e| e.to_string())?;
                 println!("wrote refill export to {}", out_path.display());
@@ -499,15 +685,186 @@ async fn run(cli: Cli) -> Result<(), String> {
             }
             Ok(())
         }
+        Commands::SignRefill {
+            input,
+            out,
+            seed_file,
+            federation,
+            max_scan_index,
+        } => {
+            let raw_input = fs::read_to_string(input)
+                .map_err(|e| format!("failed to read {}: {e}", input.display()))?;
+            let seed_hex = read_cold_seed_hex(seed_file.as_ref())?;
+            let default_fed_path = cli.data_dir.join(FEDERATION_CONFIG_FILE);
+            let fed_path = match federation {
+                Some(p) => Some(p.as_path()),
+                None if default_fed_path.exists() => Some(default_fed_path.as_path()),
+                None => None,
+            };
+            let signed = sign_refill_offline(&raw_input, &seed_hex, fed_path, *max_scan_index)
+                .map_err(|e| e.to_string())?;
+            let out_json =
+                serde_json::to_string_pretty(&signed.partial_tx).map_err(|e| e.to_string())?;
+            if let Some(out_path) = out {
+                fs::write(out_path, &out_json).map_err(|e| e.to_string())?;
+                eprintln!(
+                    "Signed Cold refill txid {} (+{} sig(s) across {} descriptor(s), ready={}) -> {}",
+                    signed.txid,
+                    signed.added_signatures,
+                    signed.matched_descriptors,
+                    signed.ready_to_finalize,
+                    out_path.display()
+                );
+                for p in &signed.progress {
+                    eprintln!(
+                        "  {}: {}/{} signatures",
+                        p.addr_hash_hex, p.signatures, p.threshold
+                    );
+                }
+            } else {
+                println!("{out_json}");
+            }
+            Ok(())
+        }
+        Commands::CombineRefill { inputs, out } => {
+            let mut raws = Vec::with_capacity(inputs.len());
+            for path in inputs {
+                raws.push(
+                    fs::read_to_string(path)
+                        .map_err(|e| format!("failed to read {}: {e}", path.display()))?,
+                );
+            }
+            let combined = combine_refill_offline(&raws).map_err(|e| e.to_string())?;
+            let out_json =
+                serde_json::to_string_pretty(&combined.partial_tx).map_err(|e| e.to_string())?;
+            if let Some(out_path) = out {
+                fs::write(out_path, &out_json).map_err(|e| e.to_string())?;
+                eprintln!(
+                    "Combined Cold refill txid {} ({} unique sig(s), ready={}) -> {}",
+                    combined.txid,
+                    combined.merged_signatures,
+                    combined.ready_to_finalize,
+                    out_path.display()
+                );
+                for p in &combined.progress {
+                    eprintln!(
+                        "  {}: {}/{} signatures",
+                        p.addr_hash_hex, p.signatures, p.threshold
+                    );
+                }
+            } else {
+                println!("{out_json}");
+            }
+            Ok(())
+        }
+        Commands::BroadcastRefill { input, dry_run } => {
+            let raw_input = fs::read_to_string(input)
+                .map_err(|e| format!("failed to read {}: {e}", input.display()))?;
+            let res = if *dry_run {
+                finalize_and_broadcast_refill::<HttpScrupleL1Rpc>(&raw_input, None)
+                    .map_err(|e| e.to_string())?
+            } else {
+                let rpc = HttpScrupleL1Rpc::with_cookie_source(rpc_url, rpc_cookie);
+                finalize_and_broadcast_refill(&raw_input, Some(&rpc)).map_err(|e| e.to_string())?
+            };
+            print_json(&res)
+        }
+        Commands::Gov { action } => match action {
+            GovCommand::Sign {
+                nonce,
+                max_epoch_seq,
+                out,
+                target,
+            } => {
+                let spec = match target {
+                    GovTarget::ResetCircuitBreaker => GovernanceActionSpec::ResetCircuitBreaker,
+                    GovTarget::ResetFastConfs => GovernanceActionSpec::ResetFastConfs,
+                    GovTarget::ForceRotateTree => GovernanceActionSpec::ForceRotateTree,
+                    GovTarget::PruneTree { tree_id } => {
+                        GovernanceActionSpec::PruneTree { tree_id: *tree_id }
+                    }
+                    GovTarget::EnterMigrating {
+                        target_fed_id,
+                        deadline_unix,
+                    } => GovernanceActionSpec::EnterMigrating {
+                        target_fed_id: parse_hash32_hex(target_fed_id, "target_fed_id")?,
+                        deadline_unix: *deadline_unix,
+                    },
+                };
+                let bundle =
+                    sign_governance_action_dir(&cli.data_dir, spec, *nonce, *max_epoch_seq)
+                        .map_err(|e| e.to_string())?;
+                let json = serde_json::to_string_pretty(&bundle).map_err(|e| e.to_string())?;
+                if let Some(out_path) = out {
+                    fs::write(out_path, &json).map_err(|e| e.to_string())?;
+                    eprintln!(
+                        "Signed {:?} (nonce={}, max_epoch_seq={}) -> {}",
+                        bundle.cert.action_kind,
+                        bundle.cert.nonce,
+                        bundle.cert.max_epoch_seq,
+                        out_path.display()
+                    );
+                } else {
+                    println!("{json}");
+                }
+                Ok(())
+            }
+            GovCommand::Combine { inputs, out } => {
+                let mut bundles = Vec::with_capacity(inputs.len());
+                for path in inputs {
+                    let raw = fs::read_to_string(path)
+                        .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
+                    let b: GovernanceBundle = serde_json::from_str(&raw).map_err(|e| {
+                        format!("invalid GovernanceBundle JSON in {}: {e}", path.display())
+                    })?;
+                    bundles.push(b);
+                }
+                let combined = combine_governance_bundles_dir(&cli.data_dir, &bundles)
+                    .map_err(|e| e.to_string())?;
+                let json = serde_json::to_string_pretty(&combined).map_err(|e| e.to_string())?;
+                if let Some(out_path) = out {
+                    fs::write(out_path, &json).map_err(|e| e.to_string())?;
+                    eprintln!(
+                        "Combined {} verified ML-DSA-65 signatures for {:?} (nonce={}, max_epoch_seq={}) -> {}",
+                        combined.cert.sigs.len(),
+                        combined.cert.action_kind,
+                        combined.cert.nonce,
+                        combined.cert.max_epoch_seq,
+                        out_path.display()
+                    );
+                } else {
+                    println!("{json}");
+                }
+                Ok(())
+            }
+            GovCommand::Submit { input, peer_url } => {
+                let raw = fs::read_to_string(input)
+                    .map_err(|e| format!("failed to read {}: {e}", input.display()))?;
+                let bundle: GovernanceBundle = serde_json::from_str(&raw).map_err(|e| {
+                    format!("invalid GovernanceBundle JSON in {}: {e}", input.display())
+                })?;
+                let outcome =
+                    submit_governance_bundle_dir(&cli.data_dir, bundle, peer_url.as_deref())
+                        .await
+                        .map_err(|e| e.to_string())?;
+                print_json(&outcome)
+            }
+        },
         Commands::Status => {
             let rpc = HttpScrupleL1Rpc::with_cookie_source(rpc_url, rpc_cookie);
             let engine = load_federation_engine(&cli.data_dir, rpc, Some(network), None)
                 .map_err(|e| e.to_string())?;
             let info = engine.info().map_err(|e| e.to_string())?;
             let solvency = engine.solvency_snapshot().map_err(|e| e.to_string())?;
+            let replica = engine.bft_replica_state().map_err(|e| e.to_string())?;
             let (epoch_rows, bft_log_rows, swap_idempotency_rows) =
                 engine.storage_table_counts().map_err(|e| e.to_string())?;
             print_json(&serde_json::json!({
+                "policy_fingerprint": hex::encode(engine.policy_fingerprint()),
+                "bft": {
+                    "current_epoch_seq": replica.current_epoch_seq,
+                    "current_view": replica.current_view,
+                },
                 "info": info,
                 "solvency": solvency,
                 "storage": {
@@ -588,11 +945,7 @@ async fn run(cli: Cli) -> Result<(), String> {
             target_fed_id,
             deadline_unix,
         } => {
-            let raw = hex::decode(target_fed_id.trim())
-                .map_err(|e| format!("invalid target_fed_id hex: {e}"))?;
-            let target: Hash32 = raw
-                .try_into()
-                .map_err(|_| "target_fed_id must be 32 bytes (64 hex chars)".to_string())?;
+            let target = parse_hash32_hex(target_fed_id, "target_fed_id")?;
             let engine = load_local_mutable_engine(
                 &cli,
                 network,
@@ -664,6 +1017,8 @@ async fn run(cli: Cli) -> Result<(), String> {
                     network,
                     format!("http://{}", cli.bind),
                     DEFAULT_COLD_HD_COUNT,
+                    None,
+                    None,
                     false,
                 )?;
             }
@@ -774,8 +1129,9 @@ async fn run(cli: Cli) -> Result<(), String> {
                 .map_err(|e| format!("failed to bind {}: {e}", cli.bind))?;
             let bound = listener.local_addr().map_err(|e| e.to_string())?;
             eprintln!(
-                "[scruple-mint] serving federation {} ({network}, {}) on http://{bound} (L1 RPC: {rpc_url})",
+                "[scruple-mint] serving federation {} (policy {}, {network}, {}) on http://{bound} (L1 RPC: {rpc_url})",
                 hex::encode(engine.federation_id()),
+                hex::encode(engine.policy_fingerprint()),
                 if loaded.distributed {
                     "distributed-bft"
                 } else {

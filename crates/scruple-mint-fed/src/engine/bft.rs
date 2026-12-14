@@ -2637,7 +2637,13 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
                 };
 
                 state.epoch_id += 1;
-                state.next_batch_seq = state.next_batch_seq.saturating_add(1);
+                let committed_seq = batch_id
+                    .strip_prefix("mb_")
+                    .and_then(|hex_seq| u64::from_str_radix(hex_seq, 16).ok());
+                state.next_batch_seq = match committed_seq {
+                    Some(s) => state.next_batch_seq.max(s.saturating_add(1)),
+                    None => state.next_batch_seq.saturating_add(1),
+                };
 
                 let mut total_payout = 0u64;
                 for qid in melt_quote_ids {

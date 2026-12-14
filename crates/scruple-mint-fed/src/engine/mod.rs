@@ -141,6 +141,7 @@ impl FederationConfig {
                 min_melt_grains: DUST_FLOOR,
                 max_melt_grains: 50_000_000_000,
                 max_stark_proof_bytes: MAX_STARK_PROOF_BYTES,
+                max_total_deposits_grains: None,
             },
             l1_policy: L1Policy {
                 standard_confirmations: net_params.default_standard_confirmations,
@@ -186,6 +187,14 @@ impl FederationConfig {
                 "max_mint_grains and max_melt_grains must be < 2^62 ({MAX_NOTE_AMOUNT_EXCLUSIVE})"
             )));
         }
+        if let Some(cap) = self.limits.max_total_deposits_grains {
+            if cap < self.limits.min_mint_grains {
+                return Err(FedError::InvalidRequest(format!(
+                    "max_total_deposits_grains ({cap}) must be >= min_mint_grains ({})",
+                    self.limits.min_mint_grains
+                )));
+            }
+        }
         if self.l1_policy.standard_confirmations == 0 {
             return Err(FedError::InvalidRequest(
                 "standard_confirmations must be >= 1".into(),
@@ -205,6 +214,101 @@ impl FederationConfig {
             ));
         }
         Ok(fed_id)
+    }
+
+    /// Compute a canonical 32-byte BLAKE3 fingerprint committing to all consensus-relevant policy
+    /// settings (confirmations, limits, deposit cap, fees, hot signer policy, and TTL/pruning
+    /// parameters) without altering `federation_id`.
+    ///
+    /// Operators compare `policy_fingerprint` out-of-band alongside `federation_id` during
+    /// `assemble-federation` and `status` to catch policy drift across guardians before launch.
+    pub fn policy_fingerprint(&self) -> Hash32 {
+        let mut h = blake3::Hasher::new();
+        h.update(b"scruple-ecash-policy-v1");
+        let net_tag: u8 = match self.network {
+            Network::Mainnet => 0x01,
+            Network::Testnet => 0x02,
+            Network::Devnet => 0x03,
+        };
+        let mode_tag: u8 = match self.custody_mode {
+            CustodyMode::SingleNodeDev => 0x01,
+            CustodyMode::FederatedXsl2Tiered => 0x02,
+        };
+        h.update(&[net_tag, self.suite_id, mode_tag, self.threshold]);
+
+        fn push_opt_u64(h: &mut blake3::Hasher, v: Option<u64>) {
+            match v {
+                Some(x) => {
+                    h.update(&[1u8]);
+                    h.update(&x.to_le_bytes());
+                }
+                None => {
+                    h.update(&[0u8]);
+                }
+            }
+        }
+
+        // FeePolicy
+        h.update(&self.fees.swap_fee_grains.to_le_bytes());
+        h.update(&self.fees.min_melt_fee_reserve_grains.to_le_bytes());
+
+        // MintLimits
+        h.update(&self.limits.min_mint_grains.to_le_bytes());
+        h.update(&self.limits.max_mint_grains.to_le_bytes());
+        h.update(&self.limits.min_melt_grains.to_le_bytes());
+        h.update(&self.limits.max_melt_grains.to_le_bytes());
+        h.update(&(self.limits.max_stark_proof_bytes as u64).to_le_bytes());
+        push_opt_u64(&mut h, self.limits.max_total_deposits_grains);
+
+        // L1Policy
+        h.update(&self.l1_policy.standard_confirmations.to_le_bytes());
+        push_opt_u64(&mut h, self.l1_policy.fast_confirmations);
+        h.update(&self.l1_policy.fast_mint_max_grains.to_le_bytes());
+        h.update(&self.l1_policy.melt_batch_interval_secs.to_le_bytes());
+        h.update(&self.l1_policy.melt_timeout_secs.to_le_bytes());
+        h.update(&self.l1_policy.late_deposit_monitor_secs.to_le_bytes());
+
+        // HotSignerPolicy
+        h.update(&self.hot_signer_policy.hot_pool_cap_grains.to_le_bytes());
+        h.update(
+            &self
+                .hot_signer_policy
+                .hot_refill_threshold_grains
+                .to_le_bytes(),
+        );
+        h.update(
+            &self
+                .hot_signer_policy
+                .hot_hourly_rate_limit_grains
+                .to_le_bytes(),
+        );
+        h.update(
+            &self
+                .hot_signer_policy
+                .hot_daily_rate_limit_grains
+                .to_le_bytes(),
+        );
+        h.update(
+            &self
+                .hot_signer_policy
+                .fee_rate_grains_per_byte
+                .to_le_bytes(),
+        );
+        h.update(&self.hot_signer_policy.min_tx_fee_grains.to_le_bytes());
+        h.update(&self.hot_signer_policy.max_rbf_fee_grains.to_le_bytes());
+
+        // Consensus-relevant tuning fields
+        h.update(&self.mint_quote_ttl_secs.to_le_bytes());
+        h.update(&self.melt_quote_ttl_secs.to_le_bytes());
+        h.update(&self.rbf_retry_interval_secs.to_le_bytes());
+        h.update(&self.rbf_fee_step_grains.to_le_bytes());
+        h.update(&self.tree_sunset_secs.to_le_bytes());
+        push_opt_u64(&mut h, self.max_tree_age_epochs);
+        h.update(&self.max_clock_step_secs.to_le_bytes());
+        h.update(&(self.max_active_unpaid_mint_quotes as u64).to_le_bytes());
+        h.update(&(self.max_active_unpaid_melt_quotes as u64).to_le_bytes());
+
+        *h.finalize().as_bytes()
     }
 }
 
@@ -435,6 +539,10 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
 
     pub fn federation_id(&self) -> Hash32 {
         self.federation_id
+    }
+
+    pub fn policy_fingerprint(&self) -> Hash32 {
+        self.config.policy_fingerprint()
     }
 
     pub fn network(&self) -> Network {

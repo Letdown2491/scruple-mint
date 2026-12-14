@@ -7052,3 +7052,452 @@ fn pentest_round2_distributed_expiry_and_oversized_deposit_auto_split() {
         "expected explicit auto-split bounds error, got {over_err}"
     );
 }
+
+#[test]
+fn deposit_cap_enforced_across_bft_and_allows_late_overpayments() {
+    let rpc = MockScrupleL1Rpc::new(Network::Devnet);
+    let nodes = build_distributed_cluster_with_cfg(
+        Network::Devnet,
+        3,
+        4,
+        rpc.clone(),
+        TestDigestStarkVerifier,
+        None,
+        |cfg| {
+            cfg.limits.max_mint_grains = 100_000;
+            cfg.limits.max_total_deposits_grains = Some(200_000);
+            cfg.hot_signer_policy.hot_pool_cap_grains = 500_000;
+            cfg.mint_quote_ttl_secs = 200;
+        },
+    );
+    let ts = nodes[0].load_state().unwrap().epoch_timestamp;
+    let all = [0, 1, 2, 3];
+
+    // 1. Quote 1 (100k) and Quote 2 (100k) succeed -> open unpaid = 200k == cap.
+    let act1 = nodes[0]
+        .build_create_mint_quote_action(&MintQuoteRequest {
+            amount_grains: 100_000,
+        })
+        .unwrap();
+    let (out1, _) = run_bft_round(&nodes, &all, 0, ts, act1);
+    let mq1 = match out1 {
+        BftActionOutcome::MintQuote(q) => q,
+        other => panic!("expected MintQuote, got {other:?}"),
+    };
+
+    let act2 = nodes[0]
+        .build_create_mint_quote_action(&MintQuoteRequest {
+            amount_grains: 100_000,
+        })
+        .unwrap();
+    let (out2, _) = run_bft_round(&nodes, &all, 0, ts, act2);
+    let mq2 = match out2 {
+        BftActionOutcome::MintQuote(q) => q,
+        other => panic!("expected MintQuote, got {other:?}"),
+    };
+
+    // 2. Quote 3 (even 5k = DUST_FLOOR) MUST be rejected because 200k + 5k > 200k.
+    let err3 = nodes[0]
+        .build_create_mint_quote_action(&MintQuoteRequest {
+            amount_grains: 5_000,
+        })
+        .unwrap_err();
+    assert!(
+        err3.to_string().contains("max_total_deposits_grains"),
+        "expected deposit cap error, got: {err3}"
+    );
+
+    // 3. Even a faulty leader bypassing build_create_mint_quote_action MUST be rejected by followers!
+    let next_seq = nodes[0].bft_replica_state().unwrap().current_epoch_seq + 1;
+    let leader_gid = nodes[0].expected_leader(next_seq, 0);
+    let leader_idx = nodes
+        .iter()
+        .position(|n| n.quorum.local_guardian_id() == Some(leader_gid))
+        .unwrap();
+    let next_hot_idx = nodes[leader_idx].load_state().unwrap().next_hot_index;
+    let next_hot_addr = {
+        let mut g = nodes[leader_idx].inner.lock().unwrap();
+        g.vault_keys
+            .derive_address(VaultTier::HotPayoutPool, next_hot_idx)
+            .unwrap()
+            .address
+    };
+    let bypass_prop = nodes[leader_idx]
+        .build_proposal(
+            0,
+            ts,
+            BftAction::CreateMintQuote {
+                quote_id: "mq_bypass_cap".into(),
+                deposit_index: next_hot_idx,
+                amount_grains: 5_000,
+                created_unix: ts,
+                expiry_unix: ts + 200,
+                monitor_until_unix: ts + 200 + DEFAULT_LATE_DEPOSIT_MONITOR_SECS,
+                is_hot_address: true,
+                address: next_hot_addr,
+            },
+        )
+        .unwrap();
+    for &i in &all {
+        let ferr = nodes[i].handle_prepare(&bypass_prop).unwrap_err();
+        assert!(
+            ferr.to_string().contains("max_total_deposits_grains"),
+            "guardian {i} must reject cap-bypassing CreateMintQuote, got: {ferr}"
+        );
+    }
+
+    // 4. Confirm Quote 1 (Paid, unissued = 100k) + Quote 2 (open unpaid = 100k) => still at 200k cap.
+    let (mq1_ver, mq1_ah) = parse_bech32m_for_network(&mq1.address, Network::Devnet).unwrap();
+    let (txid1, _) = rpc.credit_confirmed_outputs(vec![Output::new(mq1_ver, mq1_ah, 100_000)]);
+    rpc.mine_empty_blocks(5);
+    let mut obs1 = Vec::new();
+    for &i in &[0, 1, 2] {
+        obs1.extend(nodes[i].collect_local_deposit_observations().unwrap());
+    }
+    let _ = run_bft_round(
+        &nodes,
+        &all,
+        0,
+        ts,
+        BftAction::ConfirmDeposit {
+            quote_id: mq1.quote_id.clone(),
+            l1_txid: txid1,
+            confirmed_grains: 100_000,
+            confirmations: 6,
+            credited_outpoints: vec![(txid1, 0)],
+            observations: obs1,
+        },
+    );
+    assert!(nodes[0]
+        .build_create_mint_quote_action(&MintQuoteRequest {
+            amount_grains: 5_000,
+        })
+        .is_err());
+
+    // 5. Issue eCash for Quote 1 (outstanding eCash = 100k + open unpaid = 100k) => still at 200k cap.
+    let mint_req = MintRequest {
+        quote_id: mq1.quote_id.clone(),
+        tree_id: 0,
+        outputs: vec![MintOutputSpec {
+            amount: 100_000,
+            lock_hash: BEARER_LOCK_HASH,
+            note_id: compute_note_id(&[0x55; 32]),
+            recovery_hint: None,
+        }],
+    };
+    let _ = run_bft_round(&nodes, &all, 0, ts, BftAction::Mint { req: mint_req });
+    assert!(nodes[0]
+        .build_create_mint_quote_action(&MintQuoteRequest {
+            amount_grains: 5_000,
+        })
+        .is_err());
+
+    // 6. Expire Quote 2 via AdvanceClock -> total drops from 200k to 100k -> Quote 3 (100k) now succeeds!
+    let ts_after_exp = mq2.expiry_unix + 10;
+    let clock_seq = nodes[0].bft_replica_state().unwrap().current_epoch_seq + 1;
+    let samples: Vec<(u8, u64, Vec<u8>)> = [0, 1, 2]
+        .iter()
+        .map(|&i| {
+            nodes[i]
+                .sign_local_clock_sample_for_epoch(clock_seq, ts_after_exp)
+                .unwrap()
+        })
+        .collect();
+    let _ = run_bft_round(
+        &nodes,
+        &all,
+        0,
+        ts_after_exp,
+        BftAction::AdvanceClock {
+            epoch_timestamp: ts_after_exp,
+            samples,
+        },
+    );
+    let act3 = nodes[0]
+        .build_create_mint_quote_action(&MintQuoteRequest {
+            amount_grains: 100_000,
+        })
+        .unwrap();
+    let (out3, _) = run_bft_round(&nodes, &all, 0, ts_after_exp, act3);
+    let mq3 = match out3 {
+        BftActionOutcome::MintQuote(q) => q,
+        other => panic!("expected MintQuote, got {other:?}"),
+    };
+
+    // 7. Soft limit: a late payment on expired Quote 2 (50k) pushing total to 250k > 200k
+    //    MUST STILL be credited so arrived L1 coins are never stranded!
+    let (mq2_ver, mq2_ah) = parse_bech32m_for_network(&mq2.address, Network::Devnet).unwrap();
+    let (txid2, _) = rpc.credit_confirmed_outputs(vec![Output::new(mq2_ver, mq2_ah, 50_000)]);
+    rpc.mine_empty_blocks(5);
+    let mut obs2 = Vec::new();
+    for &i in &[0, 1, 2] {
+        obs2.extend(
+            nodes[i]
+                .collect_local_deposit_observations()
+                .unwrap()
+                .into_iter()
+                .filter(|o| o.quote_id == mq2.quote_id),
+        );
+    }
+    let _ = run_bft_round(
+        &nodes,
+        &all,
+        0,
+        ts_after_exp,
+        BftAction::ConfirmDeposit {
+            quote_id: mq2.quote_id.clone(),
+            l1_txid: txid2,
+            confirmed_grains: 50_000,
+            confirmations: 6,
+            credited_outpoints: vec![(txid2, 0)],
+            observations: obs2,
+        },
+    );
+    let reopened = nodes[0].get_mint_quote(&mq2.quote_id).unwrap();
+    assert_eq!(reopened.state, MintQuoteState::Paid);
+    assert_eq!(reopened.credited_grains, 50_000);
+    assert_eq!(
+        nodes[0].get_mint_quote(&mq3.quote_id).unwrap().state,
+        MintQuoteState::Unpaid
+    );
+}
+
+#[test]
+fn policy_fingerprint_tracks_policy_changes_without_changing_federation_id() {
+    let rpc = MockScrupleL1Rpc::new(Network::Mainnet);
+    let base_nodes = build_distributed_cluster_with_cfg(
+        Network::Mainnet,
+        3,
+        4,
+        rpc.clone(),
+        TestDigestStarkVerifier,
+        None,
+        |_| {},
+    );
+    let base_fed_id = base_nodes[0].federation_id();
+    let base_fp = base_nodes[0].policy_fingerprint();
+
+    // Changing standard_confirmations (6 -> 24) keeps federation_id identical, changes policy_fingerprint.
+    let conf_nodes = build_distributed_cluster_with_cfg(
+        Network::Mainnet,
+        3,
+        4,
+        rpc.clone(),
+        TestDigestStarkVerifier,
+        None,
+        |cfg| {
+            cfg.l1_policy.standard_confirmations = 24;
+        },
+    );
+    assert_eq!(conf_nodes[0].federation_id(), base_fed_id);
+    assert_ne!(conf_nodes[0].policy_fingerprint(), base_fp);
+
+    // Adding max_total_deposits_grains keeps federation_id identical, changes policy_fingerprint.
+    let cap_nodes = build_distributed_cluster_with_cfg(
+        Network::Mainnet,
+        3,
+        4,
+        rpc,
+        TestDigestStarkVerifier,
+        None,
+        |cfg| {
+            cfg.limits.max_total_deposits_grains = Some(50_000_000_000);
+        },
+    );
+    assert_eq!(cap_nodes[0].federation_id(), base_fed_id);
+    assert_ne!(cap_nodes[0].policy_fingerprint(), base_fp);
+    assert_ne!(
+        cap_nodes[0].policy_fingerprint(),
+        conf_nodes[0].policy_fingerprint()
+    );
+}
+
+#[test]
+fn propose_melt_batch_advances_next_batch_seq_past_committed_seq() {
+    let rpc = MockScrupleL1Rpc::new(Network::Devnet);
+    let nodes = build_distributed_cluster(
+        Network::Devnet,
+        3,
+        4,
+        rpc.clone(),
+        TestDigestStarkVerifier,
+        None,
+    );
+    let ts = nodes[0].load_state().unwrap().epoch_timestamp;
+    let all = [0, 1, 2, 3];
+
+    // Fund Hot Pool via normal deposit + mint so we have a spendable Hot UTXO + eCash note.
+    let mq_act = nodes[0]
+        .build_create_mint_quote_action(&MintQuoteRequest {
+            amount_grains: 500_000,
+        })
+        .unwrap();
+    let (mq_out, _) = run_bft_round(&nodes, &all, 0, ts, mq_act);
+    let mq = match mq_out {
+        BftActionOutcome::MintQuote(q) => q,
+        other => panic!("expected MintQuote, got {other:?}"),
+    };
+    let (mq_ver, mq_ah) = parse_bech32m_for_network(&mq.address, Network::Devnet).unwrap();
+    let (dep_txid, _) = rpc.credit_confirmed_outputs(vec![Output::new(mq_ver, mq_ah, 500_000)]);
+    rpc.mine_empty_blocks(5);
+    let mut obs = Vec::new();
+    for &i in &[0, 1, 2] {
+        obs.extend(nodes[i].collect_local_deposit_observations().unwrap());
+    }
+    let _ = run_bft_round(
+        &nodes,
+        &all,
+        0,
+        ts,
+        BftAction::ConfirmDeposit {
+            quote_id: mq.quote_id.clone(),
+            l1_txid: dep_txid,
+            confirmed_grains: 500_000,
+            confirmations: 6,
+            credited_outpoints: vec![(dep_txid, 0)],
+            observations: obs,
+        },
+    );
+    let secret = [0x77; 32];
+    let note = Note::new(
+        nodes[0].federation_id(),
+        0,
+        500_000,
+        BEARER_LOCK_HASH,
+        secret,
+    )
+    .unwrap();
+    let (mint_out, _) = run_bft_round(
+        &nodes,
+        &all,
+        0,
+        ts,
+        BftAction::Mint {
+            req: MintRequest {
+                quote_id: mq.quote_id.clone(),
+                tree_id: 0,
+                outputs: vec![MintOutputSpec {
+                    amount: 500_000,
+                    lock_hash: BEARER_LOCK_HASH,
+                    note_id: note.note_id(),
+                    recovery_hint: None,
+                }],
+            },
+        },
+    );
+    let mint_resp = match mint_out {
+        BftActionOutcome::MintResponse(m) => m,
+        other => panic!("expected MintResponse, got {other:?}"),
+    };
+
+    // Sync local vault UTXOs across all 4 guardians.
+    for n in &nodes {
+        n.sync_vault_utxos_from_l1().unwrap();
+    }
+
+    // Create a melt quote + submit melt.
+    let dest_addr = format_address_bech32m(Network::Devnet, 1, &[0x44; 32]);
+    let (dest_ver, dest_ah) = parse_bech32m_for_network(&dest_addr, Network::Devnet).unwrap();
+    let mq_melt_act = nodes[0]
+        .build_create_melt_quote_action(MeltQuoteRequest {
+            address: dest_addr.clone(),
+            amount_grains: 100_000,
+            speed: MeltSpeed::Batched,
+        })
+        .unwrap();
+    let (melt_q_out, _) = run_bft_round(&nodes, &all, 0, ts, mq_melt_act);
+    let melt_q = match melt_q_out {
+        BftActionOutcome::MeltQuote(q) => q,
+        other => panic!("expected MeltQuote, got {other:?}"),
+    };
+    let nf = note.nullifier().unwrap();
+    let change_cm = compute_commitment(
+        &nodes[0].federation_id(),
+        0,
+        500_000 - (100_000 + melt_q.fee_reserve_grains),
+        &BEARER_LOCK_HASH,
+        &compute_note_id(&[0x78; 32]),
+    )
+    .unwrap();
+    let melt_req_id = "req_melt_seq_test".to_string();
+    let bind_digest = compute_melt_bind_digest_with_refund(
+        &melt_req_id,
+        &melt_q.quote_id,
+        dest_ver,
+        &dest_ah,
+        100_000,
+        &[0u8; 32],
+        &[0u8; 32],
+        &[],
+        None,
+    );
+    let stmt = SwapMeltStatement {
+        federation_id: nodes[0].federation_id(),
+        in_tree_id: 0,
+        out_tree_id: 0,
+        anchor_root: mint_resp.new_root,
+        nullifiers: vec![nf],
+        out_commitments: vec![change_cm],
+        in_lock_hashes: vec![BEARER_LOCK_HASH],
+        melt_amount: 100_000 + melt_q.fee_reserve_grains,
+        fee: 0,
+        bind_digest,
+    };
+    let proof_b64 = BASE64_STD.encode(TestDigestStarkVerifier::make_test_proof(&stmt));
+    let _ = run_bft_round(
+        &nodes,
+        &all,
+        0,
+        ts,
+        BftAction::Melt {
+            req: MeltRequest {
+                request_id: melt_req_id,
+                quote_id: melt_q.quote_id.clone(),
+                in_tree_id: 0,
+                out_tree_id: 0,
+                anchor_root: mint_resp.new_root,
+                nullifiers: vec![nf],
+                out_commitments: vec![change_cm],
+                in_lock_hashes: vec![BEARER_LOCK_HASH],
+                fee: 0,
+                bind_digest,
+                stark_proof_b64: proof_b64,
+                lock_witnesses: vec![],
+                refund_note_id: None,
+                refund_lock_hash: None,
+                refund_recovery_hint: None,
+                recovery_hints: vec![],
+            },
+        },
+    );
+
+    // Simulate a guardian whose local `next_batch_seq` was bumped ahead (6 vs 1 on others):
+    {
+        let mut st = nodes[0].load_state().unwrap();
+        st.next_batch_seq = 6;
+        let wtx = nodes[0].storage.begin_write().unwrap();
+        FedStorage::write_fed_state(&wtx, &st).unwrap();
+        wtx.commit().unwrap();
+    }
+    let batch_act = nodes[0]
+        .build_melt_batch_proposal_action()
+        .unwrap()
+        .unwrap();
+    match &batch_act {
+        BftAction::ProposeMeltBatch { batch_id, .. } => {
+            assert_eq!(batch_id, "mb_0000000000000006");
+        }
+        other => panic!("expected ProposeMeltBatch, got {other:?}"),
+    }
+    let _ = run_bft_round(&nodes, &all, 0, ts, batch_act);
+
+    // Defense-in-depth: ALL 4 guardians MUST now have `next_batch_seq == 7`, preventing any
+    // duplicate `mb_0000000000000006` stall when another guardian leads next!
+    for (idx, n) in nodes.iter().enumerate() {
+        assert_eq!(
+            n.load_state().unwrap().next_batch_seq,
+            7,
+            "guardian {idx} must advance next_batch_seq past committed mb_0000000000000006"
+        );
+    }
+}
