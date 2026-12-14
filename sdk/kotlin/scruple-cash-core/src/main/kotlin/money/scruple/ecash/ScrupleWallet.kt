@@ -303,6 +303,33 @@ class ScrupleWallet private constructor(
         res
     }
 
+    /**
+     * Send an exact [amount] locked to [receiverPubkeyHex] with its note secret derived via
+     * SIP-0002 §3.7 `scruple-ecash-context-v1` from `(contextHashHex, noteIndex = 0, saltHex)`.
+     */
+    suspend fun sendP2pkWithContext(
+        amount: Grains,
+        receiverPubkeyHex: String,
+        contextHashHex: String,
+        saltHex: String,
+        locktimeOffsetSecs: Long? = null,
+        memo: String = "",
+        federationId: String? = null,
+    ): SendReceipt = mapFfiErrors {
+        val fedId = resolveFederationId(federationId)
+        val res = ffi.sendP2pkWithContext(
+            fedId,
+            amount.toULong(),
+            receiverPubkeyHex.trim(),
+            locktimeOffsetSecs?.toULong(),
+            memo,
+            contextHashHex.trim(),
+            saltHex.trim(),
+        ).toDomain()
+        refresh()
+        res
+    }
+
     /** Resume an interrupted write-ahead send by its `requestId`. */
     suspend fun resumePendingSend(requestId: String): SendReceipt = mapFfiErrors {
         val res = ffi.resumePendingSend(requestId).toDomain()

@@ -28,6 +28,8 @@ pub const DOMAIN_NULLIFIER: &[u8] = b"scruple-ecash-nf-v1";
 pub const DOMAIN_MERKLE_LEAF: &[u8] = b"scruple-ecash-mleaf-v1";
 pub const DOMAIN_MERKLE_NODE: &[u8] = b"scruple-ecash-mnode-v1";
 pub const DOMAIN_SECRET: &[u8] = b"scruple-ecash-secret-v1";
+/// Optional application-layer context-bound note secret derivation (SIP-0002 §3.7).
+pub const DOMAIN_CONTEXT: &[u8] = b"scruple-ecash-context-v1";
 pub const DOMAIN_HINT: &[u8] = b"scruple-ecash-hint-v1";
 pub const DOMAIN_P2PK: &[u8] = b"scruple-ecash-p2pk-v1";
 pub const DOMAIN_HTLC: &[u8] = b"scruple-ecash-htlc-v1";
@@ -45,11 +47,28 @@ pub const BIND_CONTEXT_SWAP: u8 = 0x01;
 /// Context byte for `bind_digest` on `POST /v1/melt/xsl`.
 pub const BIND_CONTEXT_MELT: u8 = 0x02;
 
+/// Raw BLAKE3-256 hash: `BLAKE3(data)`.
+pub fn blake3_hash(data: &[u8]) -> Hash32 {
+    *blake3::hash(data).as_bytes()
+}
+
 /// Domain-separated BLAKE3-256 hash: `BLAKE3(domain || data)`.
 pub fn blake3_domain(domain: &[u8], data: &[u8]) -> Hash32 {
     let mut hasher = blake3::Hasher::new();
     hasher.update(domain);
     hasher.update(data);
+    *hasher.finalize().as_bytes()
+}
+
+/// Derive a context-bound 32-byte note secret per SIP-0002 §3.7:
+///
+/// `secret = BLAKE3("scruple-ecash-context-v1" || context_hash_32 || u32_le(note_index) || salt_32)`
+pub fn compute_context_secret(context_hash: &Hash32, note_index: u32, salt: &Hash32) -> Hash32 {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(DOMAIN_CONTEXT);
+    hasher.update(context_hash);
+    hasher.update(&note_index.to_le_bytes());
+    hasher.update(salt);
     *hasher.finalize().as_bytes()
 }
 
@@ -866,5 +885,22 @@ mod tests {
         assert_eq!(got, blake3_domain(DOMAIN_EPOCH_ATTEST, &expected_buf));
         assert_eq!(DOMAIN_EPOCH_ATTEST, b"scruple-ecash-epoch-v1");
         assert_eq!(MLDSA65_BFT_CONTEXT, b"scruple-ecash-bft-v1");
+    }
+
+    #[test]
+    fn context_secret_matches_sip0002_section_3_7() {
+        let ctx = [0xAAu8; 32];
+        let salt = [0xBBu8; 32];
+        let s0 = compute_context_secret(&ctx, 0, &salt);
+        let s1 = compute_context_secret(&ctx, 1, &salt);
+        let mut expected = Vec::new();
+        expected.extend_from_slice(&ctx);
+        expected.extend_from_slice(&0u32.to_le_bytes());
+        expected.extend_from_slice(&salt);
+        assert_eq!(s0, blake3_domain(DOMAIN_CONTEXT, &expected));
+        assert_ne!(s0, s1);
+        assert_ne!(s0, compute_context_secret(&[0xCCu8; 32], 0, &salt));
+        assert_ne!(s0, compute_context_secret(&ctx, 0, &[0xDDu8; 32]));
+        assert_eq!(DOMAIN_CONTEXT, b"scruple-ecash-context-v1");
     }
 }

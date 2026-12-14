@@ -1294,6 +1294,20 @@ impl Wallet {
         memo: &str,
         lock_descriptor: Option<LockDescriptor>,
     ) -> WalletResult<SendResult> {
+        self.send_with_lock_and_secret(fed_id, amount_grains, memo, lock_descriptor, None)
+            .await
+    }
+
+    /// Send an exact `amount_grains` note with an optional conditional lock descriptor and an
+    /// optional caller-provided 32-byte note secret (e.g., SIP-0002 §3.7 `scruple-ecash-context-v1`).
+    pub async fn send_with_lock_and_secret(
+        &mut self,
+        fed_id: &Hash32,
+        amount_grains: u64,
+        memo: &str,
+        lock_descriptor: Option<LockDescriptor>,
+        secret_override: Option<Hash32>,
+    ) -> WalletResult<SendResult> {
         if amount_grains == 0 {
             return Err(WalletError::InvalidArgument(
                 "send amount must be >= 1 grain".into(),
@@ -1346,9 +1360,12 @@ impl Wallet {
             change_counter = Some(cc);
         }
 
-        // Recipient bearer/locked output note with fresh OS random 32-byte secret.
+        // Recipient bearer/locked output note with caller-provided or fresh OS random 32-byte secret.
         let mut recip_secret = Zeroizing::new([0u8; 32]);
-        OsRng.fill_bytes(recip_secret.as_mut());
+        match secret_override {
+            Some(s) => recip_secret.copy_from_slice(&s),
+            None => OsRng.fill_bytes(recip_secret.as_mut()),
+        }
         let recip_note_id = compute_note_id(&recip_secret);
         let recip_lock_hash = lock_descriptor
             .as_ref()

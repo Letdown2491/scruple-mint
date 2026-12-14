@@ -404,6 +404,8 @@ data class TokenNoteInfo(
     val leafIndex: Long,
     val amount: Grains,
     val lock: TokenLockInfo,
+    val commitmentHex: String = "",
+    val nullifierHex: String = "",
 )
 
 data class TokenInfo(
@@ -731,6 +733,8 @@ internal fun FfiTokenNoteInfo.toDomain() = TokenNoteInfo(
     leafIndex = leafIndex.toLong(),
     amount = Grains.of(amountGrains),
     lock = lock.toDomain(),
+    commitmentHex = commitmentHex,
+    nullifierHex = nullifierHex,
 )
 
 internal fun FfiTokenInfo.toDomain() = TokenInfo(
