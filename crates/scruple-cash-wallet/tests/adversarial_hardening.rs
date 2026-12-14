@@ -1602,6 +1602,8 @@ async fn distributed_four_server_single_key_bft_real_wallet_stark_failover_and_r
                 hot_pool_cap_grains: 50_000_000_000,
                 hot_hourly_rate_limit_grains: 5_000_000_000,
                 hot_daily_rate_limit_grains: 25_000_000_000,
+                standard_confirmations: None,
+                max_total_deposits_grains: None,
                 force: false,
             },
         )

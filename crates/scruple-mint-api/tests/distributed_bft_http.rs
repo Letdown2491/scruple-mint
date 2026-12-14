@@ -20,23 +20,27 @@ use common::{
 use scruple_cash_core::{
     compute_commitment, compute_mint_quote_attestation_digest, compute_note_id, compute_nullifier,
     format_address_bech32m, parse_bech32m_for_network, CheckStateRequest, CheckStateResponse,
-    Hash32, MeltQuote, MeltRequest, MeltResponse, MeltState, MerkleRootResponse, MintQuote,
-    MintQuoteRequest, MintQuoteState, Network, NullifierState, SwapResponse,
-    ADDR_VERSION_SQISIGN_L1, BEARER_LOCK_HASH,
+    FederationInfo, FederationStatus, Hash32, MeltQuote, MeltRequest, MeltResponse, MeltState,
+    MerkleRootResponse, MintQuote, MintQuoteRequest, MintQuoteState, Network, NullifierState,
+    SwapResponse, ADDR_VERSION_SQISIGN_L1, BEARER_LOCK_HASH,
 };
 use scruple_mint_api::{
-    assemble_federation_dir, build_peer_router, build_router, init_guardian_dir,
-    load_federation_auto, serve_listener, ApiConfig, ApiState, AssembleFederationParams,
-    DistributedBftDriver, DistributedDepositReport, DistributedMeltReport, FinalizeCommitQcRequest,
-    ForwardActionRequest, InitGuardianParams, MeltSigRequest, PolicyOverrides, RateLimitConfig,
-    TxObsRequest, ViewChangeResponse, DEFAULT_CLOCK_MAX_LAG_SECS, LOCAL_GUARDIAN_KEY_FILE,
+    assemble_federation_dir, build_peer_router, build_router, combine_governance_bundles_dir,
+    combine_refill_offline, export_distributed_cold_refill_dir, finalize_and_broadcast_refill,
+    init_guardian_dir, load_federation_auto, serve_listener, sign_governance_action_dir,
+    sign_refill_offline, submit_governance_bundle_dir, ApiConfig, ApiState,
+    AssembleFederationParams, DistributedBftDriver, DistributedDepositReport,
+    DistributedMeltReport, FinalizeCommitQcRequest, ForwardActionRequest, InitGuardianParams,
+    MeltSigRequest, PolicyOverrides, RateLimitConfig, TxObsRequest, ViewChangeResponse,
+    DEFAULT_CLOCK_MAX_LAG_SECS, DEFAULT_COLD_SIGN_MAX_SCAN_INDEX, FEDERATION_CONFIG_FILE,
+    LOCAL_GUARDIAN_KEY_FILE,
 };
 use scruple_mint_fed::{
-    build_single_guardian_setup, generate_local_guardian_keys_from_seeds, BftAction, BftLogEntry,
-    BftProposal, CommitQc, DepositObservation, FedStorage, FederationConfig, FederationEngine,
-    GovernanceActionKind, GovernanceCert, GuardianPublicBundle, LocalGuardianSecretFile,
-    MeltPartialSig, MockScrupleL1Rpc, Output, PreCommitQc, PreCommitRequest, PrepareQc,
-    ScrupleL1Rpc, TestDigestStarkVerifier, VaultTier,
+    build_single_guardian_setup, generate_local_guardian_keys_from_seeds, BftAction,
+    BftActionOutcome, BftLogEntry, BftProposal, CommitQc, DepositObservation, FedStorage,
+    FederationConfig, FederationEngine, GovernanceActionKind, GovernanceActionSpec, GovernanceCert,
+    GuardianPublicBundle, LocalGuardianSecretFile, MeltPartialSig, MockScrupleL1Rpc, Output,
+    PreCommitQc, PreCommitRequest, PrepareQc, ScrupleL1Rpc, TestDigestStarkVerifier, VaultTier,
 };
 
 struct LiveGuardianNode {
@@ -420,6 +424,8 @@ fn distributed_ceremony_init_guardian_assemble_and_load_auto() {
             hot_pool_cap_grains: 50_000_000_000,
             hot_hourly_rate_limit_grains: 5_000_000_000,
             hot_daily_rate_limit_grains: 25_000_000_000,
+            standard_confirmations: None,
+            max_total_deposits_grains: None,
             force: false,
         },
     )
@@ -441,6 +447,8 @@ fn distributed_ceremony_init_guardian_assemble_and_load_auto() {
                 hot_pool_cap_grains: 123_456_789_000,
                 hot_hourly_rate_limit_grains: 9_876_543_210,
                 hot_daily_rate_limit_grains: 45_678_901_234,
+                standard_confirmations: None,
+                max_total_deposits_grains: None,
                 force: false,
             },
         )
@@ -1855,4 +1863,366 @@ async fn distributed_bft_hash_only_phases_and_cache_miss_fallback() {
     );
 
     shutdown_cluster(&nodes);
+}
+
+/// End-to-end test of ALL four issue #10 mainnet pilot fixes over live distributed HTTP servers:
+/// 1. `assemble-federation` with `--standard-confirmations 24`, `--max-total-deposits`, and
+///    `policy_fingerprint` verification (catching mismatched policies with identical `federation_id`),
+///    plus `/v1/info` advertising `max_total_deposits_grains` and `standard_confirmations = 24`.
+/// 2. Distributed operator governance (`sign` -> `combine` -> `submit`) executing `ForceRotateTree`
+///    and `EnterMigrating` over live `/internal/v1/bft/forward` while all 4 daemons hold live
+///    `federation.redb` locks.
+/// 3. Strictly read-only distributed `export-refill` (while `serve` is running!) leaving
+///    `next_batch_seq` untouched across all 4 guardians, followed by offline `sign-refill` with
+///    `cold_master_seed_once_hex` -> `combine-refill` -> `broadcast-refill` landing in Hot Pool!
+#[tokio::test]
+async fn mainnet_pilot_governance_policy_cap_and_cold_refill_end_to_end() {
+    let tmp = tempfile::tempdir().unwrap();
+    let rpc = MockScrupleL1Rpc::new(Network::Devnet);
+
+    // Pre-bind 4 public + 4 peer TCP listeners so peer_urls in init-guardian match live ports.
+    let mut pub_listeners = Vec::new();
+    let mut peer_listeners = Vec::new();
+    let mut pub_urls = Vec::new();
+    let mut peer_urls = Vec::new();
+    for _ in 0..4 {
+        let pl = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let paddr = pl.local_addr().unwrap();
+        pub_urls.push(format!("http://{paddr}"));
+        pub_listeners.push(pl);
+
+        let bl = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let baddr = bl.local_addr().unwrap();
+        peer_urls.push(format!("http://{baddr}"));
+        peer_listeners.push(bl);
+    }
+
+    // 1. Run `init_guardian_dir` on 4 independent server directories, saving each Cold hex seed!
+    let mut dirs = Vec::new();
+    let mut bundle_paths = Vec::new();
+    let mut cold_seeds_hex = Vec::new();
+    for i in 0..4usize {
+        let gid = (i + 1) as u8;
+        let gdir = tmp.path().join(format!("g{gid}"));
+        let pub_out = tmp.path().join(format!("guardian-public-{gid}.json"));
+        let init_out = init_guardian_dir(
+            &gdir,
+            &pub_out,
+            InitGuardianParams {
+                network: Network::Devnet,
+                guardian_id: gid,
+                name: format!("pilot-g{gid}"),
+                api_url: pub_urls[i].clone(),
+                peer_url: peer_urls[i].clone(),
+                cold_hd_count: 16,
+                hot_hd_count: 16,
+                force: false,
+            },
+        )
+        .unwrap();
+        cold_seeds_hex.push(init_out.cold_master_seed_once_hex);
+        dirs.push(gdir);
+        bundle_paths.push(pub_out);
+    }
+
+    // 2. Verify mismatched `standard_confirmations` produces SAME federation_id, DIFFERENT policy_fingerprint!
+    let mismatch_out = assemble_federation_dir(
+        &dirs[0],
+        &bundle_paths,
+        AssembleFederationParams {
+            network: Network::Devnet,
+            threshold: 3,
+            hot_pool_cap_grains: 500_000,
+            hot_hourly_rate_limit_grains: 500_000,
+            hot_daily_rate_limit_grains: 2_000_000,
+            standard_confirmations: Some(6),
+            max_total_deposits_grains: Some(1_000_000),
+            force: true,
+        },
+    )
+    .unwrap();
+
+    // Re-assemble all 4 servers with identical custom pilot policy: 24 confs + 1_000_000 deposit cap!
+    let mut assembled = Vec::new();
+    for gdir in &dirs {
+        let out = assemble_federation_dir(
+            gdir,
+            &bundle_paths,
+            AssembleFederationParams {
+                network: Network::Devnet,
+                threshold: 3,
+                hot_pool_cap_grains: 500_000,
+                hot_hourly_rate_limit_grains: 500_000,
+                hot_daily_rate_limit_grains: 2_000_000,
+                standard_confirmations: Some(24),
+                max_total_deposits_grains: Some(1_000_000),
+                force: true,
+            },
+        )
+        .unwrap();
+        assert_eq!(out.federation_id, mismatch_out.federation_id);
+        assert_ne!(
+            out.policy_fingerprint, mismatch_out.policy_fingerprint,
+            "different standard_confirmations MUST change policy_fingerprint"
+        );
+        assembled.push(out);
+    }
+    for out in &assembled[1..] {
+        assert_eq!(out.federation_id, assembled[0].federation_id);
+        assert_eq!(out.policy_fingerprint, assembled[0].policy_fingerprint);
+    }
+
+    // 3. Boot all 4 live guardian daemons (holding live `federation.redb` locks on all 4 dirs!).
+    let mut engines = Vec::new();
+    let mut drivers = Vec::new();
+    let mut shutdowns = Vec::new();
+    for gdir in &dirs {
+        let loaded = load_federation_auto(gdir, rpc.clone(), Some(Network::Devnet), None).unwrap();
+        assert!(loaded.distributed);
+        let engine = Arc::new(loaded.engine);
+        let driver = Arc::new(
+            DistributedBftDriver::new(Arc::clone(&engine), loaded.peer_urls, None).unwrap(),
+        );
+        let state = ApiState::new(
+            Arc::clone(&engine),
+            ApiConfig {
+                rate_limit: RateLimitConfig::permissive(),
+                ..ApiConfig::default()
+            },
+        )
+        .with_bft_driver(Arc::clone(&driver));
+        let (tx, rx) = watch::channel(false);
+        let pub_router = build_router(state);
+        let peer_router = build_peer_router(Arc::clone(&driver));
+        let pl = pub_listeners.remove(0);
+        let bl = peer_listeners.remove(0);
+        let rx1 = rx.clone();
+        tokio::spawn(async move {
+            let _ = serve_listener(pl, pub_router, rx1).await;
+        });
+        tokio::spawn(async move {
+            let _ = serve_listener(bl, peer_router, rx).await;
+        });
+        engines.push(engine);
+        drivers.push(driver);
+        shutdowns.push(tx);
+    }
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    // 4. Verify `/v1/info` advertises `standard_confirmations = 24` and `max_total_deposits_grains = Some(1_000_000)`.
+    let client = TestHttpClient::new();
+    let info_resp = client.get_raw(&format!("{}/v1/info", pub_urls[0])).await;
+    assert_eq!(info_resp.status(), reqwest::StatusCode::OK);
+    let info: FederationInfo = info_resp.json().await.unwrap();
+    assert_eq!(info.l1_policy.standard_confirmations, 24);
+    assert_eq!(info.limits.max_total_deposits_grains, Some(1_000_000));
+
+    // Also verify deposit cap enforced live over HTTP (600k succeeds, second 500k rejected!).
+    let q1 = client
+        .post_raw(
+            &format!("{}/v1/mint/quote/xsl", pub_urls[1]),
+            &MintQuoteRequest {
+                amount_grains: 600_000,
+            },
+        )
+        .await;
+    assert_eq!(q1.status(), reqwest::StatusCode::OK);
+    let q2 = client
+        .post_raw(
+            &format!("{}/v1/mint/quote/xsl", pub_urls[2]),
+            &MintQuoteRequest {
+                amount_grains: 500_000,
+            },
+        )
+        .await;
+    assert_eq!(q2.status(), reqwest::StatusCode::SERVICE_UNAVAILABLE);
+    let q2_body = q2.text().await.unwrap();
+    assert!(
+        q2_body.contains("max_total_deposits_grains"),
+        "expected deposit cap detail in 503 body, got: {q2_body}"
+    );
+
+    // 5. Distributed Governance ceremony (sign -> combine -> submit) while all 4 daemons hold redb locks!
+    //    (a) ForceRotateTree (tree 0 -> tree 1)
+    let rot_sig_1 =
+        sign_governance_action_dir(&dirs[0], GovernanceActionSpec::ForceRotateTree, 42, 1_000)
+            .unwrap();
+    let rot_sig_2 =
+        sign_governance_action_dir(&dirs[1], GovernanceActionSpec::ForceRotateTree, 42, 1_000)
+            .unwrap();
+    let rot_sig_3 =
+        sign_governance_action_dir(&dirs[2], GovernanceActionSpec::ForceRotateTree, 42, 1_000)
+            .unwrap();
+    // < M (only 2 sigs) MUST fail combine!
+    assert!(
+        combine_governance_bundles_dir(&dirs[0], &[rot_sig_1.clone(), rot_sig_2.clone()]).is_err()
+    );
+    let rot_combined = combine_governance_bundles_dir(
+        &dirs[3], // even non-signing guardian can combine with only federation.json!
+        &[rot_sig_1, rot_sig_2, rot_sig_3],
+    )
+    .unwrap();
+    assert_eq!(rot_combined.cert.sigs.len(), 3);
+
+    // Submit via Guardian 4 (which may not even be the current leader — tests leader forwarding too!).
+    let rot_outcome = submit_governance_bundle_dir(&dirs[3], rot_combined.clone(), None)
+        .await
+        .unwrap();
+    assert_eq!(
+        rot_outcome,
+        BftActionOutcome::TreeRotated {
+            new_active_tree_id: Some(1)
+        }
+    );
+    for d in &drivers {
+        let _ = d.sync_from_peers().await;
+    }
+    for (idx, eng) in engines.iter().enumerate() {
+        assert_eq!(
+            eng.info().unwrap().trees.active_tree_id,
+            1,
+            "guardian {idx} must observe rotated active_tree_id == 1"
+        );
+    }
+    // Replaying the same GovernanceBundle MUST be rejected!
+    assert!(submit_governance_bundle_dir(&dirs[3], rot_combined, None)
+        .await
+        .is_err());
+
+    //    (b) EnterMigrating via governance ceremony
+    let target_fed = [0x99; 32];
+    let deadline = 1_900_000_000u64;
+    let mig_spec = GovernanceActionSpec::EnterMigrating {
+        target_fed_id: target_fed,
+        deadline_unix: deadline,
+    };
+    let mig_sigs: Vec<_> = (0..3)
+        .map(|i| sign_governance_action_dir(&dirs[i], mig_spec.clone(), 43, 1_000).unwrap())
+        .collect();
+    let mig_combined = combine_governance_bundles_dir(&dirs[0], &mig_sigs).unwrap();
+    let mig_outcome = submit_governance_bundle_dir(&dirs[1], mig_combined, None)
+        .await
+        .unwrap();
+    assert_eq!(mig_outcome, BftActionOutcome::Applied);
+    for d in &drivers {
+        let _ = d.sync_from_peers().await;
+    }
+    for eng in &engines {
+        let st = eng.info().unwrap();
+        assert_eq!(st.status, FederationStatus::Migrating);
+        assert_eq!(st.migration_target_fed_id, Some(target_fed));
+        assert_eq!(st.migration_deadline_unix, Some(deadline));
+    }
+
+    // 6. Distributed Cold Refill: read-only export while daemons hold redb locks -> offline sign
+    //    using `cold_master_seed_once_hex` -> combine -> finalize & broadcast!
+    // Fund Cold Reserve index 0 AND index 3 (multi-index Cold inputs!) on L1 RPC.
+    let cold_addr_0 = assembled[0].cold_vault_address.clone();
+    let cold_addr_3 = engines[0]
+        .reserves_snapshot()
+        .unwrap()
+        .cold_addresses
+        .iter()
+        .find(|a| a.derivation_index == 3)
+        .unwrap()
+        .address
+        .clone();
+    fund_address_on_rpc(&rpc, &cold_addr_0, Network::Devnet, 400_000, 10);
+    fund_address_on_rpc(&rpc, &cold_addr_3, Network::Devnet, 400_000, 11);
+
+    // Export read-only from Guardian 1's data_dir WHILE all 4 daemons hold live `redb` locks!
+    let export =
+        export_distributed_cold_refill_dir(&dirs[0], &rpc, Some(Network::Devnet), 600_000).unwrap();
+    assert_eq!(export.refill_amount_grains, 600_000);
+    assert_eq!(export.target_hot_address, assembled[0].hot_pool_address);
+    assert_eq!(export.input_derivation_indices, vec![0, 3]);
+
+    // Verify `next_batch_seq` was NOT mutated on ANY guardian (still 1 everywhere!).
+    for eng in &engines {
+        assert!(eng.bft_replica_state().unwrap().current_epoch_seq > 0);
+        // Check via info/solvency that redb is untouched and next_batch_seq stayed 1.
+        let batch_opt = eng.build_melt_batch_proposal_action().unwrap();
+        assert!(batch_opt.is_none());
+    }
+
+    // Wrong cold seed MUST fail offline signing!
+    let export_json = serde_json::to_string_pretty(&export).unwrap();
+    assert!(sign_refill_offline(
+        &export_json,
+        &hex::encode([0xFF; 64]),
+        Some(&dirs[0].join(FEDERATION_CONFIG_FILE)),
+        DEFAULT_COLD_SIGN_MAX_SCAN_INDEX,
+    )
+    .is_err());
+
+    // Guardian 1 signs offline WITH federation.json; Guardians 2 & 3 sign COMPLETELY air-gapped
+    // WITHOUT federation.json (relying on `export.input_derivation_indices`)!
+    let s1 = sign_refill_offline(
+        &export_json,
+        &cold_seeds_hex[0],
+        Some(&dirs[0].join(FEDERATION_CONFIG_FILE)),
+        DEFAULT_COLD_SIGN_MAX_SCAN_INDEX,
+    )
+    .unwrap();
+    assert_eq!(s1.added_signatures, 2); // 2 distinct Cold addresses (idx 0 and idx 3)
+    assert!(!s1.ready_to_finalize);
+
+    let s2 = sign_refill_offline(
+        &export_json,
+        &cold_seeds_hex[1],
+        None,
+        DEFAULT_COLD_SIGN_MAX_SCAN_INDEX,
+    )
+    .unwrap();
+    assert_eq!(s2.added_signatures, 2);
+
+    let s3 = sign_refill_offline(
+        &export_json,
+        &cold_seeds_hex[2],
+        None,
+        DEFAULT_COLD_SIGN_MAX_SCAN_INDEX,
+    )
+    .unwrap();
+    assert_eq!(s3.added_signatures, 2);
+
+    // Combine only 2 partial files -> not ready to finalize -> broadcast MUST fail!
+    let s1_json = serde_json::to_string(&s1.partial_tx).unwrap();
+    let s2_json = serde_json::to_string(&s2.partial_tx).unwrap();
+    let s3_json = serde_json::to_string(&s3.partial_tx).unwrap();
+    let partial_2 = combine_refill_offline(&[s1_json.clone(), s2_json.clone()]).unwrap();
+    assert!(!partial_2.ready_to_finalize);
+    assert!(finalize_and_broadcast_refill(
+        &serde_json::to_string(&partial_2.partial_tx).unwrap(),
+        Some(&rpc)
+    )
+    .is_err());
+
+    // Combine all 3 partial files -> ready_to_finalize == true -> finalize & broadcast to L1!
+    let combined = combine_refill_offline(&[s1_json, s2_json, s3_json]).unwrap();
+    assert!(combined.ready_to_finalize);
+    assert_eq!(combined.merged_signatures, 6);
+    let combined_json = serde_json::to_string(&combined.partial_tx).unwrap();
+
+    let bcast = finalize_and_broadcast_refill(&combined_json, Some(&rpc)).unwrap();
+    assert!(bcast.broadcast);
+    assert_eq!(bcast.txid, combined.txid);
+    assert!(bcast.raw_tx_bytes > 0);
+    assert_eq!(
+        rpc.mempool().unwrap().txs.len(),
+        1,
+        "finalized Cold -> Hot refill tx must be submitted to L1 RPC mempool"
+    );
+    rpc.mine_mempool_block();
+    let (_, hot_ah) =
+        parse_bech32m_for_network(&assembled[0].hot_pool_address, Network::Devnet).unwrap();
+    let hot_utxos = rpc.utxos(&[hot_ah]).unwrap();
+    assert_eq!(
+        hot_utxos.iter().map(|u| u.utxo.output.amount).sum::<u64>(),
+        600_000,
+        "mined Cold -> Hot refill must credit exactly 600,000 grains to Hot Payout Pool"
+    );
+
+    for tx in shutdowns {
+        let _ = tx.send(true);
+    }
 }

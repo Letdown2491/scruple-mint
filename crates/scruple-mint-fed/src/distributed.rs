@@ -7,7 +7,7 @@
 //! [`CommitQc`]) carrying BOTH commit votes and `$M$-of-$N$` [`EpochAttestation`] ML-DSA-65
 //! signatures over the resulting Merkle root.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 use base64::engine::general_purpose::STANDARD as BASE64_STD;
@@ -16,9 +16,9 @@ use serde::de::{self, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use scruple_cash_core::{
-    blake3_domain, compute_mint_quote_attestation_digest, GuardianSignature, Hash32, MeltQuote,
-    MeltQuoteRequest, MeltRequest, MeltResponse, MintQuote, MintRequest, MintResponse, SwapRequest,
-    SwapResponse, SIG_LEN,
+    blake3_domain, compute_mint_quote_attestation_digest, serde_hex::hex32, GuardianSignature,
+    Hash32, MeltQuote, MeltQuoteRequest, MeltRequest, MeltResponse, MintQuote, MintRequest,
+    MintResponse, SwapRequest, SwapResponse, SIG_LEN,
 };
 
 use crate::bft::{EpochAttestation, GuardianBftKeypair, GuardianQuorum};
@@ -562,6 +562,222 @@ impl GovernanceCert {
             )));
         }
         Ok(())
+    }
+}
+
+/// Concrete operator-initiated governance action parameters bundled alongside a [`GovernanceCert`]
+/// for the offline sign -> combine -> submit distributed CLI workflow.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum GovernanceActionSpec {
+    ResetCircuitBreaker,
+    ResetFastConfs,
+    ForceRotateTree,
+    PruneTree {
+        tree_id: u32,
+    },
+    EnterMigrating {
+        #[serde(with = "hex32")]
+        target_fed_id: Hash32,
+        deadline_unix: u64,
+    },
+}
+
+impl GovernanceActionSpec {
+    pub fn action_kind(&self) -> GovernanceActionKind {
+        match self {
+            Self::ResetCircuitBreaker => GovernanceActionKind::ResetCircuitBreaker,
+            Self::ResetFastConfs => GovernanceActionKind::ResetFastConfs,
+            Self::ForceRotateTree => GovernanceActionKind::ForceRotateTree,
+            Self::PruneTree { .. } => GovernanceActionKind::PruneTree,
+            Self::EnterMigrating { .. } => GovernanceActionKind::EnterMigrating,
+        }
+    }
+
+    pub fn payload_hash(&self) -> Hash32 {
+        match self {
+            Self::ResetCircuitBreaker => GovernanceCert::payload_hash_reset_circuit_breaker(),
+            Self::ResetFastConfs => GovernanceCert::payload_hash_reset_fast_confs(),
+            Self::ForceRotateTree => GovernanceCert::payload_hash_force_rotate_tree(),
+            Self::PruneTree { tree_id } => GovernanceCert::payload_hash_prune_tree(*tree_id),
+            Self::EnterMigrating {
+                target_fed_id,
+                deadline_unix,
+            } => GovernanceCert::payload_hash_enter_migrating(target_fed_id, *deadline_unix),
+        }
+    }
+
+    pub fn into_bft_action(self, gov_cert: GovernanceCert) -> BftAction {
+        match self {
+            Self::ResetCircuitBreaker => BftAction::ResetCircuitBreaker { gov_cert },
+            Self::ResetFastConfs => BftAction::ResetFastConfs { gov_cert },
+            Self::ForceRotateTree => BftAction::RotateTree {
+                force: true,
+                gov_cert: Some(gov_cert),
+            },
+            Self::PruneTree { tree_id } => BftAction::PruneTree { tree_id, gov_cert },
+            Self::EnterMigrating {
+                target_fed_id,
+                deadline_unix,
+            } => BftAction::EnterMigrating {
+                target_fed_id,
+                deadline_unix,
+                gov_cert,
+            },
+        }
+    }
+}
+
+/// Shareable JSON envelope carrying a [`GovernanceActionSpec`] and its partial or combined
+/// `M`-of-`N` ML-DSA-65 [`GovernanceCert`] across operators without ever exporting private keys.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GovernanceBundle {
+    pub action: GovernanceActionSpec,
+    pub cert: GovernanceCert,
+}
+
+impl GovernanceBundle {
+    /// Produce a single guardian's signed [`GovernanceBundle`] using ONLY that guardian's local
+    /// ML-DSA-65 keypair.
+    pub fn sign_local(
+        federation_id: Hash32,
+        action: GovernanceActionSpec,
+        nonce: u64,
+        max_epoch_seq: u64,
+        keypair: &GuardianBftKeypair,
+    ) -> FedResult<Self> {
+        if max_epoch_seq == 0 {
+            return Err(FedError::InvalidRequest(
+                "max_epoch_seq must be >= 1".into(),
+            ));
+        }
+        let cert = GovernanceCert::sign_with_keypairs(
+            federation_id,
+            action.action_kind(),
+            action.payload_hash(),
+            nonce,
+            max_epoch_seq,
+            &[keypair],
+        )?;
+        Ok(Self { action, cert })
+    }
+
+    /// Verify internal consistency of `self.action` and `self.cert` metadata (excluding sig count).
+    pub fn validate_metadata(&self, expected_fed_id: &Hash32) -> FedResult<()> {
+        if &self.cert.federation_id != expected_fed_id {
+            return Err(FedError::PolicyViolation(
+                "GovernanceBundle federation_id mismatch".into(),
+            ));
+        }
+        if self.cert.action_kind != self.action.action_kind() {
+            return Err(FedError::PolicyViolation(format!(
+                "GovernanceBundle cert action_kind {:?} != action {:?}",
+                self.cert.action_kind,
+                self.action.action_kind()
+            )));
+        }
+        if self.cert.payload_hash != self.action.payload_hash() {
+            return Err(FedError::PolicyViolation(
+                "GovernanceBundle cert payload_hash does not match action parameters".into(),
+            ));
+        }
+        if self.cert.max_epoch_seq == 0 {
+            return Err(FedError::PolicyViolation(
+                "GovernanceBundle max_epoch_seq must be >= 1".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Merge `>= M` guardian-signed [`GovernanceBundle`] files into a single verified quorum bundle.
+    pub fn combine(
+        quorum: &GuardianQuorum,
+        expected_fed_id: &Hash32,
+        bundles: &[GovernanceBundle],
+    ) -> FedResult<Self> {
+        let first = bundles.first().ok_or_else(|| {
+            FedError::InvalidRequest("at least one governance signature bundle is required".into())
+        })?;
+        first.validate_metadata(expected_fed_id)?;
+        let digest = first.cert.digest();
+        let mut merged_sigs: BTreeMap<u8, Vec<u8>> = BTreeMap::new();
+
+        for (idx, b) in bundles.iter().enumerate() {
+            b.validate_metadata(expected_fed_id)?;
+            if b.action != first.action
+                || b.cert.nonce != first.cert.nonce
+                || b.cert.max_epoch_seq != first.cert.max_epoch_seq
+            {
+                return Err(FedError::PolicyViolation(format!(
+                    "governance bundle #{idx} does not match bundle #0 (action, nonce, or max_epoch_seq differs)"
+                )));
+            }
+            for gs in &b.cert.sigs {
+                quorum
+                    .verify_single_sig(gs.guardian_id, &digest, &gs.sig)
+                    .map_err(|e| {
+                        FedError::Quorum(format!(
+                            "invalid ML-DSA-65 governance signature from guardian {} in bundle #{idx}: {e}",
+                            gs.guardian_id
+                        ))
+                    })?;
+                merged_sigs
+                    .entry(gs.guardian_id)
+                    .or_insert_with(|| gs.sig.clone());
+            }
+        }
+
+        if merged_sigs.len() < quorum.threshold as usize {
+            return Err(FedError::Quorum(format!(
+                "combined GovernanceCert has {} valid distinct guardian signature(s), need >= {}",
+                merged_sigs.len(),
+                quorum.threshold
+            )));
+        }
+        let sigs: Vec<GovernanceSig> = merged_sigs
+            .into_iter()
+            .map(|(guardian_id, sig)| GovernanceSig { guardian_id, sig })
+            .collect();
+        let combined = Self {
+            action: first.action.clone(),
+            cert: GovernanceCert {
+                federation_id: first.cert.federation_id,
+                action_kind: first.cert.action_kind,
+                payload_hash: first.cert.payload_hash,
+                nonce: first.cert.nonce,
+                max_epoch_seq: first.cert.max_epoch_seq,
+                sigs,
+            },
+        };
+        combined.cert.verify(
+            quorum,
+            expected_fed_id,
+            combined.action.action_kind(),
+            &combined.action.payload_hash(),
+            1,
+        )?;
+        Ok(combined)
+    }
+
+    /// Verify that this bundle carries a valid quorum certificate and matches `expected_fed_id`.
+    pub fn verify_quorum(
+        &self,
+        quorum: &GuardianQuorum,
+        expected_fed_id: &Hash32,
+        min_epoch_seq: u64,
+    ) -> FedResult<()> {
+        self.validate_metadata(expected_fed_id)?;
+        self.cert.verify(
+            quorum,
+            expected_fed_id,
+            self.action.action_kind(),
+            &self.action.payload_hash(),
+            min_epoch_seq,
+        )
+    }
+
+    pub fn into_bft_action(self) -> BftAction {
+        self.action.into_bft_action(self.cert)
     }
 }
 

@@ -88,7 +88,7 @@ Agree out-of-band on each operator's unique `--guardian-id` (`1..=N` or `0..=N-1
 
 ## Step 2: Assemble Identical `federation.json` on Every Server (`assemble-federation`)
 
-Once every operator has all `N` public bundle files (`guardian-public-1.json` .. `guardian-public-4.json`), **every operator runs `assemble-federation` with identical `--network`, `--threshold`, `--hot-cap`, `--hourly-limit`, and `--daily-limit`**:
+Once every operator has all `N` public bundle files (`guardian-public-1.json` .. `guardian-public-4.json`), **every operator runs `assemble-federation` with identical `--network`, `--threshold`, `--hot-cap`, `--hourly-limit`, `--daily-limit`, and any custom `--standard-confirmations` or `--max-total-deposits`**:
 
 ```bash
 # Run on Guardian 1 (replace --data-dir with /var/lib/scruple-mint/g2..g4 on each peer)
@@ -100,6 +100,8 @@ Once every operator has all `N` public bundle files (`guardian-public-1.json` ..
   --hourly-limit 5000000000 \
   --daily-limit 25000000000 \
   assemble-federation \
+  --standard-confirmations 24 \
+  --max-total-deposits 50000000000 \
   --public-files \
     ./guardian-public-1.json \
     ./guardian-public-2.json \
@@ -107,13 +109,16 @@ Once every operator has all `N` public bundle files (`guardian-public-1.json` ..
     ./guardian-public-4.json
 ```
 
+*(Omit `--standard-confirmations` to use the network default of `6` on Mainnet/Testnet or `2` on Devnet; omit `--max-total-deposits` for no total deposit cap. When set, `max_total_deposits_grains` is advertised in `GET /v1/info` and enforced as a soft cap at mint-quote creation time across all guardians while still crediting late payments and overpayments so arrived coins are never stranded.)*
+
 **Out-of-Band Verification (Mandatory Before Starting):**
 `assemble-federation` validates `3M > 2N`, validates every guardian's SQIsign supersingular curves and unique IDs, checks that `<data-dir>/local_guardian_key.json` matches one of the bundles, writes `<data-dir>/federation.json` (`"distributed": true`), and prints:
 - `federation_id`
+- `policy_fingerprint` (canonical BLAKE3 hash of confirmations, limits, deposit cap, fees, and hot signer policy — does not alter `federation_id`)
 - `cold_vault_address` (`xsl1z...` on Mainnet, `txsl1z...` on Testnet)
 - `hot_pool_address` (`xsl1z...` on Mainnet, `txsl1z...` on Testnet)
 
-All `N` operators **MUST confirm out-of-band** (video call / signed chat) that `federation_id`, `cold_vault_address`, and `hot_pool_address` match **bit-for-bit** across every server!
+All `N` operators **MUST confirm out-of-band** (video call / signed chat) that `federation_id`, `policy_fingerprint`, `cold_vault_address`, and `hot_pool_address` match **bit-for-bit** across every server! (`policy_fingerprint` is also printed in `scruple-mint status` and on `scruple-mint serve` startup.)
 
 *(Note: Both `init-guardian` and `assemble-federation` refuse to overwrite existing key/config files unless `--force` is explicitly passed.)*
 
@@ -181,14 +186,35 @@ Every deposit quote checks whether the Hot Payout Pool balance is below `--hot-c
 
 **Practical sizing recommendation:**
 - **Small / medium TVL-capped federations (e.g., community pocket-change or Testnet mints):** Size `--hot-cap` generously (e.g., matching your intended federation TVL cap such as `500 XSL = 50,000,000,000` grains, paired with conservative `--hourly-limit` and `--daily-limit` circuit breakers). That keeps day-to-day melts 100% automated with zero manual Cold refills while still requiring `M` independent servers to co-sign every L1 transaction.
-- **Large federations:** Keep `--hot-cap` around `5–10%` of total TVL (12–24 hours of melt volume) so 90–95% of reserves overflow directly into air-gapped Cold storage. When a withdrawal surge temporarily puts melts into `AWAITING_REFILL`, any guardian exports an offline Cold -> Hot refill package:
+- **Large federations:** Keep `--hot-cap` around `5–10%` of total TVL (12–24 hours of melt volume) so 90–95% of reserves overflow directly into air-gapped Cold storage. When a withdrawal surge temporarily puts melts into `AWAITING_REFILL`, any guardian exports an unsigned Cold -> Hot refill package **read-only** (works while `scruple-mint serve` is running; never opens `federation.redb` or mutates `next_batch_seq`):
   ```bash
+  # 1. Export unsigned refill package on any online guardian (read-only against federation.json + local L1 RPC)
   ./target/release/scruple-mint \
     --network mainnet \
     --data-dir /var/lib/scruple-mint/g1 \
+    --rpc-url http://127.0.0.1:18332 \
+    --rpc-cookie ~/.scruple/.cookie \
     export-refill --amount 10000000000 --out ./refill-tx.json
+
+  # 2. Each of >= M operators verifies `/v1/reserves` + the refill destination/amount and signs
+  #    OFFLINE on their air-gapped machine using their 64-byte hex `cold_master_seed_once_hex`
+  #    (read from `--seed-file`, `SCRUPLE_COLD_SEED_HEX`, or stdin — never passed as a CLI arg):
+  ./target/release/scruple-mint sign-refill \
+    --in ./refill-tx.json \
+    --out ./refill-sig-g1.json
+
+  # 3. Combine >= M guardian-signed files offline into a ready-to-finalize PartialTx:
+  ./target/release/scruple-mint combine-refill \
+    --inputs ./refill-sig-g1.json ./refill-sig-g2.json ./refill-sig-g3.json \
+    --out ./refill-combined.json
+
+  # 4. Finalize, verify all SQIsign signatures, and broadcast to L1 (pass --dry-run to inspect first):
+  ./target/release/scruple-mint \
+    --network mainnet \
+    --rpc-url http://127.0.0.1:18332 \
+    --rpc-cookie ~/.scruple/.cookie \
+    broadcast-refill --in ./refill-combined.json
   ```
-  `M` operators verify the federation's `/v1/reserves` solvency proof, air-gap co-sign the `xslms1:p:` QR payload using Scruple's offline multisig signer, and broadcast the refill transaction to L1.
 
 ### Automatic Failover & Catch-Up When 1–2 Guardians Go Offline
 
@@ -202,21 +228,32 @@ With `3-of-4` (`f = 1`) or `5-of-7` (`f = 2`), up to $f$ guardians can crash, re
    - When an offline guardian comes back online (`scruple-mint serve`), its background loop automatically queries peers' `GET /internal/v1/bft/log?from_seq=<local_seq + 1>`, cryptographically verifies every missed `$M$-of-$N$` `PrepareQc` + `CommitQc` ML-DSA-65 quorum certificate, and replays the exact committed `BftLogEntry` sequence into its local `redb` database.
    - Once caught up, its `anchor_root`, `leaf_count`, `SPENT_NULLIFIERS_TABLE`, and `epoch_seq` match the rest of the federation bit-for-bit, and it immediately resumes participating in consensus and partial SQIsign signing.
 
-### Day-2 Operational Subcommands
+### Day-2 Operational & Distributed Governance Subcommands
+
+In distributed mode, local state-mutating commands (`reset-circuit-breaker`, `reset-fast-confs`, `rotate-tree`, `prune-trees`, `enter-migrating`) are disabled so no single operator can diverge from consensus. Instead, `>= M` operators authorize governance actions out-of-band via **`scruple-mint gov`** (**sign -> combine -> submit**). No guardian key ever leaves its server, and none of the `gov` commands touch `federation.redb` (so they run live while `scruple-mint serve` is up):
 
 ```bash
-# Inspect local federation status, epoch_seq, and solvency snapshot
+# Inspect local federation status, policy_fingerprint, BFT epoch_seq, and solvency snapshot
+# (when `serve` is stopped; while live, query `GET /v1/info` and `GET /v1/reserves`)
 ./target/release/scruple-mint --network mainnet --data-dir /var/lib/scruple-mint/g1 status
 
-# Reset IsolatedHotSigner circuit breaker or fast-conf pause after investigating an alert
-./target/release/scruple-mint --network mainnet --data-dir /var/lib/scruple-mint/g1 reset-circuit-breaker
-./target/release/scruple-mint --network mainnet --data-dir /var/lib/scruple-mint/g1 reset-fast-confs
+# Step 1 (Sign): Each of >= M operators signs the exact same action, --nonce, and --max-epoch-seq
+# on their own server (available actions: reset-circuit-breaker, reset-fast-confs,
+# force-rotate-tree, prune-tree --tree-id <ID>, enter-migrating --target-fed-id <HEX> --deadline-unix <TS>):
+./target/release/scruple-mint --data-dir /var/lib/scruple-mint/g1 \
+  gov sign --nonce 1 --max-epoch-seq 50000 --out ./gov-g1.json \
+  reset-circuit-breaker
 
-# Check/force Merkle tree rotation or prune expired retired trees
-./target/release/scruple-mint --network mainnet --data-dir /var/lib/scruple-mint/g1 rotate-tree
-./target/release/scruple-mint --network mainnet --data-dir /var/lib/scruple-mint/g1 prune-trees
+# Step 2 (Combine): Anyone merges >= M signed bundles using only federation.json (no private keys):
+./target/release/scruple-mint --data-dir /var/lib/scruple-mint/g1 \
+  gov combine --inputs ./gov-g1.json ./gov-g2.json ./gov-g3.json --out ./gov-cert.json
 
-# Initiate 90-day guardian rotation migration into a successor federation_id
-./target/release/scruple-mint --network mainnet --data-dir /var/lib/scruple-mint/g1 \
+# Step 3 (Submit): Any single guardian submits the combined certificate through `/internal/v1/bft/forward`:
+./target/release/scruple-mint --data-dir /var/lib/scruple-mint/g1 \
+  gov submit --in ./gov-cert.json
+
+# Example: initiate 90-day guardian rotation migration into a successor federation_id:
+./target/release/scruple-mint --data-dir /var/lib/scruple-mint/g1 \
+  gov sign --nonce 2 --max-epoch-seq 50000 --out ./mig-g1.json \
   enter-migrating --target-fed-id <NEW_FED_ID_64_HEX> --deadline-unix <UNIX_TS>
 ```

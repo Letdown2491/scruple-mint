@@ -594,6 +594,14 @@ struct DepositExpiryProbe {
 }
 
 #[derive(Deserialize)]
+struct DepositObligationProbe {
+    state: MintQuoteState,
+    requested_amount_grains: u64,
+    credited_grains: u64,
+    expiry_unix: u64,
+}
+
+#[derive(Deserialize)]
 struct MeltExpiryProbe {
     quote_id: String,
     state: MeltState,
@@ -1713,6 +1721,35 @@ impl FedStorage {
     /// in `O(active)` without decoding historical quotes.
     pub fn count_active_unpaid_deposits(&self, now_unix: u64) -> FedResult<usize> {
         self.count_expiry_index_from(UNPAID_DEPOSIT_EXPIRY_TABLE, now_unix)
+    }
+
+    /// Sum `(paid_unissued_grains, open_unpaid_grains)` across `FED_DEPOSITS_TABLE` at `now_unix`
+    /// for enforcing `max_total_deposits_grains` deterministically in BFT validation:
+    /// - `paid_unissued_grains`: `credited_grains` of quotes in `MintQuoteState::Paid` (confirmed on
+    ///   L1, awaiting `/v1/mint/xsl` issuance).
+    /// - `open_unpaid_grains`: `requested_amount_grains` of quotes in `Unpaid | SeenMempool` whose
+    ///   `expiry_unix >= now_unix` (not yet expired under consensus time).
+    pub fn sum_pending_deposit_obligations(&self, now_unix: u64) -> FedResult<(u64, u64)> {
+        let rtx = self.db.begin_read().db_err()?;
+        let tbl = rtx.open_table(FED_DEPOSITS_TABLE).db_err()?;
+        let mut paid_unissued = 0u64;
+        let mut open_unpaid = 0u64;
+        for item in tbl.iter().db_err()? {
+            let (_, val) = item.db_err()?;
+            let probe: DepositObligationProbe = decode_json(val.value(), "deposit quote")?;
+            match probe.state {
+                MintQuoteState::Paid => {
+                    paid_unissued = paid_unissued.saturating_add(probe.credited_grains);
+                }
+                MintQuoteState::Unpaid | MintQuoteState::SeenMempool
+                    if probe.expiry_unix >= now_unix =>
+                {
+                    open_unpaid = open_unpaid.saturating_add(probe.requested_amount_grains);
+                }
+                _ => {}
+            }
+        }
+        Ok((paid_unissued, open_unpaid))
     }
 
     pub fn count_active_unpaid_melts(&self, now_unix: u64) -> FedResult<usize> {

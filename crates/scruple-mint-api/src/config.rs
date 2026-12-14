@@ -40,6 +40,10 @@ pub struct InitFederationParams {
     pub hot_pool_cap_grains: u64,
     pub hot_hourly_rate_limit_grains: u64,
     pub hot_daily_rate_limit_grains: u64,
+    /// Optional override for `l1_policy.standard_confirmations` (defaults to network parameter).
+    pub standard_confirmations: Option<u64>,
+    /// Optional soft cap on total federation deposits / liabilities in grains (`None` = unlimited).
+    pub max_total_deposits_grains: Option<u64>,
     pub cold_pool_size: u32,
     /// When `false`, refuse to overwrite an existing `federation.json` or `guardian_keys.json`.
     pub force: bool,
@@ -114,6 +118,7 @@ pub struct GuardianKeysFile {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct InitFederationOutput {
     pub federation_id: String,
+    pub policy_fingerprint: String,
     pub network: Network,
     pub custody_mode: CustodyMode,
     pub threshold: u8,
@@ -164,6 +169,10 @@ pub struct AssembleFederationParams {
     pub hot_pool_cap_grains: u64,
     pub hot_hourly_rate_limit_grains: u64,
     pub hot_daily_rate_limit_grains: u64,
+    /// Optional override for `l1_policy.standard_confirmations` (defaults to network parameter).
+    pub standard_confirmations: Option<u64>,
+    /// Optional soft cap on total federation deposits / liabilities in grains (`None` = unlimited).
+    pub max_total_deposits_grains: Option<u64>,
     pub force: bool,
 }
 
@@ -171,6 +180,7 @@ pub struct AssembleFederationParams {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AssembleFederationOutput {
     pub federation_id: String,
+    pub policy_fingerprint: String,
     pub network: Network,
     pub threshold: u8,
     pub guardians_total: u8,
@@ -188,17 +198,32 @@ pub struct LoadedFederation<R: ScrupleL1Rpc> {
     pub peer_urls: BTreeMap<u8, String>,
 }
 
-fn read_json_file<T: DeserializeOwned>(path: &Path, context: &str) -> FedResult<T> {
+pub(crate) fn read_json_file<T: DeserializeOwned>(path: &Path, context: &str) -> FedResult<T> {
     let bytes =
         fs::read(path).map_err(|e| FedError::Storage(format!("failed to read {context}: {e}")))?;
     serde_json::from_slice(&bytes).map_err(|e| FedError::Storage(format!("invalid {context}: {e}")))
 }
 
-fn read_secret_json_file<T: DeserializeOwned>(path: &Path, context: &str) -> FedResult<T> {
+pub(crate) fn read_secret_json_file<T: DeserializeOwned>(
+    path: &Path,
+    context: &str,
+) -> FedResult<T> {
     let bytes = Zeroizing::new(
         fs::read(path).map_err(|e| FedError::Storage(format!("failed to read {context}: {e}")))?,
     );
     serde_json::from_slice(&bytes).map_err(|e| FedError::Storage(e.to_string()))
+}
+
+/// Load `<data-dir>/federation.json` without opening `federation.redb` or reading private keys.
+pub fn load_federation_file_config(data_dir: &Path) -> FedResult<FederationFileConfig> {
+    let cfg_path = data_dir.join(FEDERATION_CONFIG_FILE);
+    read_json_file(
+        &cfg_path,
+        &format!(
+            "{} (run `scruple-mint init-federation` or `assemble-federation` first)",
+            cfg_path.display()
+        ),
+    )
 }
 
 fn encode_pubkey_batches(batches: BTreeMap<u32, Vec<[u8; PK_LEN]>>) -> BTreeMap<u32, Vec<String>> {
@@ -255,7 +280,7 @@ impl FederationFileConfig {
         }
     }
 
-    fn into_federation_config(
+    pub(crate) fn into_federation_config(
         self,
         policy_overrides: Option<PolicyOverrides>,
     ) -> (FederationConfig, bool, BTreeMap<u8, String>) {
@@ -301,6 +326,12 @@ impl FederationFileConfig {
             }
         }
         (fed_cfg, self.distributed, self.peer_urls)
+    }
+
+    /// Compute the canonical BLAKE3 policy fingerprint for this `federation.json` file.
+    pub fn policy_fingerprint(&self) -> Hash32 {
+        let (fed_cfg, _, _) = self.clone().into_federation_config(None);
+        fed_cfg.policy_fingerprint()
     }
 }
 
@@ -448,13 +479,12 @@ pub fn init_federation_dir(
     fed_cfg.hot_signer_policy.hot_pool_cap_grains = params.hot_pool_cap_grains;
     fed_cfg.hot_signer_policy.hot_hourly_rate_limit_grains = params.hot_hourly_rate_limit_grains;
     fed_cfg.hot_signer_policy.hot_daily_rate_limit_grains = params.hot_daily_rate_limit_grains;
-
-    let fed_id = compute_federation_id(
-        params.threshold,
-        params.guardians_total,
-        SUITE_PQ_STARK_BLAKE3,
-        &descriptors,
-    )?;
+    if let Some(confs) = params.standard_confirmations {
+        fed_cfg.l1_policy.standard_confirmations = confs;
+    }
+    fed_cfg.limits.max_total_deposits_grains = params.max_total_deposits_grains;
+    let fed_id = fed_cfg.validate()?;
+    let policy_fingerprint = hex::encode(fed_cfg.policy_fingerprint());
 
     let file_cfg = FederationFileConfig::from_federation_config(
         fed_id,
@@ -499,6 +529,7 @@ pub fn init_federation_dir(
 
     Ok(InitFederationOutput {
         federation_id: hex::encode(fed_id),
+        policy_fingerprint,
         network: params.network,
         custody_mode: params.mode,
         threshold: params.threshold,
@@ -664,6 +695,13 @@ pub fn assemble_federation_dir(
     fed_cfg.hot_signer_policy.hot_pool_cap_grains = params.hot_pool_cap_grains;
     fed_cfg.hot_signer_policy.hot_hourly_rate_limit_grains = params.hot_hourly_rate_limit_grains;
     fed_cfg.hot_signer_policy.hot_daily_rate_limit_grains = params.hot_daily_rate_limit_grains;
+    if let Some(confs) = params.standard_confirmations {
+        fed_cfg.l1_policy.standard_confirmations = confs;
+    }
+    fed_cfg.limits.max_total_deposits_grains = params.max_total_deposits_grains;
+    let validated_fed_id = fed_cfg.validate()?;
+    debug_assert_eq!(validated_fed_id, fed_id);
+    let policy_fingerprint = hex::encode(fed_cfg.policy_fingerprint());
 
     let file_cfg = FederationFileConfig::from_federation_config(
         fed_id,
@@ -685,6 +723,7 @@ pub fn assemble_federation_dir(
 
     Ok(AssembleFederationOutput {
         federation_id: hex::encode(fed_id),
+        policy_fingerprint,
         network: params.network,
         threshold: params.threshold,
         guardians_total: n,
@@ -696,7 +735,7 @@ pub fn assemble_federation_dir(
     })
 }
 
-fn decode_pubkey_batches(
+pub(crate) fn decode_pubkey_batches(
     batches: &BTreeMap<u32, Vec<String>>,
     label: &str,
 ) -> FedResult<BTreeMap<u32, Vec<[u8; PK_LEN]>>> {

@@ -6,6 +6,7 @@ pub mod bft_driver;
 pub mod config;
 pub mod error;
 pub mod home;
+pub mod ops;
 pub mod peer_router;
 pub mod rate_limit;
 pub mod router;
@@ -27,13 +28,21 @@ pub use bft_driver::{
 };
 pub use config::{
     assemble_federation_dir, init_federation_dir, init_guardian_dir, load_federation_auto,
-    load_federation_engine, AssembleFederationOutput, AssembleFederationParams,
-    FederationFileConfig, GuardianKeysFile, InitFederationOutput, InitFederationParams,
-    InitGuardianOutput, InitGuardianParams, LoadedFederation, PolicyOverrides,
-    FEDERATION_CONFIG_FILE, GUARDIAN_KEYS_FILE, LOCAL_GUARDIAN_KEY_FILE, STATE_DB_FILE,
+    load_federation_engine, load_federation_file_config, AssembleFederationOutput,
+    AssembleFederationParams, FederationFileConfig, GuardianKeysFile, InitFederationOutput,
+    InitFederationParams, InitGuardianOutput, InitGuardianParams, LoadedFederation,
+    PolicyOverrides, FEDERATION_CONFIG_FILE, GUARDIAN_KEYS_FILE, LOCAL_GUARDIAN_KEY_FILE,
+    STATE_DB_FILE,
 };
 pub use error::{codes as error_codes, ApiError, ApiJson, ApiPath, ErrorBody};
 pub use home::{render_home_page, DEFAULT_EXPLORER_BASE_URL};
+pub use ops::{
+    combine_governance_bundles_dir, combine_refill_offline, decode_cold_seed_hex,
+    export_distributed_cold_refill_dir, finalize_and_broadcast_refill, parse_refill_input,
+    sign_governance_action_dir, sign_refill_offline, submit_governance_bundle_dir,
+    RefillBroadcastOutput, RefillCombineOutput, RefillSigProgress, RefillSignOutput,
+    DEFAULT_COLD_SIGN_MAX_SCAN_INDEX,
+};
 pub use peer_router::{
     build_peer_router, ClockSampleQuery, LogQuery, PeerOkResponse, DEFAULT_PEER_MAX_BODY_BYTES,
     MAX_LOG_PAGE_LIMIT,

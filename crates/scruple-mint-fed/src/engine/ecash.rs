@@ -598,6 +598,26 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
                 )));
             }
         }
+        if check_cap {
+            if let Some(max_total) = self.config.limits.max_total_deposits_grains {
+                let outstanding_ecash = state
+                    .total_minted_grains
+                    .saturating_sub(state.total_confirmed_melted_grains)
+                    .saturating_sub(state.total_swap_fees_grains);
+                let (paid_unissued, open_unpaid) = self
+                    .storage
+                    .sum_pending_deposit_obligations(state.epoch_timestamp)?;
+                let projected = outstanding_ecash
+                    .saturating_add(paid_unissued)
+                    .saturating_add(open_unpaid)
+                    .saturating_add(amount_grains);
+                if projected > max_total {
+                    return Err(FedError::PolicyViolation(format!(
+                        "total deposit cap reached: projected {projected} grains (outstanding {outstanding_ecash} + paid_unissued {paid_unissued} + open_unpaid {open_unpaid} + requested {amount_grains}) exceeds max_total_deposits_grains {max_total}"
+                    )));
+                }
+            }
+        }
         Ok(())
     }
 

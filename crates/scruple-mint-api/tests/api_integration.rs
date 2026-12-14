@@ -133,6 +133,8 @@ fn default_init_params(
         hot_pool_cap_grains: 50_000_000_000,
         hot_hourly_rate_limit_grains: 5_000_000_000,
         hot_daily_rate_limit_grains: 25_000_000_000,
+        standard_confirmations: None,
+        max_total_deposits_grains: None,
         cold_pool_size,
         force: false,
     }

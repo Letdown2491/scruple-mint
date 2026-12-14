@@ -112,6 +112,11 @@ pub struct MintLimits {
     pub min_melt_grains: u64,
     pub max_melt_grains: u64,
     pub max_stark_proof_bytes: usize,
+    /// Optional soft cap on total federation deposits / liabilities in grains (`None` = unlimited).
+    /// Checked at mint-quote creation time; late payments and overpayments are still credited so
+    /// arrived L1 coins are never stranded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_total_deposits_grains: Option<u64>,
 }
 
 /// Scruple L1 confirmation, batching, timeout, and late-deposit monitoring policy.
@@ -521,6 +526,7 @@ mod tests {
                 min_melt_grains: DUST_FLOOR,
                 max_melt_grains: 50_000_000_000,
                 max_stark_proof_bytes: MAX_STARK_PROOF_BYTES,
+                max_total_deposits_grains: Some(500_000_000_000),
             },
             l1_policy: L1Policy {
                 standard_confirmations: 6,

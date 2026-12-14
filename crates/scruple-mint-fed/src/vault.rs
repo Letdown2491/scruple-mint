@@ -278,6 +278,48 @@ impl VaultKeyManager {
         Ok(mgr)
     }
 
+    /// Construct a read-only `VaultKeyManager` using ONLY pre-derived public key batches
+    /// (zero private keys loaded). Used by read-only operator utilities such as distributed
+    /// `export-refill` so they can derive Cold/Hot vault addresses without opening `redb`
+    /// or touching any private key material.
+    pub fn from_public_batches_only(
+        network: Network,
+        threshold: u8,
+        guardians_total: u8,
+        cold_pubkey_batches: BTreeMap<u32, Vec<[u8; PK_LEN]>>,
+        hot_pubkey_batches: BTreeMap<u32, Vec<[u8; PK_LEN]>>,
+    ) -> FedResult<Self> {
+        if threshold == 0 || threshold > guardians_total || guardians_total == 0 {
+            return Err(FedError::InvalidRequest(
+                "invalid multisig threshold".into(),
+            ));
+        }
+        if !cold_pubkey_batches.contains_key(&0) || !hot_pubkey_batches.contains_key(&0) {
+            return Err(FedError::InvalidRequest(
+                "read-only VaultKeyManager requires index 0 in both cold_pubkey_batches and hot_pubkey_batches".into(),
+            ));
+        }
+        let cold_indices: Vec<u32> = cold_pubkey_batches.keys().copied().collect();
+        let hot_indices: Vec<u32> = hot_pubkey_batches.keys().copied().collect();
+        let mut mgr = Self {
+            network,
+            threshold,
+            guardians_total,
+            cold_pubkey_batches,
+            hot_master_seeds: Vec::new(),
+            local_hot_signer: None,
+            hot_pubkey_batches,
+            by_addr_hash: BTreeMap::new(),
+        };
+        for idx in cold_indices {
+            let _ = mgr.derive_address(VaultTier::ColdReserve, idx)?;
+        }
+        for idx in hot_indices {
+            let _ = mgr.derive_address(VaultTier::HotPayoutPool, idx)?;
+        }
+        Ok(mgr)
+    }
+
     pub fn is_single_guardian_mode(&self) -> bool {
         self.local_hot_signer.is_some()
     }
@@ -1195,6 +1237,11 @@ pub struct ColdRefillExport {
     pub fee_grains: u64,
     pub target_hot_address: String,
     pub cold_change_address: Option<String>,
+    /// Distinct Cold Reserve HD derivation indices (`COLD_VAULT_ACCOUNT = 0`) spent by
+    /// `partial_tx`, enabling O(1) air-gapped signing from `cold_master_seed_once_hex`
+    /// even when `federation.json` is not present on the offline machine.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub input_derivation_indices: Vec<u32>,
 }
 
 /// Assemble an unsigned Cold Reserve -> Hot Payout Pool refill `PartialTx` + `xslms1:p:` QR
@@ -1266,6 +1313,12 @@ pub fn export_cold_to_hot_refill(
     let actual_fee =
         total_in - refill_amount_grains - if change >= DUST_FLOOR { change } else { 0 };
 
+    let input_derivation_indices: Vec<u32> = selected
+        .iter()
+        .map(|rec| rec.derivation_index)
+        .collect::<BTreeSet<u32>>()
+        .into_iter()
+        .collect();
     let (spent_inputs, descriptors, _) = collect_vault_inputs_and_descriptors(
         selected,
         vault_keys,
@@ -1284,7 +1337,129 @@ pub fn export_cold_to_hot_refill(
         fee_grains: actual_fee,
         target_hot_address: target_hot_addr.address.clone(),
         cold_change_address,
+        input_derivation_indices,
     })
+}
+
+/// Sign every matching Cold Reserve multisig descriptor in `partial_tx` using a single guardian's
+/// air-gapped 64-byte `cold_master_seed` (`COLD_VAULT_ACCOUNT = 0`).
+///
+/// Resolves derivation indices in fast-first order:
+/// 1. Exact matches in `cold_pubkey_batches` (from `federation.json`, if supplied),
+/// 2. Explicit `hint_indices` (from `ColdRefillExport::input_derivation_indices`),
+/// 3. Fallback linear scan `0..max_scan_index` for any remaining unmatched descriptors.
+///
+/// Returns `(newly_added_sigs, matched_descriptors)`. Returns an error if the cold seed does not
+/// belong to any multisig descriptor in `partial_tx`.
+pub fn sign_cold_refill_partial_tx(
+    partial_tx: &mut PartialTx,
+    cold_seed: &[u8; 64],
+    hint_indices: &[u32],
+    cold_pubkey_batches: Option<&BTreeMap<u32, Vec<[u8; PK_LEN]>>>,
+    max_scan_index: u32,
+) -> FedResult<(usize, usize)> {
+    partial_tx.validate()?;
+    let target_hashes: BTreeSet<Hash32> = partial_tx
+        .multisig_descriptors
+        .iter()
+        .map(|d| d.addr_hash())
+        .collect::<FedResult<BTreeSet<Hash32>>>()?;
+    if target_hashes.is_empty() {
+        return Err(FedError::MultisigQr(
+            "PartialTx contains no multisig descriptors to sign".into(),
+        ));
+    }
+
+    let mut candidate_indices: Vec<u32> = Vec::new();
+    let mut queued: BTreeSet<u32> = BTreeSet::new();
+    let mut resolved_addrs_from_batches: BTreeSet<Hash32> = BTreeSet::new();
+
+    if let Some(batches) = cold_pubkey_batches {
+        // Infer threshold from the descriptors in partial_tx so we can match exact batch indices
+        // in O(batches) without doing any SQIsign keygen during lookup.
+        let thresholds: BTreeSet<u8> = partial_tx
+            .multisig_descriptors
+            .iter()
+            .map(|d| d.threshold)
+            .collect();
+        for (&idx, pks) in batches {
+            for &t in &thresholds {
+                if let Ok(desc) = MultisigDescriptor::new(t, pks.clone()) {
+                    if let Ok(ah) = desc.addr_hash() {
+                        if target_hashes.contains(&ah) {
+                            resolved_addrs_from_batches.insert(ah);
+                            if queued.insert(idx) {
+                                candidate_indices.push(idx);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for &idx in hint_indices {
+        if queued.insert(idx) {
+            candidate_indices.push(idx);
+        }
+    }
+
+    let mut matched_addrs: BTreeSet<Hash32> = BTreeSet::new();
+    let mut added_total = 0usize;
+
+    let try_index = |idx: u32,
+                     ptx: &mut PartialTx,
+                     matched: &mut BTreeSet<Hash32>,
+                     added: &mut usize|
+     -> FedResult<()> {
+        let (pk, sk) = derive_multisig_keypair(cold_seed, COLD_VAULT_ACCOUNT, idx);
+        let sk = Zeroizing::new(sk);
+        let mut hits = Vec::new();
+        for desc in &ptx.multisig_descriptors {
+            if desc.pubkeys.contains(&pk) {
+                hits.push(desc.addr_hash()?);
+            }
+        }
+        if !hits.is_empty() {
+            let n = ptx.add_partial_sig(&pk, sk.as_slice())?;
+            *added += n;
+            for ah in hits {
+                matched.insert(ah);
+            }
+        }
+        Ok(())
+    };
+
+    for idx in candidate_indices {
+        try_index(idx, partial_tx, &mut matched_addrs, &mut added_total)?;
+        if matched_addrs.len() == target_hashes.len() {
+            break;
+        }
+    }
+
+    // Only run the fallback linear scan when exact derivation indices were NOT already resolved
+    // from `federation.json` or `ColdRefillExport::input_derivation_indices`. That way a mistyped
+    // Cold seed fails immediately instead of running `max_scan_index` SQIsign keygens.
+    let all_exact_known = resolved_addrs_from_batches.len() == target_hashes.len()
+        || (!hint_indices.is_empty() && matched_addrs.is_empty());
+    if matched_addrs.len() < target_hashes.len() && !all_exact_known {
+        for idx in 0..max_scan_index {
+            if queued.contains(&idx) {
+                continue;
+            }
+            try_index(idx, partial_tx, &mut matched_addrs, &mut added_total)?;
+            if matched_addrs.len() == target_hashes.len() {
+                break;
+            }
+        }
+    }
+
+    if matched_addrs.is_empty() {
+        return Err(FedError::Quorum(
+            "cold master seed does not match any Cold Reserve multisig descriptor in PartialTx (check seed or pass --federation / increase --max-scan-index)".into(),
+        ));
+    }
+
+    Ok((added_total, matched_addrs.len()))
 }
 
 /// Estimate byte size & fee for a canonical `TxAuth::Multisig` Scruple L1 transaction.
