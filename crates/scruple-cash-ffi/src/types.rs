@@ -4,9 +4,10 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use scruple_cash_core::{
-    CustodyMode, FederationInfo, FederationStatus, GuardianDescriptor, HtlcLock, LockDescriptor,
-    MeltQuote, MeltResponse, MeltSpeed, MeltState, MintQuote, MintQuoteState, MintResponse,
-    Network, RetiredTreeInfo, SwapResponse, TokenV1,
+    compute_commitment, compute_note_id, compute_nullifier, CustodyMode, FederationInfo,
+    FederationStatus, GuardianDescriptor, HtlcLock, LockDescriptor, MeltQuote, MeltResponse,
+    MeltSpeed, MeltState, MintQuote, MintQuoteState, MintResponse, Network, RetiredTreeInfo,
+    SwapResponse, TokenV1, BEARER_LOCK_HASH,
 };
 use scruple_cash_wallet::{
     FederationBalance, FederationRecord, HtlcInvoice, MeltSubmission, PendingMeltRecord,
@@ -781,6 +782,8 @@ pub struct FfiTokenNoteInfo {
     pub leaf_index: u32,
     pub amount_grains: u64,
     pub lock: FfiTokenLockInfo,
+    pub commitment_hex: String,
+    pub nullifier_hex: String,
 }
 
 #[derive(Debug, Clone, uniffi::Record)]
@@ -807,27 +810,37 @@ impl TryFrom<TokenV1> for FfiTokenInfo {
                 .ok_or_else(|| FfiWalletError::InvalidArgument {
                     detail: "token note amount overflow".into(),
                 })?;
-            let lock = match &n.lock_desc {
-                None => FfiTokenLockInfo::Bearer,
-                Some(bytes) => match LockDescriptor::from_bytes(bytes)? {
-                    LockDescriptor::P2pk(p) => FfiTokenLockInfo::P2pk {
-                        receiver_pk_hex: hex::encode(p.receiver_pk),
-                        locktime: p.locktime,
-                        refund_pk_hex: hex::encode(p.refund_pk),
-                    },
-                    LockDescriptor::Htlc(h) => FfiTokenLockInfo::Htlc {
-                        htlc_digest_hex: hex::encode(h.htlc_digest),
-                        receiver_pk_hex: hex::encode(h.receiver_pk),
-                        locktime: h.locktime,
-                        refund_pk_hex: hex::encode(h.refund_pk),
-                    },
-                },
+            let (lock, lock_hash) = match &n.lock_desc {
+                None => (FfiTokenLockInfo::Bearer, BEARER_LOCK_HASH),
+                Some(bytes) => {
+                    let desc = LockDescriptor::from_bytes(bytes)?;
+                    let lh = desc.lock_hash();
+                    let info = match desc {
+                        LockDescriptor::P2pk(p) => FfiTokenLockInfo::P2pk {
+                            receiver_pk_hex: hex::encode(p.receiver_pk),
+                            locktime: p.locktime,
+                            refund_pk_hex: hex::encode(p.refund_pk),
+                        },
+                        LockDescriptor::Htlc(h) => FfiTokenLockInfo::Htlc {
+                            htlc_digest_hex: hex::encode(h.htlc_digest),
+                            receiver_pk_hex: hex::encode(h.receiver_pk),
+                            locktime: h.locktime,
+                            refund_pk_hex: hex::encode(h.refund_pk),
+                        },
+                    };
+                    (info, lh)
+                }
             };
+            let note_id = compute_note_id(&n.secret);
+            let cm = compute_commitment(&tok.fed_id, n.tree_id, n.amount, &lock_hash, &note_id)?;
+            let nf = compute_nullifier(&tok.fed_id, n.tree_id, &cm, &n.secret);
             notes.push(FfiTokenNoteInfo {
                 tree_id: n.tree_id,
                 leaf_index: n.leaf_index,
                 amount_grains: n.amount,
                 lock,
+                commitment_hex: hex::encode(cm),
+                nullifier_hex: hex::encode(nf),
             });
         }
         Ok(Self {

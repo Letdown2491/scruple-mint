@@ -23,16 +23,16 @@ pub use address::{
 };
 pub use codec::{Decoder, Encoder};
 pub use crypto::{
-    blake3_domain, compute_commitment, compute_federation_id, compute_hints_hash,
-    compute_hints_hash_with_refund, compute_melt_bind_digest, compute_melt_bind_digest_with_refund,
-    compute_mint_quote_attestation_digest, compute_note_id, compute_nullifier,
-    compute_spend_digest, compute_swap_bind_digest, epoch_attestation_digest, merkle_leaf_hash,
-    merkle_node_hash, validate_and_compute_mint_commitments, validate_guardian_descriptors, Hash32,
-    HintTag, Note, BEARER_LOCK_HASH, BIND_CONTEXT_MELT, BIND_CONTEXT_SWAP, DOMAIN_BIND,
-    DOMAIN_COMMITMENT, DOMAIN_EPOCH_ATTEST, DOMAIN_FEDERATION, DOMAIN_HINT, DOMAIN_HTLC,
-    DOMAIN_MERKLE_LEAF, DOMAIN_MERKLE_NODE, DOMAIN_MINT_QUOTE, DOMAIN_NOTE_ID, DOMAIN_NULLIFIER,
-    DOMAIN_P2PK, DOMAIN_SECRET, DOMAIN_SPEND, DOMAIN_TOKEN, HASH_LEN, MLDSA65_BFT_CONTEXT,
-    REFUND_HINT_SENTINEL,
+    blake3_domain, blake3_hash, compute_commitment, compute_context_secret, compute_federation_id,
+    compute_hints_hash, compute_hints_hash_with_refund, compute_melt_bind_digest,
+    compute_melt_bind_digest_with_refund, compute_mint_quote_attestation_digest, compute_note_id,
+    compute_nullifier, compute_spend_digest, compute_swap_bind_digest, epoch_attestation_digest,
+    merkle_leaf_hash, merkle_node_hash, validate_and_compute_mint_commitments,
+    validate_guardian_descriptors, Hash32, HintTag, Note, BEARER_LOCK_HASH, BIND_CONTEXT_MELT,
+    BIND_CONTEXT_SWAP, DOMAIN_BIND, DOMAIN_COMMITMENT, DOMAIN_CONTEXT, DOMAIN_EPOCH_ATTEST,
+    DOMAIN_FEDERATION, DOMAIN_HINT, DOMAIN_HTLC, DOMAIN_MERKLE_LEAF, DOMAIN_MERKLE_NODE,
+    DOMAIN_MINT_QUOTE, DOMAIN_NOTE_ID, DOMAIN_NULLIFIER, DOMAIN_P2PK, DOMAIN_SECRET, DOMAIN_SPEND,
+    DOMAIN_TOKEN, HASH_LEN, MLDSA65_BFT_CONTEXT, REFUND_HINT_SENTINEL,
 };
 pub use error::{CoreError, CoreResult};
 pub use hd::{

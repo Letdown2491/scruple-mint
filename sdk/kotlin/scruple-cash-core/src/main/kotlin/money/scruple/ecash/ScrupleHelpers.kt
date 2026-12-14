@@ -1,10 +1,13 @@
 package money.scruple.ecash
 
+import money.scruple.ecash.ffi.blake3HashHex
+import money.scruple.ecash.ffi.computeContextSecretHex
 import money.scruple.ecash.ffi.computeHtlcDigestHex
 import money.scruple.ecash.ffi.generateMnemonic
 import money.scruple.ecash.ffi.inspectToken
 import money.scruple.ecash.ffi.validateAddress
 import money.scruple.ecash.ffi.validateMnemonic
+import money.scruple.ecash.ffi.verifyTokenContext
 
 /**
  * Offline helpers for parsing, validating, and detecting SIP-0002 `scashA...` bearer tokens
@@ -40,6 +43,26 @@ object ScrupleToken {
 
     /** Quick check whether [text] starts with `scashA` and passes strict offline checksum validation. */
     fun isValid(text: String): Boolean = inspectOrNull(text) != null
+
+    /** Compute raw BLAKE3-256 hex digest over arbitrary bytes. */
+    fun blake3Hex(data: ByteArray): String = blake3HashHex(data)
+
+    /** Derive SIP-0002 §3.7 context-bound note secret hex (`scruple-ecash-context-v1`). */
+    fun computeContextSecretHex(contextHashHex: String, noteIndex: Int, saltHex: String): String =
+        mapFfiErrors {
+            computeContextSecretHex(contextHashHex.trim(), noteIndex.toUInt(), saltHex.trim())
+        }
+
+    /**
+     * Verify that every note `i` in [token] has its secret derived via SIP-0002 §3.7
+     * `scruple-ecash-context-v1` from `(contextHashHex, i, saltHex)`. Returns `false` on mismatch
+     * or invalid inputs.
+     */
+    fun verifyContext(token: String, contextHashHex: String, saltHex: String): Boolean = try {
+        verifyTokenContext(token.trim(), contextHashHex.trim(), saltHex.trim())
+    } catch (_: Exception) {
+        false
+    }
 }
 
 /**

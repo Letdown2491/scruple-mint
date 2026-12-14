@@ -803,6 +803,14 @@ internal interface UniffiForeignFutureCompleteVoid : com.sun.jna.Callback {
 
 
 
+
+
+
+
+
+
+
+
 // For large crates we prevent `MethodTooLargeException` (see #2340)
 // N.B. the name of the extension is very misleading, since it is 
 // rather `InterfaceTooLargeException`, caused by too many methods 
@@ -818,7 +826,11 @@ internal interface UniffiForeignFutureCompleteVoid : com.sun.jna.Callback {
 // when the library is loaded.
 internal interface IntegrityCheckingUniffiLib : Library {
     // Integrity check functions only
-    fun uniffi_scruple_cash_ffi_checksum_func_compute_htlc_digest_hex(
+    fun uniffi_scruple_cash_ffi_checksum_func_blake3_hash_hex(
+): Short
+fun uniffi_scruple_cash_ffi_checksum_func_compute_context_secret_hex(
+): Short
+fun uniffi_scruple_cash_ffi_checksum_func_compute_htlc_digest_hex(
 ): Short
 fun uniffi_scruple_cash_ffi_checksum_func_create_wallet(
 ): Short
@@ -837,6 +849,8 @@ fun uniffi_scruple_cash_ffi_checksum_func_restore_wallet(
 fun uniffi_scruple_cash_ffi_checksum_func_validate_address(
 ): Short
 fun uniffi_scruple_cash_ffi_checksum_func_validate_mnemonic(
+): Short
+fun uniffi_scruple_cash_ffi_checksum_func_verify_token_context(
 ): Short
 fun uniffi_scruple_cash_ffi_checksum_func_wallet_exists(
 ): Short
@@ -889,6 +903,8 @@ fun uniffi_scruple_cash_ffi_checksum_method_ffiwallet_resume_pending_send(
 fun uniffi_scruple_cash_ffi_checksum_method_ffiwallet_send(
 ): Short
 fun uniffi_scruple_cash_ffi_checksum_method_ffiwallet_send_p2pk(
+): Short
+fun uniffi_scruple_cash_ffi_checksum_method_ffiwallet_send_p2pk_with_context(
 ): Short
 fun uniffi_scruple_cash_ffi_checksum_method_ffiwallet_set_soft_balance_cap(
 ): Short
@@ -1001,6 +1017,8 @@ fun uniffi_scruple_cash_ffi_fn_method_ffiwallet_send(`ptr`: Pointer,`federationI
 ): Long
 fun uniffi_scruple_cash_ffi_fn_method_ffiwallet_send_p2pk(`ptr`: Pointer,`federationId`: RustBuffer.ByValue,`amountGrains`: Long,`receiverPkHex`: RustBuffer.ByValue,`locktimeOffsetSecs`: RustBuffer.ByValue,`memo`: RustBuffer.ByValue,
 ): Long
+fun uniffi_scruple_cash_ffi_fn_method_ffiwallet_send_p2pk_with_context(`ptr`: Pointer,`federationId`: RustBuffer.ByValue,`amountGrains`: Long,`receiverPkHex`: RustBuffer.ByValue,`locktimeOffsetSecs`: RustBuffer.ByValue,`memo`: RustBuffer.ByValue,`contextHashHex`: RustBuffer.ByValue,`saltHex`: RustBuffer.ByValue,
+): Long
 fun uniffi_scruple_cash_ffi_fn_method_ffiwallet_set_soft_balance_cap(`ptr`: Pointer,`federationId`: RustBuffer.ByValue,`capGrains`: Long,
 ): Long
 fun uniffi_scruple_cash_ffi_fn_method_ffiwallet_snapshot(`ptr`: Pointer,
@@ -1011,6 +1029,10 @@ fun uniffi_scruple_cash_ffi_fn_method_ffiwallet_sync_federation(`ptr`: Pointer,`
 ): Long
 fun uniffi_scruple_cash_ffi_fn_method_ffiwallet_sync_note_states(`ptr`: Pointer,`federationId`: RustBuffer.ByValue,
 ): Long
+fun uniffi_scruple_cash_ffi_fn_func_blake3_hash_hex(`data`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+): RustBuffer.ByValue
+fun uniffi_scruple_cash_ffi_fn_func_compute_context_secret_hex(`contextHashHex`: RustBuffer.ByValue,`noteIndex`: Int,`saltHex`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+): RustBuffer.ByValue
 fun uniffi_scruple_cash_ffi_fn_func_compute_htlc_digest_hex(`preimageHex`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
 ): RustBuffer.ByValue
 fun uniffi_scruple_cash_ffi_fn_func_create_wallet(`walletDir`: RustBuffer.ByValue,`network`: RustBuffer.ByValue,`passphrase`: RustBuffer.ByValue,`defaultSoftCapGrains`: RustBuffer.ByValue,
@@ -1030,6 +1052,8 @@ fun uniffi_scruple_cash_ffi_fn_func_restore_wallet(`walletDir`: RustBuffer.ByVal
 fun uniffi_scruple_cash_ffi_fn_func_validate_address(`address`: RustBuffer.ByValue,`network`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
 ): RustBuffer.ByValue
 fun uniffi_scruple_cash_ffi_fn_func_validate_mnemonic(`phrase`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+): Byte
+fun uniffi_scruple_cash_ffi_fn_func_verify_token_context(`token`: RustBuffer.ByValue,`contextHashHex`: RustBuffer.ByValue,`saltHex`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
 ): Byte
 fun uniffi_scruple_cash_ffi_fn_func_wallet_exists(`walletDir`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
 ): Byte
@@ -1161,6 +1185,12 @@ private fun uniffiCheckContractApiVersion(lib: IntegrityCheckingUniffiLib) {
 }
 @Suppress("UNUSED_PARAMETER")
 private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
+    if (lib.uniffi_scruple_cash_ffi_checksum_func_blake3_hash_hex() != 35843.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_scruple_cash_ffi_checksum_func_compute_context_secret_hex() != 54840.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if (lib.uniffi_scruple_cash_ffi_checksum_func_compute_htlc_digest_hex() != 32809.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
@@ -1189,6 +1219,9 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_scruple_cash_ffi_checksum_func_validate_mnemonic() != 5027.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_scruple_cash_ffi_checksum_func_verify_token_context() != 19528.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_scruple_cash_ffi_checksum_func_wallet_exists() != 55128.toShort()) {
@@ -1267,6 +1300,9 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_scruple_cash_ffi_checksum_method_ffiwallet_send_p2pk() != 59077.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_scruple_cash_ffi_checksum_method_ffiwallet_send_p2pk_with_context() != 8341.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_scruple_cash_ffi_checksum_method_ffiwallet_set_soft_balance_cap() != 62033.toShort()) {
@@ -1639,6 +1675,25 @@ public object FfiConverterString: FfiConverter<String, RustBuffer.ByValue> {
     }
 }
 
+/**
+ * @suppress
+ */
+public object FfiConverterByteArray: FfiConverterRustBuffer<ByteArray> {
+    override fun read(buf: ByteBuffer): ByteArray {
+        val len = buf.getInt()
+        val byteArr = ByteArray(len)
+        buf.get(byteArr)
+        return byteArr
+    }
+    override fun allocationSize(value: ByteArray): ULong {
+        return 4UL + value.size.toULong()
+    }
+    override fun write(value: ByteArray, buf: ByteBuffer) {
+        buf.putInt(value.size)
+        buf.put(value)
+    }
+}
+
 
 // This template implements a class for working with a Rust struct via a Pointer/Arc<T>
 // to the live Rust struct on the other side of the FFI.
@@ -1874,6 +1929,13 @@ public interface FfiWalletInterface {
      * `attested_epoch_timestamp + offset`.
      */
     suspend fun `sendP2pk`(`federationId`: kotlin.String, `amountGrains`: kotlin.ULong, `receiverPkHex`: kotlin.String, `locktimeOffsetSecs`: kotlin.ULong?, `memo`: kotlin.String): FfiSendResult
+    
+    /**
+     * Send an exact `amount_grains` note locked with a post-quantum SQIsign P2PK lock whose
+     * note secret is derived via SIP-0002 §3.7 `scruple-ecash-context-v1` from
+     * `(context_hash_hex, note_index = 0, salt_hex)`.
+     */
+    suspend fun `sendP2pkWithContext`(`federationId`: kotlin.String, `amountGrains`: kotlin.ULong, `receiverPkHex`: kotlin.String, `locktimeOffsetSecs`: kotlin.ULong?, `memo`: kotlin.String, `contextHashHex`: kotlin.String, `saltHex`: kotlin.String): FfiSendResult
     
     /**
      * Update the configurable per-federation soft balance cap (in grains).
@@ -2554,6 +2616,32 @@ open class FfiWallet: Disposable, AutoCloseable, FfiWalletInterface
             UniffiLib.INSTANCE.uniffi_scruple_cash_ffi_fn_method_ffiwallet_send_p2pk(
                 thisPtr,
                 FfiConverterString.lower(`federationId`),FfiConverterULong.lower(`amountGrains`),FfiConverterString.lower(`receiverPkHex`),FfiConverterOptionalULong.lower(`locktimeOffsetSecs`),FfiConverterString.lower(`memo`),
+            )
+        },
+        { future, callback, continuation -> UniffiLib.INSTANCE.ffi_scruple_cash_ffi_rust_future_poll_rust_buffer(future, callback, continuation) },
+        { future, continuation -> UniffiLib.INSTANCE.ffi_scruple_cash_ffi_rust_future_complete_rust_buffer(future, continuation) },
+        { future -> UniffiLib.INSTANCE.ffi_scruple_cash_ffi_rust_future_free_rust_buffer(future) },
+        // lift function
+        { FfiConverterTypeFfiSendResult.lift(it) },
+        // Error FFI converter
+        FfiWalletException.ErrorHandler,
+    )
+    }
+
+    
+    /**
+     * Send an exact `amount_grains` note locked with a post-quantum SQIsign P2PK lock whose
+     * note secret is derived via SIP-0002 §3.7 `scruple-ecash-context-v1` from
+     * `(context_hash_hex, note_index = 0, salt_hex)`.
+     */
+    @Throws(FfiWalletException::class)
+    @Suppress("ASSIGNED_BUT_NEVER_ACCESSED_VARIABLE")
+    override suspend fun `sendP2pkWithContext`(`federationId`: kotlin.String, `amountGrains`: kotlin.ULong, `receiverPkHex`: kotlin.String, `locktimeOffsetSecs`: kotlin.ULong?, `memo`: kotlin.String, `contextHashHex`: kotlin.String, `saltHex`: kotlin.String) : FfiSendResult {
+        return uniffiRustCallAsync(
+        callWithPointer { thisPtr ->
+            UniffiLib.INSTANCE.uniffi_scruple_cash_ffi_fn_method_ffiwallet_send_p2pk_with_context(
+                thisPtr,
+                FfiConverterString.lower(`federationId`),FfiConverterULong.lower(`amountGrains`),FfiConverterString.lower(`receiverPkHex`),FfiConverterOptionalULong.lower(`locktimeOffsetSecs`),FfiConverterString.lower(`memo`),FfiConverterString.lower(`contextHashHex`),FfiConverterString.lower(`saltHex`),
             )
         },
         { future, callback, continuation -> UniffiLib.INSTANCE.ffi_scruple_cash_ffi_rust_future_poll_rust_buffer(future, callback, continuation) },
@@ -3954,7 +4042,9 @@ data class FfiTokenNoteInfo (
     val `treeId`: kotlin.UInt, 
     val `leafIndex`: kotlin.UInt, 
     val `amountGrains`: kotlin.ULong, 
-    val `lock`: FfiTokenLockInfo
+    val `lock`: FfiTokenLockInfo, 
+    val `commitmentHex`: kotlin.String, 
+    val `nullifierHex`: kotlin.String
 ) {
     
     companion object
@@ -3970,6 +4060,8 @@ public object FfiConverterTypeFfiTokenNoteInfo: FfiConverterRustBuffer<FfiTokenN
             FfiConverterUInt.read(buf),
             FfiConverterULong.read(buf),
             FfiConverterTypeFfiTokenLockInfo.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
         )
     }
 
@@ -3977,7 +4069,9 @@ public object FfiConverterTypeFfiTokenNoteInfo: FfiConverterRustBuffer<FfiTokenN
             FfiConverterUInt.allocationSize(value.`treeId`) +
             FfiConverterUInt.allocationSize(value.`leafIndex`) +
             FfiConverterULong.allocationSize(value.`amountGrains`) +
-            FfiConverterTypeFfiTokenLockInfo.allocationSize(value.`lock`)
+            FfiConverterTypeFfiTokenLockInfo.allocationSize(value.`lock`) +
+            FfiConverterString.allocationSize(value.`commitmentHex`) +
+            FfiConverterString.allocationSize(value.`nullifierHex`)
     )
 
     override fun write(value: FfiTokenNoteInfo, buf: ByteBuffer) {
@@ -3985,6 +4079,8 @@ public object FfiConverterTypeFfiTokenNoteInfo: FfiConverterRustBuffer<FfiTokenN
             FfiConverterUInt.write(value.`leafIndex`, buf)
             FfiConverterULong.write(value.`amountGrains`, buf)
             FfiConverterTypeFfiTokenLockInfo.write(value.`lock`, buf)
+            FfiConverterString.write(value.`commitmentHex`, buf)
+            FfiConverterString.write(value.`nullifierHex`, buf)
     }
 }
 
@@ -5473,6 +5569,32 @@ public object FfiConverterMapUIntUInt: FfiConverterRustBuffer<Map<kotlin.UInt, k
 
 
         /**
+         * Compute a raw BLAKE3-256 digest (`64-hex`) over arbitrary bytes.
+         */ fun `blake3HashHex`(`data`: kotlin.ByteArray): kotlin.String {
+            return FfiConverterString.lift(
+    uniffiRustCall() { _status ->
+    UniffiLib.INSTANCE.uniffi_scruple_cash_ffi_fn_func_blake3_hash_hex(
+        FfiConverterByteArray.lower(`data`),_status)
+}
+    )
+    }
+    
+
+        /**
+         * Derive a SIP-0002 §3.7 context-bound note secret (`64-hex`):
+         * `BLAKE3("scruple-ecash-context-v1" || context_hash || u32_le(note_index) || salt)`.
+         */
+    @Throws(FfiWalletException::class) fun `computeContextSecretHex`(`contextHashHex`: kotlin.String, `noteIndex`: kotlin.UInt, `saltHex`: kotlin.String): kotlin.String {
+            return FfiConverterString.lift(
+    uniffiRustCallWithError(FfiWalletException) { _status ->
+    UniffiLib.INSTANCE.uniffi_scruple_cash_ffi_fn_func_compute_context_secret_hex(
+        FfiConverterString.lower(`contextHashHex`),FfiConverterUInt.lower(`noteIndex`),FfiConverterString.lower(`saltHex`),_status)
+}
+    )
+    }
+    
+
+        /**
          * Compute the BLAKE3 HTLC digest (`64-hex`) from a 32-byte preimage (`64-hex`).
          */
     @Throws(FfiWalletException::class) fun `computeHtlcDigestHex`(`preimageHex`: kotlin.String): kotlin.String {
@@ -5612,6 +5734,20 @@ public object FfiConverterMapUIntUInt: FfiConverterRustBuffer<Map<kotlin.UInt, k
     uniffiRustCall() { _status ->
     UniffiLib.INSTANCE.uniffi_scruple_cash_ffi_fn_func_validate_mnemonic(
         FfiConverterString.lower(`phrase`),_status)
+}
+    )
+    }
+    
+
+        /**
+         * Verify that every note `i` in a `scashA...` token has its 32-byte `secret` derived via
+         * SIP-0002 §3.7 `scruple-ecash-context-v1` from `(context_hash_hex, i, salt_hex)`.
+         */
+    @Throws(FfiWalletException::class) fun `verifyTokenContext`(`token`: kotlin.String, `contextHashHex`: kotlin.String, `saltHex`: kotlin.String): kotlin.Boolean {
+            return FfiConverterBoolean.lift(
+    uniffiRustCallWithError(FfiWalletException) { _status ->
+    UniffiLib.INSTANCE.uniffi_scruple_cash_ffi_fn_func_verify_token_context(
+        FfiConverterString.lower(`token`),FfiConverterString.lower(`contextHashHex`),FfiConverterString.lower(`saltHex`),_status)
 }
     )
     }

@@ -7,9 +7,10 @@ use std::time::Duration;
 use tokio::sync::Mutex;
 
 use scruple_cash_core::{
-    compute_htlc_digest, generate_mnemonic_24, parse_address_for_network, parse_mnemonic_24,
-    Hash32, LockDescriptor, Network, P2pkLock, TokenV1, ADDR_VERSION_MULTISIG_SQISIGN_L1,
-    DEFAULT_RESTORE_GAP_LIMIT, DUST_FLOOR, GRAINS_PER_SCRUPLE, PK_LEN,
+    blake3_hash, compute_context_secret, compute_htlc_digest, generate_mnemonic_24,
+    parse_address_for_network, parse_mnemonic_24, Hash32, LockDescriptor, Network, P2pkLock,
+    TokenV1, ADDR_VERSION_MULTISIG_SQISIGN_L1, DEFAULT_RESTORE_GAP_LIMIT, DUST_FLOOR,
+    GRAINS_PER_SCRUPLE, PK_LEN,
 };
 use scruple_cash_wallet::{Wallet, WalletStore};
 
@@ -302,7 +303,11 @@ impl FfiWallet {
                     })?
             }
         };
-        let refund_pk = w.sqisign_pubkey();
+        let refund_pk = if locktime == 0 {
+            [0u8; PK_LEN]
+        } else {
+            w.sqisign_pubkey()
+        };
         let lock = LockDescriptor::P2pk(P2pkLock {
             receiver_pk,
             locktime,
@@ -310,6 +315,54 @@ impl FfiWallet {
         });
         let res = w
             .send_with_lock(&fed_id, amount_grains, &memo, Some(lock))
+            .await?;
+        Ok(res.into())
+    }
+
+    /// Send an exact `amount_grains` note locked with a post-quantum SQIsign P2PK lock whose
+    /// note secret is derived via SIP-0002 §3.7 `scruple-ecash-context-v1` from
+    /// `(context_hash_hex, note_index = 0, salt_hex)`.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn send_p2pk_with_context(
+        &self,
+        federation_id: String,
+        amount_grains: u64,
+        receiver_pk_hex: String,
+        locktime_offset_secs: Option<u64>,
+        memo: String,
+        context_hash_hex: String,
+        salt_hex: String,
+    ) -> FfiResult<FfiSendResult> {
+        let fed_id = parse_hash32_hex("federation_id", &federation_id)?;
+        let receiver_pk = parse_pk83_hex("receiver_pk_hex", &receiver_pk_hex)?;
+        let context_hash = parse_hash32_hex("context_hash_hex", &context_hash_hex)?;
+        let salt = parse_hash32_hex("salt_hex", &salt_hex)?;
+        let secret = compute_context_secret(&context_hash, 0, &salt);
+        let mut w = self.inner.lock().await;
+        let locktime = match locktime_offset_secs {
+            None | Some(0) => 0,
+            Some(offset) => {
+                let _ = w.sync_federation(&fed_id).await?;
+                let attested_ts = w.attested_epoch_timestamp(&fed_id)?;
+                attested_ts
+                    .checked_add(offset)
+                    .ok_or_else(|| FfiWalletError::InvalidArgument {
+                        detail: "P2PK locktime overflow".into(),
+                    })?
+            }
+        };
+        let refund_pk = if locktime == 0 {
+            [0u8; PK_LEN]
+        } else {
+            w.sqisign_pubkey()
+        };
+        let lock = LockDescriptor::P2pk(P2pkLock {
+            receiver_pk,
+            locktime,
+            refund_pk,
+        });
+        let res = w
+            .send_with_lock_and_secret(&fed_id, amount_grains, &memo, Some(lock), Some(secret))
             .await?;
         Ok(res.into())
     }
@@ -617,6 +670,55 @@ pub fn validate_mnemonic(phrase: String) -> bool {
 pub fn compute_htlc_digest_hex(preimage_hex: String) -> FfiResult<String> {
     let preimage = parse_hash32_hex("preimage_hex", &preimage_hex)?;
     Ok(hex::encode(compute_htlc_digest(&preimage)))
+}
+
+/// Compute a raw BLAKE3-256 digest (`64-hex`) over arbitrary bytes.
+#[uniffi::export]
+pub fn blake3_hash_hex(data: Vec<u8>) -> String {
+    hex::encode(blake3_hash(&data))
+}
+
+/// Derive a SIP-0002 §3.7 context-bound note secret (`64-hex`):
+/// `BLAKE3("scruple-ecash-context-v1" || context_hash || u32_le(note_index) || salt)`.
+#[uniffi::export]
+pub fn compute_context_secret_hex(
+    context_hash_hex: String,
+    note_index: u32,
+    salt_hex: String,
+) -> FfiResult<String> {
+    let context_hash = parse_hash32_hex("context_hash_hex", &context_hash_hex)?;
+    let salt = parse_hash32_hex("salt_hex", &salt_hex)?;
+    Ok(hex::encode(compute_context_secret(
+        &context_hash,
+        note_index,
+        &salt,
+    )))
+}
+
+/// Verify that every note `i` in a `scashA...` token has its 32-byte `secret` derived via
+/// SIP-0002 §3.7 `scruple-ecash-context-v1` from `(context_hash_hex, i, salt_hex)`.
+#[uniffi::export]
+pub fn verify_token_context(
+    token: String,
+    context_hash_hex: String,
+    salt_hex: String,
+) -> FfiResult<bool> {
+    let context_hash = parse_hash32_hex("context_hash_hex", &context_hash_hex)?;
+    let salt = parse_hash32_hex("salt_hex", &salt_hex)?;
+    let decoded = TokenV1::decode_string(token.trim())?;
+    if decoded.notes.is_empty() {
+        return Ok(false);
+    }
+    for (i, note) in decoded.notes.iter().enumerate() {
+        let idx = u32::try_from(i).map_err(|_| FfiWalletError::InvalidArgument {
+            detail: "note index overflow".into(),
+        })?;
+        let expected = compute_context_secret(&context_hash, idx, &salt);
+        if note.secret != expected {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// Return protocol constants (`GRAINS_PER_SCRUPLE = 100_000_000`, `DUST_FLOOR = 5_000`).
