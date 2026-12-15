@@ -230,18 +230,21 @@ With `3-of-4` (`f = 1`) or `5-of-7` (`f = 2`), up to $f$ guardians can crash, re
 
 ### Day-2 Operational & Distributed Governance Subcommands
 
-In distributed mode, local state-mutating commands (`reset-circuit-breaker`, `reset-fast-confs`, `rotate-tree`, `prune-trees`, `enter-migrating`) are disabled so no single operator can diverge from consensus. Instead, `>= M` operators authorize governance actions out-of-band via **`scruple-mint gov`** (**sign -> combine -> submit**). No guardian key ever leaves its server, and none of the `gov` commands touch `federation.redb` (so they run live while `scruple-mint serve` is up):
+In distributed mode, local state-mutating commands (`reset-circuit-breaker`, `reset-fast-confs`, `rotate-tree`, `prune-trees`, `enter-migrating`) are disabled so no single operator can diverge from consensus. Instead, `>= M` operators authorize governance actions out-of-band via **`scruple-mint gov`** (**sign -> combine -> submit**). No guardian key ever leaves its server, and none of the `gov` commands touch `federation.redb` (so they run live while `scruple-mint serve` is up).
+
+A governance certificate stays valid until the federation's BFT `epoch_seq` passes its `--max-epoch-seq`, so a signed but unsubmitted certificate can be used later by whoever holds it. Keep the window short: read the current value from `bft_epoch_seq` in `GET /v1/info`, agree on a `--max-epoch-seq` a small margin above it, and sign a fresh certificate if it expires before submission. The consensus clock alone advances `epoch_seq` about once every 30 to 40 seconds, and every mint, swap and melt adds more, so a margin of 300 keeps a certificate usable for at most a few hours and less on a busy mint:
 
 ```bash
 # Inspect local federation status, policy_fingerprint, BFT epoch_seq, and solvency snapshot
 # (when `serve` is stopped; while live, query `GET /v1/info` and `GET /v1/reserves`)
+curl -s https://g1.example.com/v1/info | jq .bft_epoch_seq
 ./target/release/scruple-mint --network mainnet --data-dir /var/lib/scruple-mint/g1 status
 
 # Step 1 (Sign): Each of >= M operators signs the exact same action, --nonce, and --max-epoch-seq
 # on their own server (available actions: reset-circuit-breaker, reset-fast-confs,
 # force-rotate-tree, prune-tree --tree-id <ID>, enter-migrating --target-fed-id <HEX> --deadline-unix <TS>):
 ./target/release/scruple-mint --data-dir /var/lib/scruple-mint/g1 \
-  gov sign --nonce 1 --max-epoch-seq 50000 --out ./gov-g1.json \
+  gov sign --nonce 1 --max-epoch-seq <BFT_EPOCH_SEQ + 300> --out ./gov-g1.json \
   reset-circuit-breaker
 
 # Step 2 (Combine): Anyone merges >= M signed bundles using only federation.json (no private keys):
@@ -254,6 +257,6 @@ In distributed mode, local state-mutating commands (`reset-circuit-breaker`, `re
 
 # Example: initiate 90-day guardian rotation migration into a successor federation_id:
 ./target/release/scruple-mint --data-dir /var/lib/scruple-mint/g1 \
-  gov sign --nonce 2 --max-epoch-seq 50000 --out ./mig-g1.json \
+  gov sign --nonce 2 --max-epoch-seq <BFT_EPOCH_SEQ + 300> --out ./mig-g1.json \
   enter-migrating --target-fed-id <NEW_FED_ID_64_HEX> --deadline-unix <UNIX_TS>
 ```
