@@ -320,10 +320,22 @@ unsafe fn radix4_final_avx2<const INVERSE: bool>(data: &mut [[u64; 4]], c: GlCon
         };
         let t3 = gl_mul_j_avx2(diff13, c);
 
-        _mm256_storeu_si256(chunk[0].as_mut_ptr() as *mut __m256i, gl_add_avx2(t0, t2, c));
-        _mm256_storeu_si256(chunk[1].as_mut_ptr() as *mut __m256i, gl_sub_avx2(t0, t2, c));
-        _mm256_storeu_si256(chunk[2].as_mut_ptr() as *mut __m256i, gl_add_avx2(t1, t3, c));
-        _mm256_storeu_si256(chunk[3].as_mut_ptr() as *mut __m256i, gl_sub_avx2(t1, t3, c));
+        _mm256_storeu_si256(
+            chunk[0].as_mut_ptr() as *mut __m256i,
+            gl_add_avx2(t0, t2, c),
+        );
+        _mm256_storeu_si256(
+            chunk[1].as_mut_ptr() as *mut __m256i,
+            gl_sub_avx2(t0, t2, c),
+        );
+        _mm256_storeu_si256(
+            chunk[2].as_mut_ptr() as *mut __m256i,
+            gl_add_avx2(t1, t3, c),
+        );
+        _mm256_storeu_si256(
+            chunk[3].as_mut_ptr() as *mut __m256i,
+            gl_sub_avx2(t1, t3, c),
+        );
     }
 }
 
@@ -334,8 +346,14 @@ unsafe fn radix2_final_avx2(data: &mut [[u64; 4]], c: GlConsts) {
     for chunk in chunks {
         let x0 = _mm256_loadu_si256(chunk[0].as_ptr() as *const __m256i);
         let x1 = _mm256_loadu_si256(chunk[1].as_ptr() as *const __m256i);
-        _mm256_storeu_si256(chunk[0].as_mut_ptr() as *mut __m256i, gl_add_avx2(x0, x1, c));
-        _mm256_storeu_si256(chunk[1].as_mut_ptr() as *mut __m256i, gl_sub_avx2(x0, x1, c));
+        _mm256_storeu_si256(
+            chunk[0].as_mut_ptr() as *mut __m256i,
+            gl_add_avx2(x0, x1, c),
+        );
+        _mm256_storeu_si256(
+            chunk[1].as_mut_ptr() as *mut __m256i,
+            gl_sub_avx2(x0, x1, c),
+        );
     }
 }
 
@@ -354,8 +372,7 @@ pub unsafe fn execute_radix4_x4_avx2<const INVERSE: bool>(
     l1_block_len: usize,
 ) {
     debug_assert!(
-        data.iter()
-            .all(|row| row.iter().all(|&v| v < GOLDILOCKS_P)),
+        data.iter().all(|row| row.iter().all(|&v| v < GOLDILOCKS_P)),
         "execute_radix4_x4_avx2 requires canonical [0, P) inputs"
     );
     let c = GlConsts::new();

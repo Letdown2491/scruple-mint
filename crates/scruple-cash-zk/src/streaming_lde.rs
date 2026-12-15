@@ -28,7 +28,6 @@ use std::marker::PhantomData;
 use std::sync::Arc;
 
 use rayon::prelude::*;
-use zeroize::Zeroize;
 use winter_prover::{
     crypto::{hashers::Blake3_256, Hasher, MerkleTree, VectorCommitment},
     math::{
@@ -44,6 +43,7 @@ use winter_prover::{
     DefaultConstraintEvaluator, EvaluationFrame, StarkDomain, TraceInfo, TraceLde, TracePolyTable,
 };
 use winterfell::{AuxRandElements, PartitionOptions};
+use zeroize::Zeroize;
 
 type Blake3Hash = Blake3_256<BaseElement>;
 type Blake3Digest = <Blake3Hash as Hasher>::Digest;
@@ -321,11 +321,7 @@ impl Radix4NttU64<false> {
 }
 
 #[inline]
-fn radix4_stage_u64_x4<const INVERSE: bool>(
-    data: &mut [[u64; PACK]],
-    m: usize,
-    tw: &[[u64; 3]],
-) {
+fn radix4_stage_u64_x4<const INVERSE: bool>(data: &mut [[u64; PACK]], m: usize, tw: &[[u64; 3]]) {
     let q = m / 4;
     debug_assert_eq!(tw.len(), q);
     for chunk in data.chunks_exact_mut(m) {
@@ -1560,10 +1556,8 @@ where
         }
 
         let num_linear = linear_groups.len();
-        let linear_bs: Vec<BaseElement> = linear_groups
-            .iter()
-            .map(|g| g.linear_b.unwrap())
-            .collect();
+        let linear_bs: Vec<BaseElement> =
+            linear_groups.iter().map(|g| g.linear_b.unwrap()).collect();
 
         // Prepare Radix-4 DIF NTT (uses AVX2 4-wide canonical u64 NTT when available!).
         let avx2 = detect_avx2();
@@ -1860,7 +1854,8 @@ impl<E: FieldElement<BaseField = BaseElement>> StreamingConstraintCommitment<E> 
 
         let mut row_hashes = vec![Blake3Digest::default(); lde_domain_size];
         let batch_size = CONSTRAINT_COSET_BATCH.min(blowup);
-        let mut batch_powers: Vec<Vec<u64>> = (0..batch_size).map(|_| vec![0u64; trace_len]).collect();
+        let mut batch_powers: Vec<Vec<u64>> =
+            (0..batch_size).map(|_| vec![0u64; trace_len]).collect();
         let mut batch_ntt_bufs: Vec<Vec<[u64; PACK]>> = (0..batch_size * num_col_batches)
             .map(|_| vec![[0u64; PACK]; trace_len])
             .collect();
@@ -1898,56 +1893,52 @@ impl<E: FieldElement<BaseField = BaseElement>> StreamingConstraintCommitment<E> 
                 .enumerate()
                 .for_each(|(b, hashes)| {
                     let coset_bufs = &bufs_ref[b * num_col_batches..(b + 1) * num_col_batches];
-                    hashes
-                        .par_chunks_mut(ROW_TILE)
-                        .enumerate()
-                        .for_each_init(
-                            || {
-                                (
-                                    vec![0u8; ROW_TILE * row_byte_len],
-                                    vec![Blake3Digest::default(); num_partitions],
-                                )
-                            },
-                            |(tile_bytes, part_buf), (tile_idx, hash_chunk)| {
-                                let r_start = tile_idx * ROW_TILE;
-                                for i in 0..hash_chunk.len() {
-                                    let r = r_start + i;
-                                    let row_base = i * row_byte_len;
-                                    for cb in 0..full_col_batches {
-                                        let vals = coset_bufs[cb][r];
-                                        let off = row_base + cb * PACK * 8;
+                    hashes.par_chunks_mut(ROW_TILE).enumerate().for_each_init(
+                        || {
+                            (
+                                vec![0u8; ROW_TILE * row_byte_len],
+                                vec![Blake3Digest::default(); num_partitions],
+                            )
+                        },
+                        |(tile_bytes, part_buf), (tile_idx, hash_chunk)| {
+                            let r_start = tile_idx * ROW_TILE;
+                            for i in 0..hash_chunk.len() {
+                                let r = r_start + i;
+                                let row_base = i * row_byte_len;
+                                for cb in 0..full_col_batches {
+                                    let vals = coset_bufs[cb][r];
+                                    let off = row_base + cb * PACK * 8;
+                                    tile_bytes[off..off + 8]
+                                        .copy_from_slice(&gl_canonical(vals[0]).to_le_bytes());
+                                    tile_bytes[off + 8..off + 16]
+                                        .copy_from_slice(&gl_canonical(vals[1]).to_le_bytes());
+                                    tile_bytes[off + 16..off + 24]
+                                        .copy_from_slice(&gl_canonical(vals[2]).to_le_bytes());
+                                    tile_bytes[off + 24..off + 32]
+                                        .copy_from_slice(&gl_canonical(vals[3]).to_le_bytes());
+                                }
+                                if rem_base_cols > 0 {
+                                    let vals = coset_bufs[full_col_batches][r];
+                                    let base_off = row_base + full_col_batches * PACK * 8;
+                                    for c in 0..rem_base_cols {
+                                        let off = base_off + c * 8;
                                         tile_bytes[off..off + 8]
-                                            .copy_from_slice(&gl_canonical(vals[0]).to_le_bytes());
-                                        tile_bytes[off + 8..off + 16]
-                                            .copy_from_slice(&gl_canonical(vals[1]).to_le_bytes());
-                                        tile_bytes[off + 16..off + 24]
-                                            .copy_from_slice(&gl_canonical(vals[2]).to_le_bytes());
-                                        tile_bytes[off + 24..off + 32]
-                                            .copy_from_slice(&gl_canonical(vals[3]).to_le_bytes());
-                                    }
-                                    if rem_base_cols > 0 {
-                                        let vals = coset_bufs[full_col_batches][r];
-                                        let base_off = row_base + full_col_batches * PACK * 8;
-                                        for c in 0..rem_base_cols {
-                                            let off = base_off + c * 8;
-                                            tile_bytes[off..off + 8].copy_from_slice(
-                                                &gl_canonical(vals[c]).to_le_bytes(),
-                                            );
-                                        }
+                                            .copy_from_slice(&gl_canonical(vals[c]).to_le_bytes());
                                     }
                                 }
-                                hash_tile_rows(
-                                    tile_bytes,
-                                    hash_chunk,
-                                    row_byte_len,
-                                    num_cols,
-                                    partition_size,
-                                    ext_elem_bytes,
-                                    part_buf,
-                                    avx2,
-                                );
-                            },
-                        );
+                            }
+                            hash_tile_rows(
+                                tile_bytes,
+                                hash_chunk,
+                                row_byte_len,
+                                num_cols,
+                                partition_size,
+                                ext_elem_bytes,
+                                part_buf,
+                                avx2,
+                            );
+                        },
+                    );
                 });
 
             let hashes_ref: &[Vec<Blake3Digest>] = &batch_hashes[..cur_batch];
@@ -2032,7 +2023,9 @@ mod tests {
     use super::*;
     use crate::air::{AirPublicInputs, SwapMeltAir};
     use crate::trace::build_swap_melt_trace;
-    use crate::types::{InputNoteWitness, OutputNoteWitness, SwapMeltPublicInputs, SwapMeltWitness};
+    use crate::types::{
+        InputNoteWitness, OutputNoteWitness, SwapMeltPublicInputs, SwapMeltWitness,
+    };
 
     type QuadExt = QuadExtension<BaseElement>;
     type Blake3Coin = DefaultRandomCoin<Blake3Hash>;
@@ -2072,14 +2065,26 @@ mod tests {
             let mut cols: Vec<Vec<BaseElement>> = (0..PACK)
                 .map(|c| {
                     (0..n)
-                        .map(|i| BaseElement::new(((i as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15u64)).wrapping_add(c as u64 * 17)))
+                        .map(|i| {
+                            BaseElement::new(
+                                ((i as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15u64))
+                                    .wrapping_add(c as u64 * 17),
+                            )
+                        })
                         .collect()
                 })
                 .collect();
 
             let ntt_u64 = Radix4NttU64::<false>::new(n);
             let mut packed_u64: Vec<[u64; PACK]> = (0..n)
-                .map(|i| [cols[0][i].as_int(), cols[1][i].as_int(), cols[2][i].as_int(), cols[3][i].as_int()])
+                .map(|i| {
+                    [
+                        cols[0][i].as_int(),
+                        cols[1][i].as_int(),
+                        cols[2][i].as_int(),
+                        cols[3][i].as_int(),
+                    ]
+                })
                 .collect();
             let mut packed_u64_scalar = packed_u64.clone();
             ntt_u64.execute_x4(&mut packed_u64, detect_avx2());
@@ -2096,9 +2101,20 @@ mod tests {
                 fft::evaluate_poly(&mut cols[c], &twiddles);
                 for r in 0..n {
                     let m = permute_index(n, r);
-                    assert_eq!(gl_canonical(packed_u64[r][c]), cols[c][m].as_int(), "u64 AVX2 NTT mismatch n={n} c={c} r={r}");
-                    assert_eq!(gl_canonical(packed_u64_scalar[r][c]), cols[c][m].as_int(), "u64 scalar NTT mismatch n={n} c={c} r={r}");
-                    assert_eq!(packed_base[r][c], cols[c][m], "base NTT mismatch n={n} c={c} r={r}");
+                    assert_eq!(
+                        gl_canonical(packed_u64[r][c]),
+                        cols[c][m].as_int(),
+                        "u64 AVX2 NTT mismatch n={n} c={c} r={r}"
+                    );
+                    assert_eq!(
+                        gl_canonical(packed_u64_scalar[r][c]),
+                        cols[c][m].as_int(),
+                        "u64 scalar NTT mismatch n={n} c={c} r={r}"
+                    );
+                    assert_eq!(
+                        packed_base[r][c], cols[c][m],
+                        "base NTT mismatch n={n} c={c} r={r}"
+                    );
                 }
             }
 
@@ -2108,8 +2124,16 @@ mod tests {
             let (actual, actual_u64) = interpolate_columns_radix4_with_u64(&mat, detect_avx2());
             let (actual_scalar, _) = interpolate_columns_radix4_with_u64(&mat, None);
             for c in 0..PACK {
-                assert_eq!(actual.get_column(c), expected.get_column(c), "AVX2 iNTT mismatch n={n} c={c}");
-                assert_eq!(actual_scalar.get_column(c), expected.get_column(c), "scalar iNTT mismatch n={n} c={c}");
+                assert_eq!(
+                    actual.get_column(c),
+                    expected.get_column(c),
+                    "AVX2 iNTT mismatch n={n} c={c}"
+                );
+                assert_eq!(
+                    actual_scalar.get_column(c),
+                    expected.get_column(c),
+                    "scalar iNTT mismatch n={n} c={c}"
+                );
                 for j in 0..n {
                     assert_eq!(actual_u64[0][j][c], expected.get(c, j).as_int());
                 }
@@ -2129,7 +2153,10 @@ mod tests {
             }
             for k in 0..8 {
                 let expected = *blake3::hash(&rows_1080[k * 1080..(k + 1) * 1080]).as_bytes();
-                assert_eq!(out_1080[k], expected, "hash8_1080_avx2 mismatch at lane {k}");
+                assert_eq!(
+                    out_1080[k], expected,
+                    "hash8_1080_avx2 mismatch at lane {k}"
+                );
             }
 
             let mut blocks_64 = [0u8; 8 * 64];
@@ -2150,7 +2177,11 @@ mod tests {
                 .collect();
             let ref_tree = Blake3Vc::new(leaves.clone()).unwrap();
             let avx_tree = build_blake3_merkle_tree(leaves, Some(avx2));
-            assert_eq!(avx_tree.root(), ref_tree.root(), "AVX2 MerkleTree root mismatch");
+            assert_eq!(
+                avx_tree.root(),
+                ref_tree.root(),
+                "AVX2 MerkleTree root mismatch"
+            );
             let pos = [0usize, 1, 7, 1023, 1024, 2047];
             assert_eq!(
                 avx_tree.open_many(&pos).unwrap().1,

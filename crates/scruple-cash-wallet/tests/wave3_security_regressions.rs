@@ -1270,13 +1270,15 @@ async fn pr16_fast_byzantine_guardian_id_swap_and_active_in_retired_trees_blocke
                         return respond_json(200, &serde_json::to_string(&info).unwrap());
                     }
                     AttackMode::InjectActiveAsRetired => {
-                        info.trees.retired_trees.push(scruple_cash_core::RetiredTreeInfo {
-                            tree_id: info.trees.active_tree_id,
-                            final_root: [0xAA; 32],
-                            leaf_count: 1,
-                            retired_at_epoch: 1,
-                            sunset_unix: 2_000_000_000,
-                        });
+                        info.trees
+                            .retired_trees
+                            .push(scruple_cash_core::RetiredTreeInfo {
+                                tree_id: info.trees.active_tree_id,
+                                final_root: [0xAA; 32],
+                                leaf_count: 1,
+                                retired_at_epoch: 1,
+                                sunset_unix: 2_000_000_000,
+                            });
                         return respond_json(200, &serde_json::to_string(&info).unwrap());
                     }
                 }
@@ -1331,13 +1333,11 @@ async fn pr16_fast_byzantine_guardian_id_swap_and_active_in_retired_trees_blocke
         .sync_federation(&fed_id)
         .await
         .expect("honest quorum must reject active_tree_id in retired_trees");
-    assert!(
-        !synced2
-            .trees
-            .retired_trees
-            .iter()
-            .any(|t| t.tree_id == synced2.trees.active_tree_id)
-    );
+    assert!(!synced2
+        .trees
+        .retired_trees
+        .iter()
+        .any(|t| t.tree_id == synced2.trees.active_tree_id));
 }
 
 #[tokio::test]

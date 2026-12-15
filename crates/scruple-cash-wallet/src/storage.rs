@@ -634,8 +634,8 @@ impl WalletStore {
             WalletError::Crypto("wallet is encrypted; provide --passphrase".into())
         })?;
         let (salt, nonce, ct) = decode_encrypted_fields(&salt_hex, &nonce_hex, &ciphertext_hex)?;
-        let current_argon2 = argon2_params
-            == Some((ARGON2_M_COST_KIB, ARGON2_T_COST, ARGON2_P_COST));
+        let current_argon2 =
+            argon2_params == Some((ARGON2_M_COST_KIB, ARGON2_T_COST, ARGON2_P_COST));
         let cached_hit = if current_argon2 {
             self.cached_key
                 .lock()

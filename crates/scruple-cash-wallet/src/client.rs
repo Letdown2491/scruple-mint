@@ -316,8 +316,12 @@ impl FederationClient {
         self.post_json("/v1/mint/xsl", req, None).await
     }
 
-    pub async fn mint_with_guardian(&self, req: &MintRequest) -> WalletResult<(MintResponse, usize)> {
-        self.post_json_with_guardian("/v1/mint/xsl", req, None).await
+    pub async fn mint_with_guardian(
+        &self,
+        req: &MintRequest,
+    ) -> WalletResult<(MintResponse, usize)> {
+        self.post_json_with_guardian("/v1/mint/xsl", req, None)
+            .await
     }
 
     pub async fn swap(&self, req: &SwapRequest) -> WalletResult<SwapResponse> {

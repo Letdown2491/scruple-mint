@@ -1464,7 +1464,12 @@ impl Wallet {
         expected_cm: &Hash32,
         preferred_guardian: Option<usize>,
         known_root: Option<&VerifiedMerkleRoot>,
-    ) -> WalletResult<(MerklePath, Hash32, MerkleSubtreeResponse, VerifiedMerkleRoot)> {
+    ) -> WalletResult<(
+        MerklePath,
+        Hash32,
+        MerkleSubtreeResponse,
+        VerifiedMerkleRoot,
+    )> {
         let client = self.client_for(fed_id)?;
         let fed_key = hex::encode(fed_id);
         let info = self.federation_info(fed_id)?;
@@ -4251,8 +4256,10 @@ impl Wallet {
                     recovery_hints,
                 )
                 .await?;
-                let (swap_resp, swap_guardian) =
-                    self.client_for(fed_id)?.swap_with_guardian(&swap_req).await?;
+                let (swap_resp, swap_guardian) = self
+                    .client_for(fed_id)?
+                    .swap_with_guardian(&swap_req)
+                    .await?;
                 let swap_known_root = verify_swap_response_and_root(
                     &info,
                     &swap_resp,
@@ -4492,8 +4499,10 @@ impl Wallet {
         leaf_indices: &[u32],
     ) -> WalletResult<Vec<(PendingOutputNote, u32, MerklePath, Hash32)>> {
         let mut verified = Vec::with_capacity(outputs.len());
-        let mut bucket_cache: BTreeMap<(Hash32, u32, u32), (MerkleSubtreeResponse, VerifiedMerkleRoot)> =
-            BTreeMap::new();
+        let mut bucket_cache: BTreeMap<
+            (Hash32, u32, u32),
+            (MerkleSubtreeResponse, VerifiedMerkleRoot),
+        > = BTreeMap::new();
         for (pending, &leaf_idx) in outputs.iter().zip(leaf_indices.iter()) {
             let cm = compute_commitment(
                 &pending.fed_id,
@@ -4610,7 +4619,8 @@ impl Wallet {
             // Stay below the 2-input vs 3-input STARK cliff (128 vs 256 slots = 2x RAM & prove time):
             // when top 2 notes cover `target_grains`, prefer an exact 2-note match (0 change, zero
             // UTXO fragmentation) before falling back to largest-first.
-            if notes.len() >= 2 && notes[0].amount.saturating_add(notes[1].amount) >= target_grains {
+            if notes.len() >= 2 && notes[0].amount.saturating_add(notes[1].amount) >= target_grains
+            {
                 let mut lo = 0usize;
                 let mut hi = notes.len() - 1;
                 while lo < hi {
@@ -4672,11 +4682,7 @@ impl Wallet {
             })
             .collect();
         self.prepare_input_witnesses_for_specs_with_context(
-            fed_id,
-            in_tree_id,
-            &specs,
-            known_root,
-            None,
+            fed_id, in_tree_id, &specs, known_root, None,
         )
         .await
     }
@@ -5670,7 +5676,9 @@ mod tests {
         swapped.custody.guardians[1].guardian_id = 0;
 
         // With [swapped, honest, honest] (only 2 honest), quorum MUST NOT trigger!
-        assert!(try_extract_quorum_info(&[swapped.clone(), honest.clone(), honest.clone()]).is_none());
+        assert!(
+            try_extract_quorum_info(&[swapped.clone(), honest.clone(), honest.clone()]).is_none()
+        );
         // Once the 3rd honest arrives (even with different transient epoch/name/url), quorum picks honest!
         let mut honest_diff_transient = honest.clone();
         honest_diff_transient.epoch_id = 11;
@@ -5690,12 +5698,10 @@ mod tests {
         poisoned_meta.trees.retired_trees.clear();
         poisoned_meta.status = scruple_cash_core::FederationStatus::Migrating;
         poisoned_meta.migration_target_fed_id = Some([0xEE; 32]);
-        assert!(try_extract_quorum_info(&[
-            poisoned_meta.clone(),
-            honest.clone(),
-            honest.clone()
-        ])
-        .is_none());
+        assert!(
+            try_extract_quorum_info(&[poisoned_meta.clone(), honest.clone(), honest.clone()])
+                .is_none()
+        );
         honest.epoch_id = 12;
         let chosen2 = try_extract_quorum_info(&[
             poisoned_meta,

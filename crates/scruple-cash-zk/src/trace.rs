@@ -780,9 +780,15 @@ pub fn build_swap_melt_trace(
 
             // Sums are constant across steps 0..=234, updated at step 234, and constant across 235..256.
             let sum_split = 235;
-            fill_nz(&mut scols[COL_IN_SUM_LO][..sum_split], u64::from(sums.in_lo_pre));
+            fill_nz(
+                &mut scols[COL_IN_SUM_LO][..sum_split],
+                u64::from(sums.in_lo_pre),
+            );
             fill_nz(&mut scols[COL_IN_SUM_HI][..sum_split], sums.in_hi_pre);
-            fill_nz(&mut scols[COL_OUT_SUM_LO][..sum_split], u64::from(sums.out_lo_pre));
+            fill_nz(
+                &mut scols[COL_OUT_SUM_LO][..sum_split],
+                u64::from(sums.out_lo_pre),
+            );
             fill_nz(&mut scols[COL_OUT_SUM_HI][..sum_split], sums.out_hi_pre);
 
             let mut v = [
@@ -895,9 +901,15 @@ pub fn build_swap_melt_trace(
                     scols[COL_AUX][234] = CARRY_FE[sums.s234_carry as usize];
                 }
             }
-            fill_nz(&mut scols[COL_IN_SUM_LO][sum_split..], u64::from(sums.in_lo_post));
+            fill_nz(
+                &mut scols[COL_IN_SUM_LO][sum_split..],
+                u64::from(sums.in_lo_post),
+            );
             fill_nz(&mut scols[COL_IN_SUM_HI][sum_split..], sums.in_hi_post);
-            fill_nz(&mut scols[COL_OUT_SUM_LO][sum_split..], u64::from(sums.out_lo_post));
+            fill_nz(
+                &mut scols[COL_OUT_SUM_LO][sum_split..],
+                u64::from(sums.out_lo_post),
+            );
             fill_nz(&mut scols[COL_OUT_SUM_HI][sum_split..], sums.out_hi_post);
 
             // Steps 235..=250: message block m[k] bit packing witnesses

@@ -677,8 +677,7 @@ impl Air for SwapMeltAir {
         let base_lo_keep = is_qg + is_fin + is_s232_254;
         for i in 0..8 {
             let sel_x = periodic[P_SEL_X + i];
-            let keep_mask =
-                base_lo_keep - sel_x - periodic[P_SEL_Z + i] - periodic[P_SEL_FIN + i];
+            let keep_mask = base_lo_keep - sel_x - periodic[P_SEL_Z + i] - periodic[P_SEL_FIN + i];
             let cur_vi = cur[COL_V + i];
             let nxt_vi = nxt[COL_V + i];
             let iv_i = E::from(IV_FE[i]);
@@ -715,9 +714,8 @@ impl Air for SwapMeltAir {
                 15 => nxt_vi - next_flags,
                 _ => unreachable!(),
             };
-            result[72 + i] = keep_mask * (nxt_vi - cur_vi)
-                + sel_x * (nxt_vi - a_val)
-                + is_s255 * init_diff;
+            result[72 + i] =
+                keep_mask * (nxt_vi - cur_vi) + sel_x * (nxt_vi - a_val) + is_s255 * init_diff;
         }
 
         // 88..104: m[0..16] constant on steps 0..=254
@@ -734,13 +732,12 @@ impl Air for SwapMeltAir {
         let exit_to_out = cur[COL_BITS_Z + 4];
 
         // 104..112: reg_a[0..8] constancy & capture
-        let a_keep = not_s255
-            + is_s255 * (s_noteid + s_cm0 + s_cm1 + s_nf0 + s_nf1 + s_mnode0 + s_out0);
+        let a_keep =
+            not_s255 + is_s255 * (s_noteid + s_cm0 + s_cm1 + s_nf0 + s_nf1 + s_mnode0 + s_out0);
         let a_cap = is_s255 * (s_mleaf + s_mnode1 * (one - is_lvl27));
         for w in 0..8 {
             let nxt_a = nxt[COL_A + w];
-            result[104 + w] =
-                a_keep * (nxt_a - cur[COL_A + w]) + a_cap * (nxt_a - cur[COL_V + w]);
+            result[104 + w] = a_keep * (nxt_a - cur[COL_A + w]) + a_cap * (nxt_a - cur[COL_V + w]);
         }
 
         // 112..120: reg_b[0..8] constancy & capture
@@ -748,8 +745,7 @@ impl Air for SwapMeltAir {
         let b_cap = is_s255 * (s_noteid + s_cm1);
         for w in 0..8 {
             let nxt_b = nxt[COL_B + w];
-            result[112 + w] =
-                b_keep * (nxt_b - cur[COL_B + w]) + b_cap * (nxt_b - cur[COL_V + w]);
+            result[112 + w] = b_keep * (nxt_b - cur[COL_B + w]) + b_cap * (nxt_b - cur[COL_V + w]);
         }
 
         // 120..123: amt_lo, amt_hi, dir_bit constancy
@@ -888,9 +884,8 @@ impl Air for SwapMeltAir {
         cm1_head_a += pk[7] * cur[COL_V + 15];
 
         // s_nf0 (k = 13..=15)
-        let nf0_a = pk[13] * E::from(self.nf_w13_shifted)
-            + pk[14] * cur[COL_B]
-            + pk[15] * cur[COL_B + 1];
+        let nf0_a =
+            pk[13] * E::from(self.nf_w13_shifted) + pk[14] * cur[COL_B] + pk[15] * cur[COL_B + 1];
         let nf0_z = pk[13] * cur[COL_B] + pk[14] * cur[COL_B + 1] + pk[15] * cur[COL_B + 2];
 
         // Shared pk[5] * V1_LO16_SHIFTED for s_mleaf and s_mnode0.
@@ -995,8 +990,7 @@ impl Air for SwapMeltAir {
         result[141] = is_s255 * (one - is_lvl27) * (lvl_m27 * aux - one);
         result[142] = is_s255 * (cur[COL_NOTE_REM] - b1 - (b2 + b2));
         result[143] = is_s255 * (no_in - (one - b1) * (one - b2));
-        result[144] =
-            is_254_or_255 * (cur[COL_OUT_REM] - b3 - (b4 + b4) - E::from(FOUR_FE) * b5);
+        result[144] = is_254_or_255 * (cur[COL_OUT_REM] - b3 - (b4 + b4) - E::from(FOUR_FE) * b5);
         result[145] = is_254_or_255 * (no_out_lo - (one - b3) * (one - b4));
         result[146] = is_254_or_255 * (no_out - no_out_lo * (one - b5));
         result[147] = is_s255 * (exit_mnode - s_mnode1 * is_lvl27);
@@ -1314,8 +1308,16 @@ mod tests {
         let s_mleaf = cur[COL_S_MLEAF];
         let s_mnode0 = cur[COL_S_MNODE0];
         let s_mnode1 = cur[COL_S_MNODE1];
-        let s_out0 = if has_outputs { cur[COL_S_OUT0] } else { E::ZERO };
-        let s_out1 = if has_outputs { cur[COL_S_OUT1] } else { E::ZERO };
+        let s_out0 = if has_outputs {
+            cur[COL_S_OUT0]
+        } else {
+            E::ZERO
+        };
+        let s_out1 = if has_outputs {
+            cur[COL_S_OUT1]
+        } else {
+            E::ZERO
+        };
         let s_active = s_noteid
             + s_cm0
             + s_cm1
@@ -1336,8 +1338,16 @@ mod tests {
         let nxt_mleaf = nxt[COL_S_MLEAF];
         let nxt_mnode0 = nxt[COL_S_MNODE0];
         let nxt_mnode1 = nxt[COL_S_MNODE1];
-        let nxt_out0 = if has_outputs { nxt[COL_S_OUT0] } else { E::ZERO };
-        let nxt_out1 = if has_outputs { nxt[COL_S_OUT1] } else { E::ZERO };
+        let nxt_out0 = if has_outputs {
+            nxt[COL_S_OUT0]
+        } else {
+            E::ZERO
+        };
+        let nxt_out1 = if has_outputs {
+            nxt[COL_S_OUT1]
+        } else {
+            E::ZERO
+        };
         let next_is_b1 = nxt_cm1 + nxt_nf1 + nxt_mnode1 + nxt_out1;
 
         for i in 0..8 {
@@ -1457,8 +1467,7 @@ mod tests {
             + is_s234
                 * ((one - s_out0 - is_slot0) * (nxt[COL_OUT_SUM_HI] - cur[COL_OUT_SUM_HI])
                     + is_slot0 * (nxt[COL_OUT_SUM_HI] - cur[COL_OUT_SUM_HI] - out_hi_add_e)
-                    + s_out0
-                        * (nxt[COL_OUT_SUM_HI] - cur[COL_OUT_SUM_HI] - cur[COL_AMT_HI] - aux));
+                    + s_out0 * (nxt[COL_OUT_SUM_HI] - cur[COL_OUT_SUM_HI] - cur[COL_AMT_HI] - aux));
         result[134] = is_s234
             * (s_cm0 * (nxt[COL_IN_SUM_LO] - a_val) + s_out0 * (nxt[COL_OUT_SUM_LO] - a_val));
 
@@ -1747,10 +1756,8 @@ mod tests {
 
             // 2. Test over QuadExtension<BaseElement> at random OOD points (simulating verifier).
             for _ in 0..4 {
-                let z = QuadExtension::new(
-                    BaseElement::new(next_u64()),
-                    BaseElement::new(next_u64()),
-                );
+                let z =
+                    QuadExtension::new(BaseElement::new(next_u64()), BaseElement::new(next_u64()));
                 let ref_p: Vec<QuadExtension<BaseElement>> =
                     ref_polys.iter().map(|p| polynom::eval(p, z)).collect();
                 let opt_p: Vec<QuadExtension<BaseElement>> =
