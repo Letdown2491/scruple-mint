@@ -1835,6 +1835,7 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
             BftAction::ProposeMeltBatch { .. } => {
                 self.validate_bft_propose_melt_batch(
                     guard,
+                    state.next_batch_seq,
                     proposal_ts,
                     action,
                     is_replay,
@@ -2037,6 +2038,7 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
     fn validate_bft_propose_melt_batch(
         &self,
         guard: &mut EngineMutable,
+        local_next_batch_seq: u64,
         proposal_ts: u64,
         action: &BftAction,
         is_replay: bool,
@@ -2195,7 +2197,7 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
                     "melt batch id {batch_id:?} is not canonical mb_<16 lowercase hex digits>"
                 ))
             })?;
-            let local_next = self.load_state()?.next_batch_seq;
+            let local_next = local_next_batch_seq;
             let max_seq = local_next.saturating_add(MAX_MELT_BATCH_SEQ_SKEW);
             if seq > max_seq {
                 return Err(FedError::InvalidRequest(format!(

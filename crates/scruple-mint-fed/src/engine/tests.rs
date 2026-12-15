@@ -7701,7 +7701,7 @@ fn propose_melt_batch_rejects_far_ahead_or_non_canonical_batch_id() {
         }
     }
 
-    // The furthest allowed jump still commits, and an honest id commits normally.
+    // The furthest allowed jump still commits on every guardian.
     let mut edge = honest.clone();
     if let BftAction::ProposeMeltBatch { batch_id, .. } = &mut edge {
         *batch_id = format!("mb_{:016x}", 1 + MAX_MELT_BATCH_SEQ_SKEW);
