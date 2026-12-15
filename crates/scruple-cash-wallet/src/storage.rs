@@ -4,9 +4,11 @@
 //! ChaCha20-Poly1305 passphrase encryption.
 
 use std::collections::BTreeMap;
+use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 use argon2::{Algorithm, Argon2, Params, Version};
 use chacha20poly1305::aead::{Aead, KeyInit};
@@ -442,12 +444,40 @@ fn derive_wallet_enc_key_legacy(passphrase: &str, salt: &[u8; 16]) -> Zeroizing<
     key
 }
 
+/// Maximum number of encrypted saves per cached Argon2id salt before rotating to a fresh salt
+/// and derived key (defense-in-depth well below ChaCha20-Poly1305's 96-bit random nonce birthday
+/// bound). Concurrent processes should serialize access with [`WalletStore::lock_wallet_dir`].
+const MAX_SAVES_PER_CACHED_SALT: u32 = 1_024;
+const MAX_NONCE_DRAW_ATTEMPTS: usize = 8;
+
+#[derive(Clone)]
+struct CachedArgon2Key {
+    salt: [u8; 16],
+    key: Zeroizing<[u8; 32]>,
+    last_nonce: Option<[u8; 12]>,
+    saves_with_salt: u32,
+}
+
 /// On-disk wallet persistence manager with `fsync`-hardened atomic writes and optional Argon2id +
 /// ChaCha20-Poly1305 passphrase encryption.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct WalletStore {
     path: PathBuf,
     passphrase: Option<Zeroizing<String>>,
+    /// Cache for the Argon2id key derived under the current `(ARGON2_M_COST_KIB, ARGON2_T_COST,
+    /// ARGON2_P_COST)` parameters so repeated `save()` calls reuse the derived key up to
+    /// `MAX_SAVES_PER_CACHED_SALT` writes while always drawing a fresh CSPRNG 12-byte
+    /// ChaCha20-Poly1305 nonce on every write (and rotating salt automatically on threshold).
+    cached_key: Arc<Mutex<Option<CachedArgon2Key>>>,
+}
+
+impl fmt::Debug for WalletStore {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WalletStore")
+            .field("path", &self.path)
+            .field("encrypted", &self.passphrase.is_some())
+            .finish()
+    }
 }
 
 impl WalletStore {
@@ -455,6 +485,7 @@ impl WalletStore {
         Self {
             path: wallet_dir.as_ref().join(WALLET_STATE_FILE),
             passphrase: passphrase.filter(|p| !p.is_empty()).map(Zeroizing::new),
+            cached_key: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -504,21 +535,8 @@ impl WalletStore {
                     serde_json::to_vec(data)
                         .map_err(|e| WalletError::Storage(format!("serialize wallet: {e}")))?,
                 );
-                let mut salt = [0u8; 16];
-                let mut nonce = [0u8; 12];
-                OsRng.fill_bytes(&mut salt);
-                OsRng.fill_bytes(&mut nonce);
-                let key = derive_wallet_enc_key_argon2id(
-                    pass.as_str(),
-                    &salt,
-                    ARGON2_M_COST_KIB,
-                    ARGON2_T_COST,
-                    ARGON2_P_COST,
-                )?;
-                let cipher = ChaCha20Poly1305::new(Key::from_slice(key.as_ref()));
-                let ciphertext = cipher
-                    .encrypt(Nonce::from_slice(&nonce), plaintext.as_slice())
-                    .map_err(|_| WalletError::Crypto("wallet AEAD encryption failed".into()))?;
+                let (salt, nonce, ciphertext) =
+                    self.encrypt_wallet_plaintext(pass.as_str(), plaintext.as_slice())?;
                 DiskEnvelopeRef::EncryptedArgon2idChaCha20Poly1305 {
                     salt_hex: hex::encode(salt),
                     nonce_hex: hex::encode(nonce),
@@ -587,7 +605,12 @@ impl WalletStore {
             .map_err(|e| WalletError::Storage(format!("corrupt wallet file: {e}")))?;
 
         let (salt_hex, nonce_hex, ciphertext_hex, argon2_params) = match envelope {
-            DiskEnvelope::Plain { data } => return Ok(*data),
+            DiskEnvelope::Plain { data } => {
+                if let Ok(mut guard) = self.cached_key.lock() {
+                    *guard = None;
+                }
+                return Ok(*data);
+            }
             DiskEnvelope::EncryptedArgon2idChaCha20Poly1305 {
                 salt_hex,
                 nonce_hex,
@@ -611,14 +634,100 @@ impl WalletStore {
             WalletError::Crypto("wallet is encrypted; provide --passphrase".into())
         })?;
         let (salt, nonce, ct) = decode_encrypted_fields(&salt_hex, &nonce_hex, &ciphertext_hex)?;
-        let key = match argon2_params {
-            Some((m_cost_kib, t_cost, p_cost)) => {
+        let current_argon2 =
+            argon2_params == Some((ARGON2_M_COST_KIB, ARGON2_T_COST, ARGON2_P_COST));
+        let cached_hit = if current_argon2 {
+            self.cached_key
+                .lock()
+                .ok()
+                .and_then(|g| g.as_ref().filter(|c| c.salt == salt).map(|c| c.key.clone()))
+        } else {
+            None
+        };
+        let key = match (cached_hit, argon2_params) {
+            (Some(k), _) => k,
+            (None, Some((m_cost_kib, t_cost, p_cost))) => {
                 derive_wallet_enc_key_argon2id(pass.as_str(), &salt, m_cost_kib, t_cost, p_cost)?
             }
-            None => derive_wallet_enc_key_legacy(pass.as_str(), &salt),
+            (None, None) => derive_wallet_enc_key_legacy(pass.as_str(), &salt),
         };
-        decrypt_wallet_json(&key, &nonce, &ct)
+        let data = decrypt_wallet_json(&key, &nonce, &ct)?;
+        if let Ok(mut guard) = self.cached_key.lock() {
+            if current_argon2 {
+                let prev_saves = guard
+                    .as_ref()
+                    .filter(|c| c.salt == salt)
+                    .map_or(0, |c| c.saves_with_salt);
+                *guard = Some(CachedArgon2Key {
+                    salt,
+                    key,
+                    last_nonce: Some(nonce),
+                    saves_with_salt: prev_saves,
+                });
+            } else {
+                *guard = None;
+            }
+        }
+        Ok(data)
     }
+
+    fn encrypt_wallet_plaintext(
+        &self,
+        passphrase: &str,
+        plaintext: &[u8],
+    ) -> WalletResult<([u8; 16], [u8; 12], Vec<u8>)> {
+        if let Ok(mut guard) = self.cached_key.lock() {
+            if let Some(cached) = guard.as_mut() {
+                if cached.saves_with_salt < MAX_SAVES_PER_CACHED_SALT {
+                    let nonce = draw_fresh_nonce(cached.last_nonce)?;
+                    cached.last_nonce = Some(nonce);
+                    cached.saves_with_salt += 1;
+                    let cipher = ChaCha20Poly1305::new(Key::from_slice(cached.key.as_ref()));
+                    let ciphertext = cipher
+                        .encrypt(Nonce::from_slice(&nonce), plaintext)
+                        .map_err(|_| WalletError::Crypto("wallet AEAD encryption failed".into()))?;
+                    return Ok((cached.salt, nonce, ciphertext));
+                }
+            }
+        }
+
+        let mut salt = [0u8; 16];
+        OsRng.fill_bytes(&mut salt);
+        let key = derive_wallet_enc_key_argon2id(
+            passphrase,
+            &salt,
+            ARGON2_M_COST_KIB,
+            ARGON2_T_COST,
+            ARGON2_P_COST,
+        )?;
+        let nonce = draw_fresh_nonce(None)?;
+        let cipher = ChaCha20Poly1305::new(Key::from_slice(key.as_ref()));
+        let ciphertext = cipher
+            .encrypt(Nonce::from_slice(&nonce), plaintext)
+            .map_err(|_| WalletError::Crypto("wallet AEAD encryption failed".into()))?;
+        if let Ok(mut guard) = self.cached_key.lock() {
+            *guard = Some(CachedArgon2Key {
+                salt,
+                key,
+                last_nonce: Some(nonce),
+                saves_with_salt: 1,
+            });
+        }
+        Ok((salt, nonce, ciphertext))
+    }
+}
+
+fn draw_fresh_nonce(prev: Option<[u8; 12]>) -> WalletResult<[u8; 12]> {
+    let mut nonce = [0u8; 12];
+    for _ in 0..MAX_NONCE_DRAW_ATTEMPTS {
+        OsRng.fill_bytes(&mut nonce);
+        if prev != Some(nonce) {
+            return Ok(nonce);
+        }
+    }
+    Err(WalletError::Crypto(
+        "CSPRNG failed to produce a distinct ChaCha20-Poly1305 nonce".into(),
+    ))
 }
 
 fn decode_encrypted_fields(
@@ -687,5 +796,50 @@ mod tests {
 
         let missing = WalletStore::new(dir.path(), None);
         assert!(matches!(missing.load(), Err(WalletError::Crypto(_))));
+    }
+
+    #[test]
+    fn encrypted_wallet_caches_argon2id_key_with_fresh_nonce_every_save() {
+        let dir = tempfile::tempdir().unwrap();
+        let mnemonic = generate_mnemonic_24().unwrap().to_string();
+        let mut data = WalletData::new(
+            Network::Devnet,
+            mnemonic.clone(),
+            DEFAULT_SOFT_BALANCE_CAP_GRAINS,
+        );
+        let fed = [0x99u8; 32];
+
+        let store = WalletStore::new(dir.path(), Some("session-cache-passphrase".into()));
+        store.save(&data).unwrap();
+        let env1: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(store.path()).unwrap()).unwrap();
+
+        let _ = data.counters.allocate_next(&fed, 0).unwrap();
+        store.save(&data).unwrap();
+        let env2: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(store.path()).unwrap()).unwrap();
+
+        // Same session reuses salt/derived key but MUST generate a fresh AEAD nonce!
+        assert_eq!(env1["salt_hex"], env2["salt_hex"]);
+        assert_ne!(env1["nonce_hex"], env2["nonce_hex"]);
+        assert_ne!(env1["ciphertext_hex"], env2["ciphertext_hex"]);
+
+        // A brand-new uncached WalletStore must decrypt cleanly using standard Argon2id format.
+        let fresh_store = WalletStore::new(dir.path(), Some("session-cache-passphrase".into()));
+        let loaded = fresh_store.load().unwrap();
+        assert_eq!(loaded.mnemonic, mnemonic);
+        assert_eq!(loaded.counters.peek(&fed, 0), 1);
+
+        // Saving from the newly opened store reuses the loaded salt/key with another fresh nonce.
+        let mut data2 = loaded;
+        let _ = data2.counters.allocate_next(&fed, 0).unwrap();
+        fresh_store.save(&data2).unwrap();
+        let env3: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(fresh_store.path()).unwrap()).unwrap();
+        assert_eq!(env2["salt_hex"], env3["salt_hex"]);
+        assert_ne!(env2["nonce_hex"], env3["nonce_hex"]);
+
+        let verify_store = WalletStore::new(dir.path(), Some("session-cache-passphrase".into()));
+        assert_eq!(verify_store.load().unwrap().counters.peek(&fed, 0), 2);
     }
 }

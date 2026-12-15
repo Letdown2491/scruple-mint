@@ -27,6 +27,10 @@ struct GatewayErrorBody {
 #[derive(Debug)]
 pub struct FederationClient {
     http: Client,
+    /// Unpooled client (`pool_max_idle_per_host(0)`) used for §8.5 privacy-sensitive queries
+    /// (`/v1/checkstate`, `/v1/restore`, `/v1/merkle/subtree`) so they never reuse persistent
+    /// TCP/TLS sockets with L1-linked `mint`/`melt`/`swap` requests.
+    privacy_http: Client,
     urls: Vec<String>,
     cursor: AtomicUsize,
 }
@@ -35,14 +39,54 @@ impl Clone for FederationClient {
     fn clone(&self) -> Self {
         Self {
             http: self.http.clone(),
+            privacy_http: self.privacy_http.clone(),
             urls: self.urls.clone(),
             cursor: AtomicUsize::new(self.cursor.load(Ordering::Relaxed)),
         }
     }
 }
 
+/// Build a configured `reqwest::Client` tuned for multi-guardian HTTP keep-alive reuse.
+///
+/// Disables HTTP redirects (`Policy::none()`) to prevent SSRF, quorum vote redirect spoofing,
+/// and HTLC preimage / POST-body exfiltration, and bounds idle pool lifetime to 30s (below
+/// typical 60s–65s reverse-proxy timeouts).
+pub(crate) fn build_http_client() -> WalletResult<Client> {
+    Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(30))
+        .connect_timeout(Duration::from_secs(10))
+        .pool_idle_timeout(Duration::from_secs(30))
+        .pool_max_idle_per_host(8)
+        .tcp_keepalive(Duration::from_secs(30))
+        .tcp_nodelay(true)
+        .build()
+        .map_err(|e| WalletError::Transport(format!("failed to build HTTP client: {e}")))
+}
+
+/// Build a non-pooled `reqwest::Client` (no idle keep-alive reuse, no redirects) for SIP-0002
+/// §8.5 privacy-sensitive read queries (`/v1/checkstate`, `/v1/restore`, `/v1/merkle/subtree`).
+pub(crate) fn build_privacy_http_client() -> WalletResult<Client> {
+    Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(30))
+        .connect_timeout(Duration::from_secs(10))
+        .pool_max_idle_per_host(0)
+        .tcp_nodelay(true)
+        .build()
+        .map_err(|e| WalletError::Transport(format!("failed to build privacy HTTP client: {e}")))
+}
+
 impl FederationClient {
     pub fn new(urls: Vec<String>) -> WalletResult<Self> {
+        Self::with_http_clients(build_http_client()?, build_privacy_http_client()?, urls)
+    }
+
+    pub(crate) fn with_http_clients(
+        http: Client,
+        privacy_http: Client,
+        urls: Vec<String>,
+    ) -> WalletResult<Self> {
         let cleaned: Vec<String> = urls
             .into_iter()
             .map(|u| u.trim().trim_end_matches('/').to_string())
@@ -53,13 +97,9 @@ impl FederationClient {
                 "at least one guardian URL is required".into(),
             ));
         }
-        let http = Client::builder()
-            .timeout(Duration::from_secs(30))
-            .connect_timeout(Duration::from_secs(10))
-            .build()
-            .map_err(|e| WalletError::Transport(format!("failed to build HTTP client: {e}")))?;
         Ok(Self {
             http,
+            privacy_http,
             urls: cleaned,
             cursor: AtomicUsize::new(0),
         })
@@ -75,8 +115,9 @@ impl FederationClient {
         (0..n).map(|offset| (start + offset) % n).collect()
     }
 
-    async fn send_with_failover<T: DeserializeOwned>(
+    async fn send_with_failover_client<T: DeserializeOwned>(
         &self,
+        client: &Client,
         path: &str,
         preferred_guardian: Option<usize>,
         build: impl Fn(&Client, &str) -> reqwest::RequestBuilder,
@@ -84,7 +125,7 @@ impl FederationClient {
         let mut last_err = None;
         for idx in self.ordered_indices(preferred_guardian) {
             let url = format!("{}{path}", self.urls[idx]);
-            match build(&self.http, &url).send().await {
+            match build(client, &url).send().await {
                 Ok(resp) => match decode_response(resp).await {
                     Ok(val) => return Ok((val, idx)),
                     Err(err) if is_failover_error(&err) => {
@@ -102,8 +143,19 @@ impl FederationClient {
         ))
     }
 
-    async fn send_at<T: DeserializeOwned>(
+    async fn send_with_failover<T: DeserializeOwned>(
         &self,
+        path: &str,
+        preferred_guardian: Option<usize>,
+        build: impl Fn(&Client, &str) -> reqwest::RequestBuilder,
+    ) -> WalletResult<(T, usize)> {
+        self.send_with_failover_client(&self.http, path, preferred_guardian, build)
+            .await
+    }
+
+    async fn send_at_client<T: DeserializeOwned>(
+        &self,
+        client: &Client,
         path: &str,
         guardian_idx: usize,
         build: impl Fn(&Client, &str) -> reqwest::RequestBuilder,
@@ -112,11 +164,21 @@ impl FederationClient {
             WalletError::InvalidArgument(format!("guardian index {guardian_idx} out of range"))
         })?;
         let url = format!("{base}{path}");
-        let resp = build(&self.http, &url)
+        let resp = build(client, &url)
             .send()
             .await
             .map_err(|e| WalletError::Transport(format!("{url}: {e}")))?;
         decode_response(resp).await
+    }
+
+    async fn send_at<T: DeserializeOwned>(
+        &self,
+        path: &str,
+        guardian_idx: usize,
+        build: impl Fn(&Client, &str) -> reqwest::RequestBuilder,
+    ) -> WalletResult<T> {
+        self.send_at_client(&self.http, path, guardian_idx, build)
+            .await
     }
 
     async fn get_json<T: DeserializeOwned>(
@@ -160,16 +222,6 @@ impl FederationClient {
         guardian_idx: usize,
     ) -> WalletResult<T> {
         self.send_at(path, guardian_idx, |http, url| http.get(url))
-            .await
-    }
-
-    async fn post_json_at<Req: Serialize, Resp: DeserializeOwned>(
-        &self,
-        path: &str,
-        body: &Req,
-        guardian_idx: usize,
-    ) -> WalletResult<Resp> {
-        self.send_at(path, guardian_idx, |http, url| http.post(url).json(body))
             .await
     }
 
@@ -218,11 +270,15 @@ impl FederationClient {
         bucket_index: u32,
         preferred_guardian: Option<usize>,
     ) -> WalletResult<MerkleSubtreeResponse> {
-        self.get_json(
-            &format!("/v1/merkle/subtree/{tree_id}/{bucket_index}"),
-            preferred_guardian,
-        )
-        .await
+        let (val, _) = self
+            .send_with_failover_client(
+                &self.privacy_http,
+                &format!("/v1/merkle/subtree/{tree_id}/{bucket_index}"),
+                preferred_guardian,
+                |http, url| http.get(url),
+            )
+            .await?;
+        Ok(val)
     }
 
     pub async fn merkle_path(
@@ -258,6 +314,14 @@ impl FederationClient {
 
     pub async fn mint(&self, req: &MintRequest) -> WalletResult<MintResponse> {
         self.post_json("/v1/mint/xsl", req, None).await
+    }
+
+    pub async fn mint_with_guardian(
+        &self,
+        req: &MintRequest,
+    ) -> WalletResult<(MintResponse, usize)> {
+        self.post_json_with_guardian("/v1/mint/xsl", req, None)
+            .await
     }
 
     pub async fn swap(&self, req: &SwapRequest) -> WalletResult<SwapResponse> {
@@ -298,8 +362,15 @@ impl FederationClient {
         req: &CheckStateRequest,
         preferred_guardian: Option<usize>,
     ) -> WalletResult<CheckStateResponse> {
-        self.post_json("/v1/checkstate", req, preferred_guardian)
-            .await
+        let (val, _) = self
+            .send_with_failover_client(
+                &self.privacy_http,
+                "/v1/checkstate",
+                preferred_guardian,
+                |http, url| http.post(url).json(req),
+            )
+            .await?;
+        Ok(val)
     }
 
     pub async fn check_state_at(
@@ -307,7 +378,13 @@ impl FederationClient {
         req: &CheckStateRequest,
         guardian_idx: usize,
     ) -> WalletResult<CheckStateResponse> {
-        self.post_json_at("/v1/checkstate", req, guardian_idx).await
+        self.send_at_client(
+            &self.privacy_http,
+            "/v1/checkstate",
+            guardian_idx,
+            |http, url| http.post(url).json(req),
+        )
+        .await
     }
 
     pub async fn restore(
@@ -315,7 +392,15 @@ impl FederationClient {
         req: &RestoreRequest,
         preferred_guardian: Option<usize>,
     ) -> WalletResult<RestoreResponse> {
-        self.post_json("/v1/restore", req, preferred_guardian).await
+        let (val, _) = self
+            .send_with_failover_client(
+                &self.privacy_http,
+                "/v1/restore",
+                preferred_guardian,
+                |http, url| http.post(url).json(req),
+            )
+            .await?;
+        Ok(val)
     }
 
     pub async fn restore_at(
@@ -323,7 +408,13 @@ impl FederationClient {
         req: &RestoreRequest,
         guardian_idx: usize,
     ) -> WalletResult<RestoreResponse> {
-        self.post_json_at("/v1/restore", req, guardian_idx).await
+        self.send_at_client(
+            &self.privacy_http,
+            "/v1/restore",
+            guardian_idx,
+            |http, url| http.post(url).json(req),
+        )
+        .await
     }
 }
 

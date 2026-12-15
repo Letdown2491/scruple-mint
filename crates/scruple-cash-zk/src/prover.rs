@@ -1,6 +1,7 @@
 //! Winterfell FRI-based STARK prover and verifier for SIP-0002 Swap & Melt transactions.
 
 use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::sync::{Arc, Mutex};
 
 use winterfell::{
     crypto::{hashers::Blake3_256, DefaultRandomCoin, MerkleTree},
@@ -10,13 +11,15 @@ use winterfell::{
     },
     matrix::ColMatrix,
     verify, AcceptableOptions, Air, AuxRandElements, BatchingMethod, ByteWriter, CompositionPoly,
-    CompositionPolyTrace, ConstraintCompositionCoefficients, DefaultConstraintCommitment,
-    DefaultConstraintEvaluator, DefaultTraceLde, FieldExtension, PartitionOptions, Proof,
-    ProofOptions, Prover, StarkDomain, TraceInfo, TracePolyTable, TraceTable,
+    CompositionPolyTrace, ConstraintCompositionCoefficients, FieldExtension, PartitionOptions,
+    Proof, ProofOptions, Prover, StarkDomain, TraceInfo, TracePolyTable, TraceTable,
 };
 
 use crate::air::{required_trace_length, AirPublicInputs, SwapMeltAir, NUM_COLS};
 use crate::error::ZkError;
+use crate::streaming_lde::{
+    StreamingConstraintCommitment, StreamingConstraintEvaluator, StreamingTraceLde,
+};
 use crate::trace::build_swap_melt_trace;
 use crate::types::{StarkProofBytes, SwapMeltPublicInputs, SwapMeltWitness};
 
@@ -53,6 +56,10 @@ pub fn default_proof_options() -> ProofOptions {
 struct SwapMeltProver {
     pub_inputs: AirPublicInputs,
     options: ProofOptions,
+    /// Shared handoff of interpolated main-trace polynomials from `new_trace_lde` to
+    /// `new_evaluator` so `StreamingConstraintEvaluator` can stream CE cosets without
+    /// retaining a 270 MiB CE trace LDE in RAM.
+    shared_trace_polys: Mutex<Option<Arc<ColMatrix<BaseElement>>>>,
 }
 
 impl Prover for SwapMeltProver {
@@ -62,12 +69,11 @@ impl Prover for SwapMeltProver {
     type HashFn = Blake3Hash;
     type VC = Blake3Vc;
     type RandomCoin = Blake3Coin;
-    type TraceLde<E: FieldElement<BaseField = Self::BaseField>> =
-        DefaultTraceLde<E, Self::HashFn, Self::VC>;
+    type TraceLde<E: FieldElement<BaseField = Self::BaseField>> = StreamingTraceLde<E>;
     type ConstraintCommitment<E: FieldElement<BaseField = Self::BaseField>> =
-        DefaultConstraintCommitment<E, Self::HashFn, Self::VC>;
+        StreamingConstraintCommitment<E>;
     type ConstraintEvaluator<'a, E: FieldElement<BaseField = Self::BaseField>> =
-        DefaultConstraintEvaluator<'a, Self::Air, E>;
+        StreamingConstraintEvaluator<'a, Self::Air, E>;
 
     fn get_pub_inputs(&self, _trace: &Self::Trace) -> AirPublicInputs {
         self.pub_inputs.clone()
@@ -84,7 +90,18 @@ impl Prover for SwapMeltProver {
         domain: &StarkDomain<Self::BaseField>,
         partition_option: PartitionOptions,
     ) -> (Self::TraceLde<E>, TracePolyTable<E>) {
-        DefaultTraceLde::new(trace_info, main_trace, domain, partition_option)
+        let (trace_lde, trace_polys, shared) =
+            StreamingTraceLde::new(trace_info, main_trace, domain, partition_option);
+        let prev = self
+            .shared_trace_polys
+            .lock()
+            .expect("shared_trace_polys lock poisoned")
+            .replace(shared);
+        assert!(
+            prev.is_none(),
+            "SwapMeltProver instances are single-use and must not be shared concurrently"
+        );
+        (trace_lde, trace_polys)
     }
 
     fn build_constraint_commitment<E: FieldElement<BaseField = Self::BaseField>>(
@@ -94,7 +111,7 @@ impl Prover for SwapMeltProver {
         domain: &StarkDomain<Self::BaseField>,
         partition_options: PartitionOptions,
     ) -> (Self::ConstraintCommitment<E>, CompositionPoly<E>) {
-        DefaultConstraintCommitment::new(
+        StreamingConstraintCommitment::new(
             composition_poly_trace,
             num_constraint_composition_columns,
             domain,
@@ -108,7 +125,17 @@ impl Prover for SwapMeltProver {
         aux_rand_elements: Option<AuxRandElements<E>>,
         composition_coefficients: ConstraintCompositionCoefficients<E>,
     ) -> Self::ConstraintEvaluator<'a, E> {
-        DefaultConstraintEvaluator::new(air, aux_rand_elements, composition_coefficients)
+        let trace_polys = self
+            .shared_trace_polys
+            .lock()
+            .expect("shared_trace_polys lock poisoned")
+            .take();
+        StreamingConstraintEvaluator::new(
+            air,
+            aux_rand_elements,
+            composition_coefficients,
+            trace_polys,
+        )
     }
 }
 
@@ -133,6 +160,7 @@ pub(crate) fn prove_swap_melt_with_options(
             inner: public_inputs.clone(),
         },
         options,
+        shared_trace_polys: Mutex::new(None),
     };
     let proof = prover
         .prove(trace)

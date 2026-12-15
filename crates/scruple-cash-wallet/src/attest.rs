@@ -1,6 +1,8 @@
 //! Post-quantum `$M$-of-$N$` NIST FIPS-204 ML-DSA-65 root attestation verification and
 //! 1,024-leaf privacy subtree Merkle path reconstruction per SIP-0002 §5.1, §6.1, & §8.5.
 
+use std::ops::Deref;
+
 use fips204::ml_dsa_65;
 use fips204::traits::{SerDes, Verifier};
 
@@ -11,10 +13,31 @@ use scruple_cash_core::{
     compute_federation_id, compute_mint_quote_attestation_digest, merkle_leaf_hash,
     merkle_node_hash, validate_bft_quorum_numbers, validate_federation_quorum,
     validate_guardian_descriptors, FederationInfo, GuardianSignature, Hash32, MerklePath,
-    MerkleRootResponse, MerkleSubtreeResponse, MintQuote, MintResponse, SwapResponse, TREE_DEPTH,
+    MerkleRootResponse, MerkleSubtreeResponse, MintQuote, MintResponse, SwapResponse, TreeState,
+    TREE_DEPTH,
 };
 
 use crate::error::{WalletError, WalletResult};
+
+/// A `MerkleRootResponse` whose `$M$-of-$N$` ML-DSA-65 quorum attestation has already been
+/// verified against a `FederationInfo`. Enforces at compile time that unverified roots cannot be
+/// passed to `verify_subtree_attestation_against_verified_root`.
+#[derive(Debug, Clone)]
+pub(crate) struct VerifiedMerkleRoot(MerkleRootResponse);
+
+impl VerifiedMerkleRoot {
+    pub(crate) fn into_inner(self) -> MerkleRootResponse {
+        self.0
+    }
+}
+
+impl Deref for VerifiedMerkleRoot {
+    type Target = MerkleRootResponse;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
 
 /// Verify a single FIPS-204 ML-DSA-65 guardian signature over `digest`.
 pub fn verify_mldsa65_sig(pk_bytes: &[u8], digest: &[u8], sig_bytes: &[u8]) -> bool {
@@ -194,6 +217,82 @@ pub fn verify_merkle_root_response(
     )
 }
 
+/// Verify a `MerkleRootResponse` (and optional expected `tree_id`) and wrap it in a
+/// [`VerifiedMerkleRoot`] proof token.
+pub(crate) fn verify_merkle_root_checked(
+    info: &FederationInfo,
+    resp: MerkleRootResponse,
+    expected_tree_id: Option<u32>,
+) -> WalletResult<VerifiedMerkleRoot> {
+    if let Some(tid) = expected_tree_id {
+        if resp.tree_id != tid {
+            return Err(WalletError::InvalidResponse(format!(
+                "merkle root response tree_id {} does not match expected {tid}",
+                resp.tree_id
+            )));
+        }
+    }
+    verify_merkle_root_response(info, &resp)?;
+    Ok(VerifiedMerkleRoot(resp))
+}
+
+/// Verify a `MintResponse` and return its committed [`VerifiedMerkleRoot`].
+pub(crate) fn verify_mint_response_and_root(
+    info: &FederationInfo,
+    resp: &MintResponse,
+    expected_leaf_count: usize,
+) -> WalletResult<VerifiedMerkleRoot> {
+    verify_mint_response(info, resp, expected_leaf_count)?;
+    let last_idx = *resp.leaf_indices.iter().max().ok_or_else(|| {
+        WalletError::InvalidResponse("mint response contained no leaf_indices".into())
+    })?;
+    let leaf_count = last_idx
+        .checked_add(1)
+        .ok_or_else(|| WalletError::InvalidAttestation("leaf_count overflow".into()))?;
+    Ok(VerifiedMerkleRoot(MerkleRootResponse {
+        tree_id: resp.tree_id,
+        state: TreeState::Active,
+        leaf_count,
+        anchor_root: resp.new_root,
+        epoch_id: resp.epoch_id,
+        epoch_timestamp: resp.epoch_timestamp,
+        guardian_sigs: resp.guardian_sigs.clone(),
+    }))
+}
+
+/// Verify a `SwapResponse` and return its committed [`VerifiedMerkleRoot`] when `leaf_indices`
+/// is non-empty.
+pub(crate) fn verify_swap_response_and_root(
+    info: &FederationInfo,
+    resp: &SwapResponse,
+    expected_leaf_count: usize,
+    expected_request_id: &str,
+    expected_out_tree_id: u32,
+) -> WalletResult<Option<VerifiedMerkleRoot>> {
+    verify_swap_response(
+        info,
+        resp,
+        expected_leaf_count,
+        expected_request_id,
+        expected_out_tree_id,
+    )?;
+    let Some(&last_idx) = resp.leaf_indices.iter().max() else {
+        return Ok(None);
+    };
+    let leaf_count = last_idx
+        .checked_add(1)
+        .ok_or_else(|| WalletError::InvalidAttestation("leaf_count overflow".into()))?;
+    Ok(Some(VerifiedMerkleRoot(MerkleRootResponse {
+        tree_id: resp.out_tree_id,
+        state: TreeState::Active,
+        leaf_count,
+        anchor_root: resp.new_root,
+        epoch_id: resp.epoch_id,
+        epoch_timestamp: resp.epoch_timestamp,
+        guardian_sigs: resp.guardian_sigs.clone(),
+    })))
+}
+
 /// Verify the `$M$-of-$N$` ML-DSA-65 attestation and exact `leaf_indices` length on
 /// `POST /v1/mint/xsl`.
 pub fn verify_mint_response(
@@ -270,18 +369,10 @@ pub fn verify_swap_response(
     Ok(())
 }
 
-/// Verify that a `MerkleSubtreeResponse` is internally consistent with `resp.anchor_root`, and
-/// extract the full depth-28 `MerklePath` for `leaf_index` committing to `expected_cm`.
-///
-/// If `attested_root` is provided (from a verified `GET /v1/merkle/root/{tree_id}`), also
-/// verifies the subtree's `$M$-of-$N$` ML-DSA-65 attestation against the quorum!
-pub fn verify_and_extract_subtree_path(
-    info: &FederationInfo,
+fn validate_subtree_structure(
     subtree: &MerkleSubtreeResponse,
-    attested_root: Option<&MerkleRootResponse>,
     leaf_index: u32,
-    expected_cm: &Hash32,
-) -> WalletResult<MerklePath> {
+) -> WalletResult<u32> {
     if (subtree.bucket_height as usize) > TREE_DEPTH {
         return Err(WalletError::InvalidSubtree(format!(
             "bucket_height {} > TREE_DEPTH {TREE_DEPTH}",
@@ -309,26 +400,72 @@ pub fn verify_and_extract_subtree_path(
             subtree.bucket_index
         )));
     }
+    Ok(bucket_size)
+}
+
+/// Verify that a `MerkleSubtreeResponse` is internally consistent with `resp.anchor_root`, and
+/// extract the full depth-28 `MerklePath` for `leaf_index` committing to `expected_cm`.
+///
+/// If `attested_root` is provided (from a verified `GET /v1/merkle/root/{tree_id}`), also
+/// verifies the subtree's `$M$-of-$N$` ML-DSA-65 attestation against the quorum!
+pub fn verify_and_extract_subtree_path(
+    info: &FederationInfo,
+    subtree: &MerkleSubtreeResponse,
+    attested_root: Option<&MerkleRootResponse>,
+    leaf_index: u32,
+    expected_cm: &Hash32,
+) -> WalletResult<MerklePath> {
+    validate_subtree_structure(subtree, leaf_index)?;
 
     if let Some(root_resp) = attested_root {
-        verify_merkle_root_response(info, root_resp)?;
-        if root_resp.anchor_root != subtree.anchor_root {
-            return Err(WalletError::InvalidSubtree(format!(
-                "subtree anchor_root {} does not match attested root {}",
-                hex::encode(subtree.anchor_root),
-                hex::encode(root_resp.anchor_root)
-            )));
-        }
+        let verified = verify_merkle_root_checked(info, root_resp.clone(), None)?;
+        verify_subtree_attestation_against_verified_root(info, subtree, &verified)?;
+    }
+
+    extract_verified_subtree_path(subtree, leaf_index, expected_cm)
+}
+
+/// Verify a `MerkleSubtreeResponse`'s anchor root and `$M$-of-$N$` ML-DSA-65 attestation against
+/// an already-verified [`VerifiedMerkleRoot`], skipping redundant ML-DSA-65 re-verification when
+/// the attested epoch fields and `guardian_sigs` are identical to `verified_root`.
+pub(crate) fn verify_subtree_attestation_against_verified_root(
+    info: &FederationInfo,
+    subtree: &MerkleSubtreeResponse,
+    verified_root: &VerifiedMerkleRoot,
+) -> WalletResult<()> {
+    if verified_root.anchor_root != subtree.anchor_root {
+        return Err(WalletError::InvalidSubtree(format!(
+            "subtree anchor_root {} does not match attested root {}",
+            hex::encode(subtree.anchor_root),
+            hex::encode(verified_root.anchor_root)
+        )));
+    }
+    let same_attestation = subtree.epoch_id == verified_root.epoch_id
+        && subtree.epoch_timestamp == verified_root.epoch_timestamp
+        && subtree.tree_id == verified_root.tree_id
+        && subtree.guardian_sigs == verified_root.guardian_sigs;
+    if !same_attestation {
         verify_quorum_epoch_attestation(
             info,
             subtree.epoch_id,
             subtree.epoch_timestamp,
             subtree.tree_id,
-            root_resp.leaf_count,
+            verified_root.leaf_count,
             &subtree.anchor_root,
             &subtree.guardian_sigs,
         )?;
     }
+    Ok(())
+}
+
+/// Extract and cryptographically verify the depth-28 `MerklePath` for `leaf_index` committing to
+/// `expected_cm` from a `MerkleSubtreeResponse` whose `anchor_root` has already been verified.
+pub(crate) fn extract_verified_subtree_path(
+    subtree: &MerkleSubtreeResponse,
+    leaf_index: u32,
+    expected_cm: &Hash32,
+) -> WalletResult<MerklePath> {
+    let bucket_size = validate_subtree_structure(subtree, leaf_index)?;
 
     let local_idx = (leaf_index % bucket_size) as usize;
     let expected_leaf_hash = merkle_leaf_hash(expected_cm);
