@@ -35,7 +35,10 @@ use super::l1_sync::{
     derive_supplemental_quote_id, is_supplemental_quote_id, plan_confirm_deposit_chunks,
     quote_credited_txids,
 };
-use super::{active_tree_snapshot_in_wtx, commit_wtx, EngineMutable, FederationEngine};
+use super::{
+    active_tree_snapshot_in_wtx, commit_wtx, parse_melt_batch_seq, EngineMutable, FederationEngine,
+    MAX_MELT_BATCH_SEQ_SKEW,
+};
 
 struct MeltBatchOffLockContext {
     conservation: ConservationInputs,
@@ -1832,6 +1835,7 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
             BftAction::ProposeMeltBatch { .. } => {
                 self.validate_bft_propose_melt_batch(
                     guard,
+                    state.next_batch_seq,
                     proposal_ts,
                     action,
                     is_replay,
@@ -2034,6 +2038,7 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
     fn validate_bft_propose_melt_batch(
         &self,
         guard: &mut EngineMutable,
+        local_next_batch_seq: u64,
         proposal_ts: u64,
         action: &BftAction,
         is_replay: bool,
@@ -2184,6 +2189,21 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
                 &melts.approved,
                 true,
             )?;
+            // Committing advances `next_batch_seq` past this id's sequence on every guardian, so
+            // bound how far ahead a leader may jump (lower sequences are caught by the duplicate
+            // check above and stay allowed for leaders whose counter lags).
+            let seq = parse_melt_batch_seq(batch_id).ok_or_else(|| {
+                FedError::InvalidRequest(format!(
+                    "melt batch id {batch_id:?} is not canonical mb_<16 lowercase hex digits>"
+                ))
+            })?;
+            let local_next = local_next_batch_seq;
+            let max_seq = local_next.saturating_add(MAX_MELT_BATCH_SEQ_SKEW);
+            if seq > max_seq {
+                return Err(FedError::InvalidRequest(format!(
+                    "melt batch id {batch_id} sequence {seq} exceeds local next_batch_seq {local_next} by more than {MAX_MELT_BATCH_SEQ_SKEW}"
+                )));
+            }
         }
         Ok(())
     }
@@ -2637,6 +2657,9 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
                 };
 
                 state.epoch_id += 1;
+                // Keep PR #11's lenient parse here: this runs when replaying committed history,
+                // so it must compute the same counter as guardians on earlier versions. New
+                // proposals are held to the canonical form in `validate_bft_propose_melt_batch`.
                 let committed_seq = batch_id
                     .strip_prefix("mb_")
                     .and_then(|hex_seq| u64::from_str_radix(hex_seq, 16).ok());

@@ -7501,3 +7501,230 @@ fn propose_melt_batch_advances_next_batch_seq_past_committed_seq() {
         );
     }
 }
+
+#[test]
+fn propose_melt_batch_rejects_far_ahead_or_non_canonical_batch_id() {
+    let rpc = MockScrupleL1Rpc::new(Network::Devnet);
+    let nodes = build_distributed_cluster(
+        Network::Devnet,
+        3,
+        4,
+        rpc.clone(),
+        TestDigestStarkVerifier,
+        None,
+    );
+    let ts = nodes[0].load_state().unwrap().epoch_timestamp;
+    let all = [0, 1, 2, 3];
+
+    // Fund Hot Pool via normal deposit + mint so we have a spendable Hot UTXO + eCash note.
+    let mq_act = nodes[0]
+        .build_create_mint_quote_action(&MintQuoteRequest {
+            amount_grains: 500_000,
+        })
+        .unwrap();
+    let (mq_out, _) = run_bft_round(&nodes, &all, 0, ts, mq_act);
+    let mq = match mq_out {
+        BftActionOutcome::MintQuote(q) => q,
+        other => panic!("expected MintQuote, got {other:?}"),
+    };
+    let (mq_ver, mq_ah) = parse_bech32m_for_network(&mq.address, Network::Devnet).unwrap();
+    let (dep_txid, _) = rpc.credit_confirmed_outputs(vec![Output::new(mq_ver, mq_ah, 500_000)]);
+    rpc.mine_empty_blocks(5);
+    let mut obs = Vec::new();
+    for &i in &[0, 1, 2] {
+        obs.extend(nodes[i].collect_local_deposit_observations().unwrap());
+    }
+    let _ = run_bft_round(
+        &nodes,
+        &all,
+        0,
+        ts,
+        BftAction::ConfirmDeposit {
+            quote_id: mq.quote_id.clone(),
+            l1_txid: dep_txid,
+            confirmed_grains: 500_000,
+            confirmations: 6,
+            credited_outpoints: vec![(dep_txid, 0)],
+            observations: obs,
+        },
+    );
+    let secret = [0x77; 32];
+    let note = Note::new(
+        nodes[0].federation_id(),
+        0,
+        500_000,
+        BEARER_LOCK_HASH,
+        secret,
+    )
+    .unwrap();
+    let (mint_out, _) = run_bft_round(
+        &nodes,
+        &all,
+        0,
+        ts,
+        BftAction::Mint {
+            req: MintRequest {
+                quote_id: mq.quote_id.clone(),
+                tree_id: 0,
+                outputs: vec![MintOutputSpec {
+                    amount: 500_000,
+                    lock_hash: BEARER_LOCK_HASH,
+                    note_id: note.note_id(),
+                    recovery_hint: None,
+                }],
+            },
+        },
+    );
+    let mint_resp = match mint_out {
+        BftActionOutcome::MintResponse(m) => m,
+        other => panic!("expected MintResponse, got {other:?}"),
+    };
+
+    // Sync local vault UTXOs across all 4 guardians.
+    for n in &nodes {
+        n.sync_vault_utxos_from_l1().unwrap();
+    }
+
+    // Create a melt quote + submit melt.
+    let dest_addr = format_address_bech32m(Network::Devnet, 1, &[0x44; 32]);
+    let (dest_ver, dest_ah) = parse_bech32m_for_network(&dest_addr, Network::Devnet).unwrap();
+    let mq_melt_act = nodes[0]
+        .build_create_melt_quote_action(MeltQuoteRequest {
+            address: dest_addr.clone(),
+            amount_grains: 100_000,
+            speed: MeltSpeed::Batched,
+        })
+        .unwrap();
+    let (melt_q_out, _) = run_bft_round(&nodes, &all, 0, ts, mq_melt_act);
+    let melt_q = match melt_q_out {
+        BftActionOutcome::MeltQuote(q) => q,
+        other => panic!("expected MeltQuote, got {other:?}"),
+    };
+    let nf = note.nullifier().unwrap();
+    let change_cm = compute_commitment(
+        &nodes[0].federation_id(),
+        0,
+        500_000 - (100_000 + melt_q.fee_reserve_grains),
+        &BEARER_LOCK_HASH,
+        &compute_note_id(&[0x78; 32]),
+    )
+    .unwrap();
+    let melt_req_id = "req_melt_seq_test".to_string();
+    let bind_digest = compute_melt_bind_digest_with_refund(
+        &melt_req_id,
+        &melt_q.quote_id,
+        dest_ver,
+        &dest_ah,
+        100_000,
+        &[0u8; 32],
+        &[0u8; 32],
+        &[],
+        None,
+    );
+    let stmt = SwapMeltStatement {
+        federation_id: nodes[0].federation_id(),
+        in_tree_id: 0,
+        out_tree_id: 0,
+        anchor_root: mint_resp.new_root,
+        nullifiers: vec![nf],
+        out_commitments: vec![change_cm],
+        in_lock_hashes: vec![BEARER_LOCK_HASH],
+        melt_amount: 100_000 + melt_q.fee_reserve_grains,
+        fee: 0,
+        bind_digest,
+    };
+    let proof_b64 = BASE64_STD.encode(TestDigestStarkVerifier::make_test_proof(&stmt));
+    let _ = run_bft_round(
+        &nodes,
+        &all,
+        0,
+        ts,
+        BftAction::Melt {
+            req: MeltRequest {
+                request_id: melt_req_id,
+                quote_id: melt_q.quote_id.clone(),
+                in_tree_id: 0,
+                out_tree_id: 0,
+                anchor_root: mint_resp.new_root,
+                nullifiers: vec![nf],
+                out_commitments: vec![change_cm],
+                in_lock_hashes: vec![BEARER_LOCK_HASH],
+                fee: 0,
+                bind_digest,
+                stark_proof_b64: proof_b64,
+                lock_witnesses: vec![],
+                refund_note_id: None,
+                refund_lock_hash: None,
+                refund_recovery_hint: None,
+                recovery_hints: vec![],
+            },
+        },
+    );
+
+    // A faulty leader proposes an otherwise valid batch whose id would pin every guardian's
+    // `next_batch_seq` at u64::MAX, or a non-canonical id. Followers MUST reject both.
+    let honest = nodes[0]
+        .build_melt_batch_proposal_action()
+        .unwrap()
+        .unwrap();
+    let next_seq = nodes[0].bft_replica_state().unwrap().current_epoch_seq + 1;
+    let leader_gid = nodes[0].expected_leader(next_seq, 0);
+    let leader = all
+        .iter()
+        .copied()
+        .find(|&i| nodes[i].quorum().local_guardian_id() == Some(leader_gid))
+        .unwrap();
+    let far_ahead = format!("mb_{:016x}", 1 + MAX_MELT_BATCH_SEQ_SKEW + 1);
+    for bad_id in [
+        "mb_ffffffffffffffff".to_string(),
+        far_ahead,
+        "mb_000000000000000A".to_string(),
+        "mb_1".to_string(),
+        "batch-1".to_string(),
+    ] {
+        let mut bad = honest.clone();
+        if let BftAction::ProposeMeltBatch { batch_id, .. } = &mut bad {
+            *batch_id = bad_id.clone();
+        }
+        let bad_prop = nodes[leader].build_proposal(0, ts, bad).unwrap();
+        for &i in &all {
+            if i == leader {
+                continue;
+            }
+            assert!(
+                matches!(
+                    nodes[i].handle_prepare(&bad_prop),
+                    Err(FedError::InvalidRequest(_))
+                ),
+                "guardian {i} must reject melt batch id {bad_id}"
+            );
+        }
+    }
+
+    // The furthest allowed jump still commits on every guardian.
+    let mut edge = honest.clone();
+    if let BftAction::ProposeMeltBatch { batch_id, .. } = &mut edge {
+        *batch_id = format!("mb_{:016x}", 1 + MAX_MELT_BATCH_SEQ_SKEW);
+    }
+    let _ = run_bft_round(&nodes, &all, 0, ts, edge);
+    for (idx, n) in nodes.iter().enumerate() {
+        assert_eq!(
+            n.load_state().unwrap().next_batch_seq,
+            2 + MAX_MELT_BATCH_SEQ_SKEW,
+            "guardian {idx} must advance past the committed in-bound batch id"
+        );
+    }
+}
+
+#[test]
+fn parse_melt_batch_seq_accepts_only_canonical_ids() {
+    assert_eq!(parse_melt_batch_seq("mb_0000000000000001"), Some(1));
+    assert_eq!(parse_melt_batch_seq("mb_00000000000000ff"), Some(255));
+    assert_eq!(parse_melt_batch_seq("mb_ffffffffffffffff"), Some(u64::MAX));
+    assert_eq!(parse_melt_batch_seq("mb_00000000000000FF"), None);
+    assert_eq!(parse_melt_batch_seq("mb_1"), None);
+    assert_eq!(parse_melt_batch_seq("mb_+000000000000001"), None);
+    assert_eq!(parse_melt_batch_seq("mb_00000000000000001"), None);
+    assert_eq!(parse_melt_batch_seq("vt_refill_0000000000000001"), None);
+    assert_eq!(parse_melt_batch_seq(""), None);
+}
