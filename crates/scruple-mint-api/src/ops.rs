@@ -10,7 +10,7 @@
 //!    mutating local `redb` or desynchronizing `next_batch_seq`, and signs/combines/finalizes
 //!    them offline using the 64-byte hex `cold_master_seed_once_hex` printed by `init-guardian`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -450,6 +450,21 @@ pub fn inspect_refill(
     expected_federation_id: Option<&Hash32>,
     max_fee_grains: Option<u64>,
 ) -> FedResult<RefillInspection> {
+    inspect_refill_and_decode(partial_tx, file_cfg, expected_federation_id, max_fee_grains)
+        .map(|(inspection, _)| inspection)
+}
+
+/// Decoded Cold Reserve public key batches from `federation.json` (`index -> guardian pks`).
+type ColdPubkeyBatches = BTreeMap<u32, Vec<[u8; PK_LEN]>>;
+
+/// [`inspect_refill`], also returning the decoded `cold_pubkey_batches` so the signer can reuse
+/// them instead of decoding `federation.json` twice.
+fn inspect_refill_and_decode(
+    partial_tx: &PartialTx,
+    file_cfg: &FederationFileConfig,
+    expected_federation_id: Option<&Hash32>,
+    max_fee_grains: Option<u64>,
+) -> FedResult<(RefillInspection, ColdPubkeyBatches)> {
     partial_tx.validate()?;
     let (fed_id, _) = load_quorum_and_fed_id(file_cfg)?;
     if let Some(expected) = expected_federation_id {
@@ -479,9 +494,17 @@ pub fn inspect_refill(
             .collect(),
     )?;
 
+    let cold_batches = decode_pubkey_batches(&file_cfg.cold_pubkey_batches, "cold")?;
     let mut cold_index_by_hash: BTreeMap<Hash32, u32> = BTreeMap::new();
-    for (idx, pks) in decode_pubkey_batches(&file_cfg.cold_pubkey_batches, "cold")? {
-        cold_index_by_hash.insert(vault_addr(pks)?.0, idx);
+    for (&idx, pks) in &cold_batches {
+        if pks.len() != file_cfg.guardians.len() {
+            return Err(FedError::InvalidRequest(format!(
+                "federation.json cold_pubkey_batches[{idx}] has {} keys, expected one per guardian ({})",
+                pks.len(),
+                file_cfg.guardians.len()
+            )));
+        }
+        cold_index_by_hash.insert(vault_addr(pks.clone())?.0, idx);
     }
 
     let mut inputs = Vec::with_capacity(partial_tx.spent_inputs.len());
@@ -505,6 +528,24 @@ pub fn inspect_refill(
             cold_derivation_index: cold_index,
             amount_grains: out.amount,
         });
+    }
+
+    // Every multisig descriptor must belong to an input being spent. `PartialTx::validate` only
+    // checks that each input has one, so extra descriptors would otherwise reach the signer and
+    // send it into the slow fallback derivation scan looking for keys it does not need.
+    let spent_hashes: BTreeSet<Hash32> = partial_tx
+        .spent_inputs
+        .iter()
+        .map(|inp| inp.utxo.output.addr_hash)
+        .collect();
+    for desc in &partial_tx.multisig_descriptors {
+        let addr_hash = desc.addr_hash()?;
+        if !spent_hashes.contains(&addr_hash) {
+            return Err(FedError::PolicyViolation(format!(
+                "refill lists a multisig descriptor for {} that none of its inputs spend; refusing",
+                format_address_bech32m(network, ADDR_VERSION_MULTISIG_SQISIGN_L1, &addr_hash)
+            )));
+        }
     }
 
     let mut outputs = Vec::with_capacity(partial_tx.outputs.len());
@@ -555,7 +596,7 @@ pub fn inspect_refill(
         )));
     }
 
-    Ok(RefillInspection {
+    let inspection = RefillInspection {
         federation_id: hex::encode(fed_id),
         network,
         txid: hex::encode(partial_tx.unsigned_tx().txid()),
@@ -565,23 +606,23 @@ pub fn inspect_refill(
         total_out_grains: total_out,
         fee_grains: fee,
         max_fee_grains: max_fee,
-    })
+    };
+    Ok((inspection, cold_batches))
 }
 
 /// Load `check.federation_json_path` and [`inspect_refill`] `partial_tx` against it.
 fn load_and_inspect_refill(
     partial_tx: &PartialTx,
     check: &RefillCheck<'_>,
-) -> FedResult<(FederationFileConfig, RefillInspection)> {
+) -> FedResult<(RefillInspection, ColdPubkeyBatches)> {
     let path = check.federation_json_path;
     let file_cfg: FederationFileConfig = read_json_file(path, &path.display().to_string())?;
-    let inspection = inspect_refill(
+    inspect_refill_and_decode(
         partial_tx,
         &file_cfg,
         check.expected_federation_id.as_ref(),
         check.max_fee_grains,
-    )?;
-    Ok((file_cfg, inspection))
+    )
 }
 
 /// Parse a refill input and [`inspect_refill`] it per `check`, without touching any key material.
@@ -590,7 +631,7 @@ pub fn inspect_refill_input(
     check: &RefillCheck<'_>,
 ) -> FedResult<RefillInspection> {
     let (partial_tx, _) = parse_refill_input(raw_input)?;
-    Ok(load_and_inspect_refill(&partial_tx, check)?.1)
+    Ok(load_and_inspect_refill(&partial_tx, check)?.0)
 }
 
 /// Offline Cold Reserve refill signer: takes a `ColdRefillExport` JSON, raw `PartialTx` JSON,
@@ -608,9 +649,8 @@ pub fn sign_refill_offline(
     max_scan_index: u32,
 ) -> FedResult<RefillSignOutput> {
     let (mut partial_tx, hint_indices) = parse_refill_input(raw_input)?;
-    let (file_cfg, inspection) = load_and_inspect_refill(&partial_tx, check)?;
+    let (inspection, cold_batches) = load_and_inspect_refill(&partial_tx, check)?;
     let cold_seed = decode_cold_seed_hex(cold_seed_hex)?;
-    let cold_batches = decode_pubkey_batches(&file_cfg.cold_pubkey_batches, "cold")?;
 
     let (added_signatures, matched_descriptors) = sign_cold_refill_partial_tx(
         &mut partial_tx,

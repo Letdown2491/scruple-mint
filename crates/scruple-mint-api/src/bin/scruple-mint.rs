@@ -240,7 +240,7 @@ enum Commands {
         /// and Cold Reserve change address.
         #[arg(long)]
         federation: Option<PathBuf>,
-        /// Fallback Cold HD derivation scan limit if neither export indices nor federation.json cover an input.
+        /// Fallback Cold HD derivation scan limit if an input's index is not in federation.json.
         #[arg(long, default_value_t = DEFAULT_COLD_SIGN_MAX_SCAN_INDEX)]
         max_scan_index: u32,
         /// Maximum refill fee in grains (defaults to 500000, built into the binary).
@@ -554,7 +554,7 @@ fn confirm_on_terminal(question: &str) -> Result<(), String> {
             .write(true)
             .open("/dev/tty")
             .map_err(|_| {
-                "no terminal available to confirm; review the summary above and pass --yes to sign"
+                "no terminal available to confirm; review the summary above and pass --federation-id <hex> --yes to sign"
                     .to_string()
             })?;
         let mut writer = &tty;
@@ -574,7 +574,7 @@ fn confirm_on_terminal(question: &str) -> Result<(), String> {
     #[cfg(not(unix))]
     {
         let _ = question;
-        Err("interactive confirmation is not supported on this platform; review the summary above and pass --yes to sign".into())
+        Err("interactive confirmation is not supported on this platform; review the summary above and pass --federation-id <hex> --yes to sign".into())
     }
 }
 

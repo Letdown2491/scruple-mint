@@ -39,9 +39,9 @@ use scruple_mint_fed::{
     build_single_guardian_setup, generate_local_guardian_keys_from_seeds, BftAction,
     BftActionOutcome, BftLogEntry, BftProposal, CommitQc, DepositObservation, FedStorage,
     FederationConfig, FederationEngine, GovernanceActionKind, GovernanceActionSpec, GovernanceCert,
-    GuardianPublicBundle, LocalGuardianSecretFile, MeltPartialSig, MockScrupleL1Rpc, Output,
-    PartialTx, PreCommitQc, PreCommitRequest, PrepareQc, ScrupleL1Rpc, TestDigestStarkVerifier,
-    VaultTier,
+    GuardianPublicBundle, LocalGuardianSecretFile, MeltPartialSig, MockScrupleL1Rpc,
+    MultisigDescriptor, Output, PartialTx, PreCommitQc, PreCommitRequest, PrepareQc, ScrupleL1Rpc,
+    TestDigestStarkVerifier, VaultTier,
 };
 
 struct LiveGuardianNode {
@@ -2226,6 +2226,27 @@ async fn mainnet_pilot_governance_policy_cap_and_cold_refill_end_to_end() {
     assert!(err.contains("exceeds the limit"), "unexpected error: {err}");
     assert!(inspect_refill_input(&burned, &check(&fed_json_path, Some(1_000_000))).is_ok());
     let no_hot = tamper(&|ptx| ptx.outputs.retain(|o| o.addr_hash != hot_hash));
+    // A descriptor that no input spends (here the Hot Payout Pool's) must be refused, so it can
+    // never send the signer into the slow fallback derivation scan.
+    let hot_desc = MultisigDescriptor::new(
+        engines[0].config().threshold,
+        engines[0]
+            .config()
+            .guardians
+            .iter()
+            .map(|g| g.hot_master_pk)
+            .collect(),
+    )
+    .unwrap();
+    assert_eq!(hot_desc.addr_hash().unwrap(), hot_hash);
+    let extra_descriptor = tamper(&|ptx| ptx.multisig_descriptors.push(hot_desc.clone()));
+    let err = inspect_refill_input(&extra_descriptor, &check(&fed_json_path, None))
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("none of its inputs spend"),
+        "unexpected error: {err}"
+    );
     assert!(inspect_refill_input(&no_hot, &check(&fed_json_path, Some(u64::MAX))).is_err());
 
     // An edited federation.json whose guardian hot master key points elsewhere changes the
@@ -2263,6 +2284,24 @@ async fn mainnet_pilot_governance_policy_cap_and_cold_refill_end_to_end() {
             .is_ok_and(|ins| ins.federation_id == ok.federation_id),
         "an edited federation.json must not reproduce the real federation id"
     );
+    // A cold key batch without one key per guardian is refused.
+    let mut short_batch: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&fed_json_path).unwrap()).unwrap();
+    short_batch["cold_pubkey_batches"]["0"]
+        .as_array_mut()
+        .unwrap()
+        .pop();
+    let short_batch_path = dirs[0].join("federation-short-batch.json");
+    std::fs::write(
+        &short_batch_path,
+        serde_json::to_string(&short_batch).unwrap(),
+    )
+    .unwrap();
+    let err = inspect_refill_input(&export_json, &check(&short_batch_path, None))
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("one per guardian"), "unexpected error: {err}");
+
     // With the federation id pinned (as `sign-refill --yes` requires), the edited file is a hard
     // refusal rather than something an operator has to spot, and the real file still passes.
     let pinned = |path| RefillCheck {
@@ -2282,8 +2321,7 @@ async fn mainnet_pilot_governance_policy_cap_and_cold_refill_end_to_end() {
     .is_err());
     assert!(inspect_refill_input(&export_json, &pinned(&fed_json_path)).is_ok());
 
-    // Guardian 1 signs offline WITH federation.json; Guardians 2 & 3 sign COMPLETELY air-gapped
-    // WITHOUT federation.json (relying on `export.input_derivation_indices`)!
+    // Guardians 1, 2 and 3 each sign offline, checking the refill against federation.json.
     let s1 = sign_refill_offline(
         &export_json,
         &cold_seeds_hex[0],
