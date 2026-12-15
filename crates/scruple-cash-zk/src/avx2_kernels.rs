@@ -148,6 +148,10 @@ unsafe fn gl_mul_j_avx2(a: __m256i, c: GlConsts) -> __m256i {
 }
 
 /// Computes `dst[i] = src[i] * powers[i] (mod P)` across 4 columns in parallel using AVX2.
+///
+/// # Safety
+/// Caller must ensure AVX2 is supported on the running CPU (`is_x86_feature_detected!("avx2")`)
+/// and `dst.len() == src.len() == powers.len()`.
 #[target_feature(enable = "avx2")]
 pub unsafe fn shift_mul_x4_avx2(dst: &mut [[u64; 4]], src: &[[u64; 4]], powers: &[u64]) {
     debug_assert_eq!(dst.len(), src.len());
@@ -337,6 +341,11 @@ unsafe fn radix2_final_avx2(data: &mut [[u64; 4]], c: GlConsts) {
 
 /// Full L1-blocked Radix-4 DIF NTT in AVX2 over canonical `[[u64; 4]]` (forward or inverse).
 /// All output elements are guaranteed canonical in `[0, P)`.
+///
+/// # Safety
+/// - Caller must ensure AVX2 is supported on the running CPU (`is_x86_feature_detected!("avx2")`).
+/// - All input elements in `data` and twiddles in `stages` MUST be canonical in `[0, P)`, as
+///   `gl_add_avx2`/`gl_sub_avx2` rely on canonical inputs.
 #[target_feature(enable = "avx2")]
 pub unsafe fn execute_radix4_x4_avx2<const INVERSE: bool>(
     data: &mut [[u64; 4]],
@@ -344,6 +353,11 @@ pub unsafe fn execute_radix4_x4_avx2<const INVERSE: bool>(
     has_final_radix2: bool,
     l1_block_len: usize,
 ) {
+    debug_assert!(
+        data.iter()
+            .all(|row| row.iter().all(|&v| v < GOLDILOCKS_P)),
+        "execute_radix4_x4_avx2 requires canonical [0, P) inputs"
+    );
     let c = GlConsts::new();
     let inner_start = stages
         .iter()
@@ -377,6 +391,10 @@ pub unsafe fn execute_radix4_x4_avx2<const INVERSE: bool>(
 
 /// Fused coset-shift (`src * powers`) + full L1-blocked forward Radix-4 DIF NTT in AVX2.
 /// Eliminates an entire full-array read+write pass compared to separate `shift_mul` + `execute`.
+///
+/// # Safety
+/// Caller must ensure AVX2 is supported on the running CPU (`is_x86_feature_detected!("avx2")`),
+/// `dst.len() == src.len() == powers.len()`, and `stages` matches `dst.len()`.
 #[target_feature(enable = "avx2")]
 pub unsafe fn fused_shift_radix4_x4_avx2(
     dst: &mut [[u64; 4]],
@@ -432,8 +450,12 @@ pub unsafe fn fused_shift_radix4_x4_avx2(
 }
 
 /// Scales every element of `data` by canonical `scale` (`inv_n`) in-place using AVX2.
+///
+/// # Safety
+/// Caller must ensure AVX2 is supported on the running CPU (`is_x86_feature_detected!("avx2")`).
 #[target_feature(enable = "avx2")]
 pub unsafe fn scale_x4_avx2(data: &mut [[u64; 4]], scale: u64) {
+    debug_assert!(scale < GOLDILOCKS_P, "scale must be canonical in [0, P)");
     let c = GlConsts::new();
     let sv = _mm256_set1_epi64x(scale as i64);
     for row in data.iter_mut() {
@@ -665,11 +687,14 @@ unsafe fn store_digests8(cv: [__m256i; 8], out: &mut [[u8; 32]; 8]) {
 
 /// Hashes 8 independent 1,080-byte (`135 * 8 B`) rows in parallel using 8-way AVX2 BLAKE3.
 ///
-/// `rows` is a contiguous slice of `8 * 1080 = 8,640` bytes (`row k` at `k * 1080 .. (k+1) * 1080`).
-/// Produces bit-for-bit identical digests to `blake3::hash(&rows[k*1080..(k+1)*1080])`.
+/// `rows` is a contiguous fixed-size array of `8 * 1080 = 8,640` bytes (`row k` at
+/// `k * 1080 .. (k+1) * 1080`). Produces bit-for-bit identical digests to
+/// `blake3::hash(&rows[k*1080..(k+1)*1080])`.
+///
+/// # Safety
+/// Caller must ensure AVX2 is supported on the running CPU (`is_x86_feature_detected!("avx2")`).
 #[target_feature(enable = "avx2")]
-pub unsafe fn hash8_1080_avx2(rows: &[u8], out: &mut [[u8; 32]; 8]) {
-    debug_assert!(rows.len() >= 8 * 1080);
+pub unsafe fn hash8_1080_avx2(rows: &[u8; 8 * 1080], out: &mut [[u8; 32]; 8]) {
     let base = rows.as_ptr();
     let row_ptrs = [
         base,
@@ -739,11 +764,13 @@ pub unsafe fn hash8_1080_avx2(rows: &[u8], out: &mut [[u8; 32]; 8]) {
 
 /// Hashes 8 independent 64-byte inputs in parallel using 8-way AVX2 BLAKE3.
 ///
-/// `blocks` is a contiguous slice of `8 * 64 = 512` bytes (used for 64-byte `ConstraintCommitment`
-/// rows and 64-byte Merkle tree `[left || right]` merges).
+/// `blocks` is a contiguous fixed-size array of `8 * 64 = 512` bytes (used for 64-byte
+/// `ConstraintCommitment` rows and 64-byte Merkle tree `[left || right]` merges).
+///
+/// # Safety
+/// Caller must ensure AVX2 is supported on the running CPU (`is_x86_feature_detected!("avx2")`).
 #[target_feature(enable = "avx2")]
-pub unsafe fn hash8_64_avx2(blocks: &[u8], out: &mut [[u8; 32]; 8]) {
-    debug_assert!(blocks.len() >= 8 * 64);
+pub unsafe fn hash8_64_avx2(blocks: &[u8; 8 * 64], out: &mut [[u8; 32]; 8]) {
     let base = blocks.as_ptr();
     let ptrs = [
         base,

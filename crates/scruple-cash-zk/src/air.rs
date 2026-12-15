@@ -509,36 +509,39 @@ impl Air for SwapMeltAir {
             result[b] = ba * (ba - one);
             result[32 + b] = bz * (bz - one);
             let prod = ba * bz;
-            xor_bits[b] = ba + bz - prod.double();
+            // Avoid `FieldElement::double()` because `winter-math 0.13.1` `f64::BaseElement::double`
+            // produces non-canonical values in `[M+1, 2^64-2]` for Montgomery inner values in
+            // `[(M+1)/2, 2^63-1]`, causing panics in debug and `-1 mod M` corruption in release.
+            xor_bits[b] = ba + bz - (prod + prod);
         }
 
         // Downward Horner for bits_a -> yields a_hi16, a_hi24, a_val with 0 multiplications.
         let mut a_acc = cur[COL_BITS_A + 31];
         for b in (16..31).rev() {
-            a_acc = a_acc.double() + cur[COL_BITS_A + b];
+            a_acc = (a_acc + a_acc) + cur[COL_BITS_A + b];
         }
         let a_hi16 = a_acc;
         for b in (8..16).rev() {
-            a_acc = a_acc.double() + cur[COL_BITS_A + b];
+            a_acc = (a_acc + a_acc) + cur[COL_BITS_A + b];
         }
         let a_hi24 = a_acc;
         for b in (0..8).rev() {
-            a_acc = a_acc.double() + cur[COL_BITS_A + b];
+            a_acc = (a_acc + a_acc) + cur[COL_BITS_A + b];
         }
         let a_val = a_acc;
 
         // Downward Horner on 3 slices of bits_z -> yields z_lo8, z_lo16, z_val with 2 muls.
         let mut z_hi16 = cur[COL_BITS_Z + 31];
         for b in (16..31).rev() {
-            z_hi16 = z_hi16.double() + cur[COL_BITS_Z + b];
+            z_hi16 = (z_hi16 + z_hi16) + cur[COL_BITS_Z + b];
         }
         let mut z_mid8 = cur[COL_BITS_Z + 15];
         for b in (8..15).rev() {
-            z_mid8 = z_mid8.double() + cur[COL_BITS_Z + b];
+            z_mid8 = (z_mid8 + z_mid8) + cur[COL_BITS_Z + b];
         }
         let mut z_lo8 = cur[COL_BITS_Z + 7];
         for b in (0..7).rev() {
-            z_lo8 = z_lo8.double() + cur[COL_BITS_Z + b];
+            z_lo8 = (z_lo8 + z_lo8) + cur[COL_BITS_Z + b];
         }
         let z_lo16 = z_lo8 + z_mid8 * two8;
         let z_val = z_lo16 + z_hi16 * two16;
@@ -546,20 +549,20 @@ impl Air for SwapMeltAir {
         // Compute all 5 XOR rotations from 5 Horner bit-slices (0..7, 7, 8..12, 12..16, 16..32).
         let mut x_16_32 = xor_bits[31];
         for b in (16..31).rev() {
-            x_16_32 = x_16_32.double() + xor_bits[b];
+            x_16_32 = (x_16_32 + x_16_32) + xor_bits[b];
         }
         let mut x_12_16 = xor_bits[15];
         for b in (12..15).rev() {
-            x_12_16 = x_12_16.double() + xor_bits[b];
+            x_12_16 = (x_12_16 + x_12_16) + xor_bits[b];
         }
         let mut x_8_12 = xor_bits[11];
         for b in (8..11).rev() {
-            x_8_12 = x_8_12.double() + xor_bits[b];
+            x_8_12 = (x_8_12 + x_8_12) + xor_bits[b];
         }
         let x_7 = xor_bits[7];
         let mut x_0_7 = xor_bits[6];
         for b in (0..6).rev() {
-            x_0_7 = x_0_7.double() + xor_bits[b];
+            x_0_7 = (x_0_7 + x_0_7) + xor_bits[b];
         }
 
         let x_0_8 = x_0_7 + x_7 * two7;
@@ -572,7 +575,7 @@ impl Air for SwapMeltAir {
         let xor_r16 = x_16_32 + x_0_16 * two16;
         let xor_r12 = x_12_32 + x_0_12 * two20;
         let xor_r8 = x_8_32 + x_0_8 * two24;
-        let xor_r7 = x_7 + x_8_32.double() + x_0_7 * two25;
+        let xor_r7 = x_7 + (x_8_32 + x_8_32) + x_0_7 * two25;
 
         // 64: dir_bit boolean
         let dir = cur[COL_DIR_BIT];
@@ -790,7 +793,7 @@ impl Air for SwapMeltAir {
         result[130] = (one - s234_cm0) * in_lo_diff - s234_slot0 * bias_lo_e
             + s234_cm0 * (cur_amt_lo - in_lo_diff - two32_aux);
         result[131] = (nxt[COL_IN_SUM_HI] - cur[COL_IN_SUM_HI])
-            - s234_slot0.double()
+            - (s234_slot0 + s234_slot0)
             - s234_cm0 * (cur_amt_hi + aux);
         let out_lo_diff = nxt[COL_OUT_SUM_LO] - cur[COL_OUT_SUM_LO];
         result[132] = (one - s234_out0) * out_lo_diff - s234_slot0 * out_lo_add_e
@@ -990,10 +993,10 @@ impl Air for SwapMeltAir {
         let b5 = cur[COL_BITS_A + 5];
         result[140] = is_s255 * is_lvl27 * lvl_m27;
         result[141] = is_s255 * (one - is_lvl27) * (lvl_m27 * aux - one);
-        result[142] = is_s255 * (cur[COL_NOTE_REM] - b1 - b2.double());
+        result[142] = is_s255 * (cur[COL_NOTE_REM] - b1 - (b2 + b2));
         result[143] = is_s255 * (no_in - (one - b1) * (one - b2));
         result[144] =
-            is_254_or_255 * (cur[COL_OUT_REM] - b3 - b4.double() - E::from(FOUR_FE) * b5);
+            is_254_or_255 * (cur[COL_OUT_REM] - b3 - (b4 + b4) - E::from(FOUR_FE) * b5);
         result[145] = is_254_or_255 * (no_out_lo - (one - b3) * (one - b4));
         result[146] = is_254_or_255 * (no_out - no_out_lo * (one - b5));
         result[147] = is_s255 * (exit_mnode - s_mnode1 * is_lvl27);
@@ -1774,5 +1777,90 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn evaluate_transition_avoids_winterfell_double_noncanonical_bug() {
+        // `BaseElement::new(0xffff_fffe_8000_0001)` has canonical Montgomery inner value
+        // `0x7fff_ffff_8000_0001 < M`, for which `winter-math 0.13.1`'s `BaseElement::double()`
+        // returns non-canonical `M + 1`, panicking in debug and corrupting `y + x.double()` by
+        // `-1 mod M` in release. Verify our transition evaluator matches the reference exactly
+        // when `x_8_32`, `prod`, `b2`, `b4`, and `s234_slot0` hit this interval.
+        let bad = BaseElement::new(0xffff_fffe_8000_0001);
+        assert_eq!(bad.inner(), 0x7fff_ffff_8000_0001);
+
+        let inv_twiddles = fft::get_inv_twiddles::<BaseElement>(SLOT_LEN);
+        let ref_polys: Vec<Vec<BaseElement>> = ref_periodic_values()
+            .into_iter()
+            .map(|mut col| {
+                fft::interpolate_poly(&mut col, &inv_twiddles);
+                col
+            })
+            .collect();
+
+        let pub_inputs = SwapMeltPublicInputs {
+            federation_id: [0x33u8; 32],
+            in_tree_id: 7,
+            out_tree_id: 9,
+            anchor_root: [0x44u8; 32],
+            nullifiers: vec![[0x55u8; 32]],
+            out_commitments: vec![[0x66u8; 32]],
+            in_lock_hashes: vec![[0x77u8; 32]],
+            melt_amount: 123_456,
+            fee: 789,
+            bind_digest: [0x88u8; 32],
+        };
+        let air = SwapMeltAir::new(
+            TraceInfo::new(NUM_COLS, 16_384),
+            AirPublicInputs { inner: pub_inputs },
+            default_proof_options(),
+        );
+        let opt_polys = air.get_periodic_column_polys();
+        let n_constraints = air.context().num_transition_constraints();
+
+        let x = BaseElement::new(0x1234_5678_9abc_def0);
+        let ref_p: Vec<BaseElement> = ref_polys.iter().map(|p| polynom::eval(p, x)).collect();
+        let opt_p: Vec<BaseElement> = opt_polys.iter().map(|p| polynom::eval(p, x)).collect();
+
+        // Set bits_a[8] = bad, bits_z[8] = 0 -> xor_bits[8] = bad -> x_8_32 = bad (all other 8..32 bits 0).
+        // Also set bits_a[7] = 123456789012345, bits_z[7] = 0 -> x_7 = 123456789012345.
+        // Set bits_a[2] = bad, bits_a[4] = bad, bits_a[0] = bad, bits_z[0] = 1 -> prod = bad.
+        let mut frame = EvaluationFrame::<BaseElement>::new(NUM_COLS);
+        frame.current_mut()[COL_BITS_A] = bad;
+        frame.current_mut()[COL_BITS_Z] = BaseElement::ONE;
+        frame.current_mut()[COL_BITS_A + 2] = bad;
+        frame.current_mut()[COL_BITS_A + 4] = bad;
+        frame.current_mut()[COL_BITS_A + 7] = BaseElement::new(123_456_789_012_345);
+        frame.current_mut()[COL_BITS_A + 8] = bad;
+        frame.current_mut()[COL_IS_SLOT0] = bad;
+
+        let mut res_ref = vec![BaseElement::ZERO; n_constraints];
+        let mut res_opt = vec![BaseElement::ZERO; n_constraints];
+        ref_evaluate_transition(&air, &frame, &ref_p, &mut res_ref);
+        air.evaluate_transition(&frame, &opt_p, &mut res_opt);
+        assert_eq!(res_opt, res_ref);
+
+        // Same check over QuadExtension<BaseElement> (verifier OOD evaluation).
+        let z = QuadExtension::new(x, BaseElement::new(0xfeed_face_cafe_babe));
+        let ref_pz: Vec<QuadExtension<BaseElement>> =
+            ref_polys.iter().map(|p| polynom::eval(p, z)).collect();
+        let opt_pz: Vec<QuadExtension<BaseElement>> =
+            opt_polys.iter().map(|p| polynom::eval(p, z)).collect();
+        let mut qframe = EvaluationFrame::<QuadExtension<BaseElement>>::new(NUM_COLS);
+        let qbad = QuadExtension::new(bad, BaseElement::new(42));
+        qframe.current_mut()[COL_BITS_A] = qbad;
+        qframe.current_mut()[COL_BITS_Z] = QuadExtension::ONE;
+        qframe.current_mut()[COL_BITS_A + 2] = qbad;
+        qframe.current_mut()[COL_BITS_A + 4] = qbad;
+        qframe.current_mut()[COL_BITS_A + 7] =
+            QuadExtension::new(BaseElement::new(123_456_789_012_345), BaseElement::new(7));
+        qframe.current_mut()[COL_BITS_A + 8] = qbad;
+        qframe.current_mut()[COL_IS_SLOT0] = qbad;
+
+        let mut qres_ref = vec![QuadExtension::ZERO; n_constraints];
+        let mut qres_opt = vec![QuadExtension::ZERO; n_constraints];
+        ref_evaluate_transition(&air, &qframe, &ref_pz, &mut qres_ref);
+        air.evaluate_transition(&qframe, &opt_pz, &mut qres_opt);
+        assert_eq!(qres_opt, qres_ref);
     }
 }

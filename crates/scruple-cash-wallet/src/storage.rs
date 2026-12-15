@@ -444,17 +444,18 @@ fn derive_wallet_enc_key_legacy(passphrase: &str, salt: &[u8; 16]) -> Zeroizing<
     key
 }
 
+/// Maximum number of encrypted saves per cached Argon2id salt before rotating to a fresh salt
+/// and derived key (defense-in-depth well below ChaCha20-Poly1305's 96-bit random nonce birthday
+/// bound). Concurrent processes should serialize access with [`WalletStore::lock_wallet_dir`].
+const MAX_SAVES_PER_CACHED_SALT: u32 = 1_024;
+const MAX_NONCE_DRAW_ATTEMPTS: usize = 8;
+
 #[derive(Clone)]
 struct CachedArgon2Key {
     salt: [u8; 16],
     key: Zeroizing<[u8; 32]>,
     last_nonce: Option<[u8; 12]>,
-}
-
-struct SaveEncryptionParams {
-    salt: [u8; 16],
-    key: Zeroizing<[u8; 32]>,
-    nonce: [u8; 12],
+    saves_with_salt: u32,
 }
 
 /// On-disk wallet persistence manager with `fsync`-hardened atomic writes and optional Argon2id +
@@ -463,10 +464,10 @@ struct SaveEncryptionParams {
 pub struct WalletStore {
     path: PathBuf,
     passphrase: Option<Zeroizing<String>>,
-    /// Session cache for the Argon2id key derived under the current `(ARGON2_M_COST_KIB,
-    /// ARGON2_T_COST, ARGON2_P_COST)` parameters so repeated `save()` calls within an open
-    /// wallet session avoid redundant 19 MiB KDF runs while still using a fresh CSPRNG 12-byte
-    /// ChaCha20-Poly1305 nonce on every write.
+    /// Cache for the Argon2id key derived under the current `(ARGON2_M_COST_KIB, ARGON2_T_COST,
+    /// ARGON2_P_COST)` parameters so repeated `save()` calls reuse the derived key up to
+    /// `MAX_SAVES_PER_CACHED_SALT` writes while always drawing a fresh CSPRNG 12-byte
+    /// ChaCha20-Poly1305 nonce on every write (and rotating salt automatically on threshold).
     cached_key: Arc<Mutex<Option<CachedArgon2Key>>>,
 }
 
@@ -534,12 +535,8 @@ impl WalletStore {
                     serde_json::to_vec(data)
                         .map_err(|e| WalletError::Storage(format!("serialize wallet: {e}")))?,
                 );
-                let SaveEncryptionParams { salt, key, nonce } =
-                    self.get_or_derive_save_key_and_nonce(pass.as_str())?;
-                let cipher = ChaCha20Poly1305::new(Key::from_slice(key.as_ref()));
-                let ciphertext = cipher
-                    .encrypt(Nonce::from_slice(&nonce), plaintext.as_slice())
-                    .map_err(|_| WalletError::Crypto("wallet AEAD encryption failed".into()))?;
+                let (salt, nonce, ciphertext) =
+                    self.encrypt_wallet_plaintext(pass.as_str(), plaintext.as_slice())?;
                 DiskEnvelopeRef::EncryptedArgon2idChaCha20Poly1305 {
                     salt_hex: hex::encode(salt),
                     nonce_hex: hex::encode(nonce),
@@ -608,7 +605,12 @@ impl WalletStore {
             .map_err(|e| WalletError::Storage(format!("corrupt wallet file: {e}")))?;
 
         let (salt_hex, nonce_hex, ciphertext_hex, argon2_params) = match envelope {
-            DiskEnvelope::Plain { data } => return Ok(*data),
+            DiskEnvelope::Plain { data } => {
+                if let Ok(mut guard) = self.cached_key.lock() {
+                    *guard = None;
+                }
+                return Ok(*data);
+            }
             DiskEnvelope::EncryptedArgon2idChaCha20Poly1305 {
                 salt_hex,
                 nonce_hex,
@@ -650,31 +652,42 @@ impl WalletStore {
             (None, None) => derive_wallet_enc_key_legacy(pass.as_str(), &salt),
         };
         let data = decrypt_wallet_json(&key, &nonce, &ct)?;
-        if current_argon2 {
-            if let Ok(mut guard) = self.cached_key.lock() {
+        if let Ok(mut guard) = self.cached_key.lock() {
+            if current_argon2 {
+                let prev_saves = guard
+                    .as_ref()
+                    .filter(|c| c.salt == salt)
+                    .map_or(0, |c| c.saves_with_salt);
                 *guard = Some(CachedArgon2Key {
                     salt,
                     key,
                     last_nonce: Some(nonce),
+                    saves_with_salt: prev_saves,
                 });
+            } else {
+                *guard = None;
             }
         }
         Ok(data)
     }
 
-    fn get_or_derive_save_key_and_nonce(
+    fn encrypt_wallet_plaintext(
         &self,
         passphrase: &str,
-    ) -> WalletResult<SaveEncryptionParams> {
+        plaintext: &[u8],
+    ) -> WalletResult<([u8; 16], [u8; 12], Vec<u8>)> {
         if let Ok(mut guard) = self.cached_key.lock() {
             if let Some(cached) = guard.as_mut() {
-                let nonce = draw_fresh_nonce(cached.last_nonce);
-                cached.last_nonce = Some(nonce);
-                return Ok(SaveEncryptionParams {
-                    salt: cached.salt,
-                    key: cached.key.clone(),
-                    nonce,
-                });
+                if cached.saves_with_salt < MAX_SAVES_PER_CACHED_SALT {
+                    let nonce = draw_fresh_nonce(cached.last_nonce)?;
+                    cached.last_nonce = Some(nonce);
+                    cached.saves_with_salt += 1;
+                    let cipher = ChaCha20Poly1305::new(Key::from_slice(cached.key.as_ref()));
+                    let ciphertext = cipher
+                        .encrypt(Nonce::from_slice(&nonce), plaintext)
+                        .map_err(|_| WalletError::Crypto("wallet AEAD encryption failed".into()))?;
+                    return Ok((cached.salt, nonce, ciphertext));
+                }
             }
         }
 
@@ -687,26 +700,34 @@ impl WalletStore {
             ARGON2_T_COST,
             ARGON2_P_COST,
         )?;
-        let nonce = draw_fresh_nonce(None);
+        let nonce = draw_fresh_nonce(None)?;
+        let cipher = ChaCha20Poly1305::new(Key::from_slice(key.as_ref()));
+        let ciphertext = cipher
+            .encrypt(Nonce::from_slice(&nonce), plaintext)
+            .map_err(|_| WalletError::Crypto("wallet AEAD encryption failed".into()))?;
         if let Ok(mut guard) = self.cached_key.lock() {
             *guard = Some(CachedArgon2Key {
                 salt,
-                key: key.clone(),
+                key,
                 last_nonce: Some(nonce),
+                saves_with_salt: 1,
             });
         }
-        Ok(SaveEncryptionParams { salt, key, nonce })
+        Ok((salt, nonce, ciphertext))
     }
 }
 
-fn draw_fresh_nonce(prev: Option<[u8; 12]>) -> [u8; 12] {
+fn draw_fresh_nonce(prev: Option<[u8; 12]>) -> WalletResult<[u8; 12]> {
     let mut nonce = [0u8; 12];
-    loop {
+    for _ in 0..MAX_NONCE_DRAW_ATTEMPTS {
         OsRng.fill_bytes(&mut nonce);
         if prev != Some(nonce) {
-            return nonce;
+            return Ok(nonce);
         }
     }
+    Err(WalletError::Crypto(
+        "CSPRNG failed to produce a distinct ChaCha20-Poly1305 nonce".into(),
+    ))
 }
 
 fn decode_encrypted_fields(

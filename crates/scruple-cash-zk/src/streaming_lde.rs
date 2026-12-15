@@ -28,6 +28,7 @@ use std::marker::PhantomData;
 use std::sync::Arc;
 
 use rayon::prelude::*;
+use zeroize::Zeroize;
 use winter_prover::{
     crypto::{hashers::Blake3_256, Hasher, MerkleTree, VectorCommitment},
     math::{
@@ -73,15 +74,29 @@ const CONSTRAINT_COSET_BATCH: usize = 8;
 const GOLDILOCKS_P: u64 = 0xFFFF_FFFF_0000_0001;
 const GOLDILOCKS_EPS: u64 = 0xFFFF_FFFF; // 2^32 - 1
 
+/// Unforgeable zero-sized capability token proving at the type level that the running x86_64
+/// CPU supports AVX2 (`is_x86_feature_detected!("avx2")`). Prevents safe functions from ever
+/// invoking `#[target_feature(enable = "avx2")]` kernels on non-AVX2 CPUs.
+#[derive(Copy, Clone)]
+struct Avx2Token(());
+
 #[inline(always)]
-fn has_avx2() -> bool {
+fn detect_avx2() -> Option<Avx2Token> {
     #[cfg(target_arch = "x86_64")]
     {
-        std::arch::is_x86_feature_detected!("avx2")
+        if std::arch::is_x86_feature_detected!("avx2") {
+            return Some(Avx2Token(()));
+        }
     }
-    #[cfg(not(target_arch = "x86_64"))]
-    {
-        false
+    None
+}
+
+/// Zeroizes a nested `Vec<Vec<[u64; PACK]>>` witness buffer before freeing it.
+fn zeroize_packed_batches(batches: &mut [Vec<[u64; PACK]>]) {
+    for batch in batches.iter_mut() {
+        for row in batch.iter_mut() {
+            row.zeroize();
+        }
     }
 }
 
@@ -143,14 +158,11 @@ fn gl_mul_j(a: u64) -> u64 {
     res.wrapping_add(GOLDILOCKS_EPS * (carry as u64))
 }
 
-/// Reduces a non-canonical Goldilocks `u64` in `[0, 2^64)` into canonical `[0, p)`.
+/// Branchlessly reduces a non-canonical Goldilocks `u64` in `[0, 2^64)` into canonical `[0, p)`.
 #[inline(always)]
 fn gl_canonical(a: u64) -> u64 {
-    if a >= GOLDILOCKS_P {
-        a - GOLDILOCKS_P
-    } else {
-        a
-    }
+    let ge = (a >= GOLDILOCKS_P) as u64;
+    a.wrapping_sub(GOLDILOCKS_P * ge)
 }
 
 // ================================================================================================
@@ -160,10 +172,12 @@ fn gl_canonical(a: u64) -> u64 {
 /// Precomputed twiddle tables for L1-blocked Radix-4 DIF NTT of power-of-2 length `n >= 4`
 /// over canonical Goldilocks `u64`.
 ///
+/// Parameterized by `const INVERSE: bool` so forward and inverse plans can never be mismatched.
+///
 /// Input: natural-order polynomial coefficients `[c_0, ..., c_{n-1}]`.
 /// Output: bit-reversed evaluations `out[r] = P(g_n^{permute_index(n, r)})` (identical to
 /// Winterfell's `fft_in_place` output prior to `permute()`).
-struct Radix4NttU64 {
+struct Radix4NttU64<const INVERSE: bool> {
     n: usize,
     /// One stage entry per Radix-4 stage with block size `m > 4`, storing `[w^k, w^{2k}, w^{3k}]`
     /// for `k in 0..m/4`. Stages are ordered from largest (`m = n`) down to `m = 16` (or `m = 8`
@@ -173,12 +187,8 @@ struct Radix4NttU64 {
     has_final_radix2: bool,
 }
 
-impl Radix4NttU64 {
+impl<const INVERSE: bool> Radix4NttU64<INVERSE> {
     fn new(n: usize) -> Self {
-        Self::new_with_dir(n, false)
-    }
-
-    fn new_with_dir(n: usize, inverse: bool) -> Self {
         assert!(n >= 4 && n.is_power_of_two());
         debug_assert_eq!(BaseElement::get_root_of_unity(2).as_int(), 1u64 << 48);
 
@@ -187,7 +197,7 @@ impl Radix4NttU64 {
         while m > 4 {
             let q = m / 4;
             let g_m = BaseElement::get_root_of_unity(m.ilog2());
-            let omega = if inverse { g_m.inv() } else { g_m }.as_int();
+            let omega = if INVERSE { g_m.inv() } else { g_m }.as_int();
             let mut tw = Vec::with_capacity(q);
             let mut w1 = 1u64;
             for _ in 0..q {
@@ -207,17 +217,17 @@ impl Radix4NttU64 {
         }
     }
 
-    /// Runs in-place forward Radix-4 DIF NTT on a `PACK`-column-packed slice of length `self.n`.
-    /// Output is in bit-reversed order. Uses 4-wide AVX2 on x86_64 when available.
+    /// Runs in-place Radix-4 DIF NTT on a `PACK`-column-packed slice of length `self.n`.
+    /// Output is in bit-reversed order. Uses 4-wide AVX2 on x86_64 when `avx2` is `Some`.
     #[cfg(test)]
-    fn execute_x4(&self, data: &mut [[u64; PACK]], use_avx2: bool) {
+    fn execute_x4(&self, data: &mut [[u64; PACK]], avx2: Option<Avx2Token>) {
         debug_assert_eq!(data.len(), self.n);
 
         #[cfg(target_arch = "x86_64")]
-        if use_avx2 {
-            // SAFETY: caller verified `is_x86_feature_detected!("avx2")`.
+        if let Some(_tok) = avx2 {
+            // SAFETY: `Avx2Token` guarantees AVX2 support on this CPU.
             unsafe {
-                crate::avx2_kernels::execute_radix4_x4_avx2::<false>(
+                crate::avx2_kernels::execute_radix4_x4_avx2::<INVERSE>(
                     data,
                     &self.stages,
                     self.has_final_radix2,
@@ -226,46 +236,9 @@ impl Radix4NttU64 {
             }
             return;
         }
-        let _ = use_avx2;
+        let _ = avx2;
 
         self.execute_x4_scalar(data);
-    }
-
-    /// Runs fused coset-shift (`src * powers`) + forward Radix-4 DIF NTT into `dst`.
-    /// Eliminates an entire full-array read+write pass on AVX2!
-    fn fused_shift_execute_x4(
-        &self,
-        dst: &mut [[u64; PACK]],
-        src: &[[u64; PACK]],
-        powers: &[u64],
-        use_avx2: bool,
-    ) {
-        debug_assert_eq!(dst.len(), self.n);
-
-        #[cfg(target_arch = "x86_64")]
-        if use_avx2 {
-            // SAFETY: caller verified `is_x86_feature_detected!("avx2")`.
-            unsafe {
-                crate::avx2_kernels::fused_shift_radix4_x4_avx2(
-                    dst,
-                    src,
-                    powers,
-                    &self.stages,
-                    self.has_final_radix2,
-                    L1_BLOCK_LEN,
-                );
-            }
-            return;
-        }
-        let _ = use_avx2;
-
-        for ((d, s), &p) in dst.iter_mut().zip(src.iter()).zip(powers.iter()) {
-            d[0] = gl_mul(s[0], p);
-            d[1] = gl_mul(s[1], p);
-            d[2] = gl_mul(s[2], p);
-            d[3] = gl_mul(s[3], p);
-        }
-        self.execute_x4_scalar(dst);
     }
 
     fn execute_x4_scalar(&self, data: &mut [[u64; PACK]]) {
@@ -280,7 +253,7 @@ impl Radix4NttU64 {
 
         // Outer stages: sweep full slice for each stage with block size > L1_BLOCK_LEN.
         for &(m, ref tw) in &self.stages[..inner_start] {
-            radix4_stage_u64_x4(data, m, tw);
+            radix4_stage_u64_x4::<INVERSE>(data, m, tw);
         }
 
         // Inner stages: process each L1-resident sub-block depth-first so all remaining stages
@@ -297,19 +270,62 @@ impl Radix4NttU64 {
 
         for block in data.chunks_exact_mut(sub_len) {
             for &(m, ref tw) in inner_stages {
-                radix4_stage_u64_x4(block, m, tw);
+                radix4_stage_u64_x4::<INVERSE>(block, m, tw);
             }
             if has_r2 {
                 radix2_final_u64_x4(block);
             } else {
-                radix4_final_u64_x4(block);
+                radix4_final_u64_x4::<INVERSE>(block);
             }
         }
     }
 }
 
+impl Radix4NttU64<false> {
+    /// Runs fused coset-shift (`src * powers`) + forward Radix-4 DIF NTT into `dst`.
+    /// Eliminates an entire full-array read+write pass on AVX2!
+    fn fused_shift_execute_x4(
+        &self,
+        dst: &mut [[u64; PACK]],
+        src: &[[u64; PACK]],
+        powers: &[u64],
+        avx2: Option<Avx2Token>,
+    ) {
+        debug_assert_eq!(dst.len(), self.n);
+
+        #[cfg(target_arch = "x86_64")]
+        if let Some(_tok) = avx2 {
+            // SAFETY: `Avx2Token` guarantees AVX2 support on this CPU.
+            unsafe {
+                crate::avx2_kernels::fused_shift_radix4_x4_avx2(
+                    dst,
+                    src,
+                    powers,
+                    &self.stages,
+                    self.has_final_radix2,
+                    L1_BLOCK_LEN,
+                );
+            }
+            return;
+        }
+        let _ = avx2;
+
+        for ((d, s), &p) in dst.iter_mut().zip(src.iter()).zip(powers.iter()) {
+            d[0] = gl_mul(s[0], p);
+            d[1] = gl_mul(s[1], p);
+            d[2] = gl_mul(s[2], p);
+            d[3] = gl_mul(s[3], p);
+        }
+        self.execute_x4_scalar(dst);
+    }
+}
+
 #[inline]
-fn radix4_stage_u64_x4(data: &mut [[u64; PACK]], m: usize, tw: &[[u64; 3]]) {
+fn radix4_stage_u64_x4<const INVERSE: bool>(
+    data: &mut [[u64; PACK]],
+    m: usize,
+    tw: &[[u64; 3]],
+) {
     let q = m / 4;
     debug_assert_eq!(tw.len(), q);
     for chunk in data.chunks_exact_mut(m) {
@@ -332,7 +348,12 @@ fn radix4_stage_u64_x4(data: &mut [[u64; PACK]], m: usize, tw: &[[u64; 3]]) {
                 let t0 = gl_add(x0, x2);
                 let t1 = gl_sub(x0, x2);
                 let t2 = gl_add(x1, x3);
-                let t3 = gl_mul_j(gl_sub(x1, x3));
+                let diff13 = if INVERSE {
+                    gl_sub(x3, x1)
+                } else {
+                    gl_sub(x1, x3)
+                };
+                let t3 = gl_mul_j(diff13);
 
                 a0[c] = gl_add(t0, t2);
                 a1[c] = gl_mul(gl_sub(t0, t2), w2);
@@ -345,7 +366,7 @@ fn radix4_stage_u64_x4(data: &mut [[u64; PACK]], m: usize, tw: &[[u64; 3]]) {
 
 /// Multiply-free final Radix-4 stage (`m = 4, q = 1, w1 = w2 = w3 = 1`).
 #[inline]
-fn radix4_final_u64_x4(data: &mut [[u64; PACK]]) {
+fn radix4_final_u64_x4<const INVERSE: bool>(data: &mut [[u64; PACK]]) {
     let (chunks, _) = data.as_chunks_mut::<4>();
     for chunk in chunks {
         for c in 0..PACK {
@@ -357,7 +378,12 @@ fn radix4_final_u64_x4(data: &mut [[u64; PACK]]) {
             let t0 = gl_add(x0, x2);
             let t1 = gl_sub(x0, x2);
             let t2 = gl_add(x1, x3);
-            let t3 = gl_mul_j(gl_sub(x1, x3));
+            let diff13 = if INVERSE {
+                gl_sub(x3, x1)
+            } else {
+                gl_sub(x1, x3)
+            };
+            let t3 = gl_mul_j(diff13);
 
             chunk[0][c] = gl_add(t0, t2);
             chunk[1][c] = gl_sub(t0, t2);
@@ -541,15 +567,15 @@ fn radix2_final_base_x4(data: &mut [[BaseElement; PACK]]) {
 /// Uses 4-wide AVX2 inverse Radix-4 DIF NTT on x86_64 when available.
 fn interpolate_columns_radix4_with_u64(
     trace: &ColMatrix<BaseElement>,
-    use_avx2: bool,
+    avx2: Option<Avx2Token>,
 ) -> (ColMatrix<BaseElement>, Vec<Vec<[u64; PACK]>>) {
     let n = trace.num_rows();
     let num_cols = trace.num_cols();
     let num_batches = num_cols.div_ceil(PACK);
 
     #[cfg(target_arch = "x86_64")]
-    if use_avx2 && n >= 4 {
-        let plan = Radix4NttU64::new_with_dir(n, true);
+    if avx2.is_some() && n >= 4 {
+        let plan = Radix4NttU64::<true>::new(n);
         let inv_n = BaseElement::new(n as u64).inv().as_int();
         let bit_rev: Vec<usize> = (0..n).map(|i| permute_index(n, i)).collect();
 
@@ -566,7 +592,7 @@ fn interpolate_columns_radix4_with_u64(
                         dst[c] = v.as_int();
                     }
                 }
-                // SAFETY: `use_avx2` verified AVX2 support.
+                // SAFETY: `Avx2Token` guarantees AVX2 support on this CPU.
                 unsafe {
                     crate::avx2_kernels::execute_radix4_x4_avx2::<true>(
                         &mut buf,
@@ -605,7 +631,7 @@ fn interpolate_columns_radix4_with_u64(
         return (ColMatrix::new(columns), packed_u64);
     }
 
-    let _ = use_avx2;
+    let _ = avx2;
     let trace_polys = if n < 4 {
         trace.interpolate_columns()
     } else {
@@ -691,17 +717,20 @@ fn hash_tile_rows(
     partition_size: usize,
     elem_bytes: usize,
     part_buf: &mut [Blake3Digest],
-    use_avx2: bool,
+    avx2: Option<Avx2Token>,
 ) {
     #[cfg(target_arch = "x86_64")]
-    if use_avx2 && partition_size == num_cols && row_byte_len == 1080 {
+    if avx2.is_some() && partition_size == num_cols && row_byte_len == 1080 {
         let mut r = 0;
         let mut digests = [[0u8; 32]; 8];
         while r + 8 <= out_hashes.len() {
             let start = r * 1080;
-            // SAFETY: caller verified `is_x86_feature_detected!("avx2")` and slice has >= 8*1080 B.
+            let block: &[u8; 8 * 1080] = tile_bytes[start..start + 8 * 1080]
+                .try_into()
+                .expect("exact 8*1080 slice");
+            // SAFETY: `Avx2Token` guarantees AVX2 support on this CPU.
             unsafe {
-                crate::avx2_kernels::hash8_1080_avx2(&tile_bytes[start..start + 8 * 1080], &mut digests);
+                crate::avx2_kernels::hash8_1080_avx2(block, &mut digests);
             }
             for k in 0..8 {
                 out_hashes[r + k] = Blake3Digest::new(digests[k]);
@@ -717,14 +746,17 @@ fn hash_tile_rows(
     }
 
     #[cfg(target_arch = "x86_64")]
-    if use_avx2 && partition_size == num_cols && row_byte_len == 64 {
+    if avx2.is_some() && partition_size == num_cols && row_byte_len == 64 {
         let mut r = 0;
         let mut digests = [[0u8; 32]; 8];
         while r + 8 <= out_hashes.len() {
             let start = r * 64;
-            // SAFETY: caller verified `is_x86_feature_detected!("avx2")` and slice has >= 8*64 B.
+            let block: &[u8; 8 * 64] = tile_bytes[start..start + 8 * 64]
+                .try_into()
+                .expect("exact 8*64 slice");
+            // SAFETY: `Avx2Token` guarantees AVX2 support on this CPU.
             unsafe {
-                crate::avx2_kernels::hash8_64_avx2(&tile_bytes[start..start + 8 * 64], &mut digests);
+                crate::avx2_kernels::hash8_64_avx2(block, &mut digests);
             }
             for k in 0..8 {
                 out_hashes[r + k] = Blake3Digest::new(digests[k]);
@@ -739,7 +771,7 @@ fn hash_tile_rows(
         return;
     }
 
-    let _ = use_avx2;
+    let _ = avx2;
     for (r, dst_hash) in out_hashes.iter_mut().enumerate() {
         let start = r * row_byte_len;
         *dst_hash = hash_canonical_row_bytes(
@@ -754,9 +786,9 @@ fn hash_tile_rows(
 
 /// Builds a `MerkleTree<Blake3Hash>` from `leaves`, accelerating internal node hashing with
 /// 8-way AVX2 BLAKE3 when available (bit-for-bit identical to `MerkleTree::new(leaves)`).
-fn build_blake3_merkle_tree(leaves: Vec<Blake3Digest>, use_avx2: bool) -> Blake3Vc {
+fn build_blake3_merkle_tree(leaves: Vec<Blake3Digest>, avx2: Option<Avx2Token>) -> Blake3Vc {
     #[cfg(target_arch = "x86_64")]
-    if use_avx2 && leaves.len() >= 1024 && leaves.len().is_power_of_two() {
+    if avx2.is_some() && leaves.len() >= 1024 && leaves.len().is_power_of_two() {
         let n = leaves.len() / 2;
         let mut nodes = vec![Blake3Digest::default(); 2 * n];
 
@@ -771,8 +803,11 @@ fn build_blake3_merkle_tree(leaves: Vec<Blake3Digest>, use_avx2: bool) -> Blake3
                 let mut i = 0;
                 while i + 8 <= dst_chunk.len() {
                     let p = pair_base + i;
-                    let block8 = Blake3Digest::digests_as_bytes(&leaves[2 * p..2 * p + 16]);
-                    // SAFETY: `use_avx2` verified AVX2 support and `block8.len() == 512`.
+                    let block8: &[u8; 8 * 64] =
+                        Blake3Digest::digests_as_bytes(&leaves[2 * p..2 * p + 16])
+                            .try_into()
+                            .expect("16 digests == 512 bytes");
+                    // SAFETY: `Avx2Token` guarantees AVX2 support on this CPU.
                     unsafe {
                         crate::avx2_kernels::hash8_64_avx2(block8, &mut digests);
                     }
@@ -803,7 +838,11 @@ fn build_blake3_merkle_tree(leaves: Vec<Blake3Digest>, use_avx2: bool) -> Blake3
                     let mut i = 0;
                     while i + 8 <= dst_chunk.len() {
                         let p = pair_base + i;
-                        let block8 = Blake3Digest::digests_as_bytes(&src_level[2 * p..2 * p + 16]);
+                        let block8: &[u8; 8 * 64] =
+                            Blake3Digest::digests_as_bytes(&src_level[2 * p..2 * p + 16])
+                                .try_into()
+                                .expect("16 digests == 512 bytes");
+                        // SAFETY: `Avx2Token` guarantees AVX2 support on this CPU.
                         unsafe {
                             crate::avx2_kernels::hash8_64_avx2(block8, &mut digests);
                         }
@@ -811,6 +850,11 @@ fn build_blake3_merkle_tree(leaves: Vec<Blake3Digest>, use_avx2: bool) -> Blake3
                             dst_chunk[i + k] = Blake3Digest::new(digests[k]);
                         }
                         i += 8;
+                    }
+                    while i < dst_chunk.len() {
+                        let p = pair_base + i;
+                        dst_chunk[i] = Blake3Hash::merge(&[src_level[2 * p], src_level[2 * p + 1]]);
+                        i += 1;
                     }
                 });
             level_size /= 2;
@@ -824,7 +868,7 @@ fn build_blake3_merkle_tree(leaves: Vec<Blake3Digest>, use_avx2: bool) -> Blake3
             .expect("failed to construct MerkleTree from AVX2 nodes");
     }
 
-    let _ = use_avx2;
+    let _ = avx2;
     Blake3Vc::new(leaves).expect("failed to construct Merkle tree")
 }
 
@@ -999,13 +1043,13 @@ impl<E: FieldElement<BaseField = BaseElement>> StreamingTraceLde<E> {
 
         // 1. Interpolate all main trace columns into polynomial coefficient form using AVX2
         //    Radix-4 inverse NTT, producing packed canonical `trace_polys_u64` in the same pass!
-        let use_avx2 = has_avx2();
+        let avx2 = detect_avx2();
         let num_batches = num_cols.div_ceil(PACK);
-        let (trace_polys, trace_polys_u64) =
-            interpolate_columns_radix4_with_u64(main_trace, use_avx2);
+        let (trace_polys, mut trace_polys_u64) =
+            interpolate_columns_radix4_with_u64(main_trace, avx2);
 
         // 2. Precompute Radix-4 NTT plan and bit-reversal index table ONCE.
-        let ntt = Radix4NttU64::new(trace_len);
+        let ntt = Radix4NttU64::<false>::new(trace_len);
         let bit_rev: Vec<usize> = (0..trace_len)
             .map(|r| permute_index(trace_len, r))
             .collect();
@@ -1039,7 +1083,7 @@ impl<E: FieldElement<BaseField = BaseElement>> StreamingTraceLde<E> {
                 .par_iter_mut()
                 .enumerate()
                 .for_each(|(b, dst)| {
-                    ntt.fused_shift_execute_x4(dst, &src_batches[b], powers_ref, use_avx2);
+                    ntt.fused_shift_execute_x4(dst, &src_batches[b], powers_ref, avx2);
                 });
 
             // 2b. Transpose L1D-resident tiles of `ROW_TILE` rows (bit-reversed order `r`) and
@@ -1054,7 +1098,7 @@ impl<E: FieldElement<BaseField = BaseElement>> StreamingTraceLde<E> {
                 .for_each_init(
                     || {
                         (
-                            vec![0u8; ROW_TILE * row_byte_len],
+                            zeroize::Zeroizing::new(vec![0u8; ROW_TILE * row_byte_len]),
                             vec![Blake3Digest::default(); num_partitions],
                         )
                     },
@@ -1062,7 +1106,7 @@ impl<E: FieldElement<BaseField = BaseElement>> StreamingTraceLde<E> {
                         let row_start = tile_idx * ROW_TILE;
                         let tile_rows = hash_chunk.len();
 
-                        if use_avx2 {
+                        if avx2.is_some() {
                             // AVX2 NTT outputs are already canonical in `[0, P)`.
                             for b in 0..full_batches {
                                 let col_byte_off = b * PACK * elem_bytes;
@@ -1131,7 +1175,7 @@ impl<E: FieldElement<BaseField = BaseElement>> StreamingTraceLde<E> {
                             partition_size,
                             elem_bytes,
                             part_buf,
-                            use_avx2,
+                            avx2,
                         );
                     },
                 );
@@ -1153,7 +1197,9 @@ impl<E: FieldElement<BaseField = BaseElement>> StreamingTraceLde<E> {
             coset_offset_u64 = gl_canonical(gl_mul(coset_offset_u64, g_lde_u64));
         }
 
-        // Release ALL working buffers BEFORE building Merkle internal nodes and cloning trace_polys.
+        // Zeroize and release witness-derived working buffers BEFORE building Merkle internal nodes.
+        zeroize_packed_batches(&mut coset_batches);
+        zeroize_packed_batches(&mut trace_polys_u64);
         drop(coset_batches);
         drop(trace_polys_u64);
         drop(powers);
@@ -1161,7 +1207,7 @@ impl<E: FieldElement<BaseField = BaseElement>> StreamingTraceLde<E> {
         drop(bit_rev);
 
         // 4. Build Merkle tree commitment over all LDE row hashes (8-way AVX2 accelerated).
-        let main_segment_oracles = build_blake3_merkle_tree(row_hashes, use_avx2);
+        let main_segment_oracles = build_blake3_merkle_tree(row_hashes, avx2);
         assert_eq!(main_segment_oracles.domain_len(), lde_domain_size);
 
         // 5. Share one Arc<ColMatrix> between StreamingTraceLde & StreamingConstraintEvaluator.
@@ -1520,17 +1566,17 @@ where
             .collect();
 
         // Prepare Radix-4 DIF NTT (uses AVX2 4-wide canonical u64 NTT when available!).
-        let use_avx2 = has_avx2();
+        let avx2 = detect_avx2();
         let num_batches = num_cols.div_ceil(PACK);
         let full_batches = num_cols / PACK;
         let rem_cols = num_cols % PACK;
-        let ntt_u64 = Radix4NttU64::new(trace_len);
+        let ntt_u64 = Radix4NttU64::<false>::new(trace_len);
         let bit_rev: Vec<usize> = (0..trace_len)
             .map(|r| permute_index(trace_len, r))
             .collect();
 
         // Pack canonical u64 trace polynomials ONCE for the 4 CE cosets.
-        let trace_polys_u64: Vec<Vec<[u64; PACK]>> = (0..num_batches)
+        let mut trace_polys_u64: Vec<Vec<[u64; PACK]>> = (0..num_batches)
             .into_par_iter()
             .map(|b| {
                 let col_start = b * PACK;
@@ -1569,7 +1615,7 @@ where
                 .par_iter_mut()
                 .enumerate()
                 .for_each(|(b, dst)| {
-                    ntt_u64.fused_shift_execute_x4(dst, &src_batches[b], powers_ref, use_avx2);
+                    ntt_u64.fused_shift_execute_x4(dst, &src_batches[b], powers_ref, avx2);
                     for r in 0..trace_len {
                         let m = bit_rev_ref[r];
                         if m > r {
@@ -1728,6 +1774,8 @@ where
             coset_offset_u64 = gl_canonical(gl_mul(coset_offset_u64, g_ce_u64));
         }
 
+        zeroize_packed_batches(&mut coset_batches);
+        zeroize_packed_batches(&mut trace_polys_u64);
         CompositionPolyTrace::new(combined_poly)
     }
 }
@@ -1797,8 +1845,8 @@ impl<E: FieldElement<BaseField = BaseElement>> StreamingConstraintCommitment<E> 
             })
             .collect();
 
-        let use_avx2 = has_avx2();
-        let ntt = Radix4NttU64::new(trace_len);
+        let avx2 = detect_avx2();
+        let ntt = Radix4NttU64::<false>::new(trace_len);
         let bit_rev: Vec<usize> = (0..trace_len)
             .map(|r| permute_index(trace_len, r))
             .collect();
@@ -1841,7 +1889,7 @@ impl<E: FieldElement<BaseField = BaseElement>> StreamingConstraintCommitment<E> 
                 .for_each(|(idx, dst)| {
                     let b = idx / num_col_batches;
                     let cb = idx % num_col_batches;
-                    ntt.fused_shift_execute_x4(dst, &src_batches[cb], &powers_ref[b], use_avx2);
+                    ntt.fused_shift_execute_x4(dst, &src_batches[cb], &powers_ref[b], avx2);
                 });
 
             let bufs_ref: &[Vec<[u64; PACK]>] = &batch_ntt_bufs[..cur_batch * num_col_batches];
@@ -1896,7 +1944,7 @@ impl<E: FieldElement<BaseField = BaseElement>> StreamingConstraintCommitment<E> 
                                     partition_size,
                                     ext_elem_bytes,
                                     part_buf,
-                                    use_avx2,
+                                    avx2,
                                 );
                             },
                         );
@@ -1926,7 +1974,7 @@ impl<E: FieldElement<BaseField = BaseElement>> StreamingConstraintCommitment<E> 
         drop(poly_batches_u64);
         drop(bit_rev);
 
-        let vector_commitment = build_blake3_merkle_tree(row_hashes, use_avx2);
+        let vector_commitment = build_blake3_merkle_tree(row_hashes, avx2);
         assert_eq!(vector_commitment.domain_len(), lde_domain_size);
 
         let commitment = Self {
@@ -2024,17 +2072,17 @@ mod tests {
             let mut cols: Vec<Vec<BaseElement>> = (0..PACK)
                 .map(|c| {
                     (0..n)
-                        .map(|i| BaseElement::new(((i as u64 + 1) * 0x9E37_79B9_7F4A_7C15u64).wrapping_add(c as u64 * 17)))
+                        .map(|i| BaseElement::new(((i as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15u64)).wrapping_add(c as u64 * 17)))
                         .collect()
                 })
                 .collect();
 
-            let ntt_u64 = Radix4NttU64::new(n);
+            let ntt_u64 = Radix4NttU64::<false>::new(n);
             let mut packed_u64: Vec<[u64; PACK]> = (0..n)
                 .map(|i| [cols[0][i].as_int(), cols[1][i].as_int(), cols[2][i].as_int(), cols[3][i].as_int()])
                 .collect();
             let mut packed_u64_scalar = packed_u64.clone();
-            ntt_u64.execute_x4(&mut packed_u64, has_avx2());
+            ntt_u64.execute_x4(&mut packed_u64, detect_avx2());
             ntt_u64.execute_x4_scalar(&mut packed_u64_scalar);
 
             let ntt_base = Radix4NttBase::new(n, false);
@@ -2057,8 +2105,8 @@ mod tests {
             // Also verify inverse interpolation matches `ColMatrix::interpolate_columns`.
             let mat = ColMatrix::new(cols);
             let expected = mat.interpolate_columns();
-            let (actual, actual_u64) = interpolate_columns_radix4_with_u64(&mat, has_avx2());
-            let (actual_scalar, _) = interpolate_columns_radix4_with_u64(&mat, false);
+            let (actual, actual_u64) = interpolate_columns_radix4_with_u64(&mat, detect_avx2());
+            let (actual_scalar, _) = interpolate_columns_radix4_with_u64(&mat, None);
             for c in 0..PACK {
                 assert_eq!(actual.get_column(c), expected.get_column(c), "AVX2 iNTT mismatch n={n} c={c}");
                 assert_eq!(actual_scalar.get_column(c), expected.get_column(c), "scalar iNTT mismatch n={n} c={c}");
@@ -2070,8 +2118,8 @@ mod tests {
 
         // Verify 8-way AVX2 BLAKE3 kernels and Merkle tree builder bit-for-bit vs reference.
         #[cfg(target_arch = "x86_64")]
-        if has_avx2() {
-            let mut rows_1080 = vec![0u8; 8 * 1080];
+        if let Some(avx2) = detect_avx2() {
+            let mut rows_1080 = [0u8; 8 * 1080];
             for (i, b) in rows_1080.iter_mut().enumerate() {
                 *b = ((i * 131 + 17) ^ (i >> 3)) as u8;
             }
@@ -2084,7 +2132,7 @@ mod tests {
                 assert_eq!(out_1080[k], expected, "hash8_1080_avx2 mismatch at lane {k}");
             }
 
-            let mut blocks_64 = vec![0u8; 8 * 64];
+            let mut blocks_64 = [0u8; 8 * 64];
             for (i, b) in blocks_64.iter_mut().enumerate() {
                 *b = ((i * 73 + 29) ^ (i >> 2)) as u8;
             }
@@ -2101,7 +2149,7 @@ mod tests {
                 .map(|i| Blake3Hash::hash(&i.to_le_bytes()))
                 .collect();
             let ref_tree = Blake3Vc::new(leaves.clone()).unwrap();
-            let avx_tree = build_blake3_merkle_tree(leaves, true);
+            let avx_tree = build_blake3_merkle_tree(leaves, Some(avx2));
             assert_eq!(avx_tree.root(), ref_tree.root(), "AVX2 MerkleTree root mismatch");
             let pos = [0usize, 1, 7, 1023, 1024, 2047];
             assert_eq!(

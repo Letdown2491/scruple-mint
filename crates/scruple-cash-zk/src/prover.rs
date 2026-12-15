@@ -92,10 +92,15 @@ impl Prover for SwapMeltProver {
     ) -> (Self::TraceLde<E>, TracePolyTable<E>) {
         let (trace_lde, trace_polys, shared) =
             StreamingTraceLde::new(trace_info, main_trace, domain, partition_option);
-        *self
+        let prev = self
             .shared_trace_polys
             .lock()
-            .expect("shared_trace_polys lock poisoned") = Some(shared);
+            .expect("shared_trace_polys lock poisoned")
+            .replace(shared);
+        assert!(
+            prev.is_none(),
+            "SwapMeltProver instances are single-use and must not be shared concurrently"
+        );
         (trace_lde, trace_polys)
     }
 

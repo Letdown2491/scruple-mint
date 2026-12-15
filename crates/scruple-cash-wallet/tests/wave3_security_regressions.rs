@@ -1237,3 +1237,278 @@ async fn pr1_review_13_mint_quote_crosscheck_recovers_after_delayed_peer_replica
         .expect("mint_quote cross-check must succeed on 3rd attempt with WAN retry backoff");
     assert_eq!(q.amount_grains, 50_000);
 }
+
+// ---------------------------------------------------------------------------
+// PR #16 Adversarial Review Regressions:
+// 1. Fast Byzantine /v1/info guardian_id swap + active_tree_id in retired_trees
+// 2. Corrupt subtree cache poisoning + non-canonical bucket_height=0 fallback
+// 3. HTTP redirect refusal (Policy::none)
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn pr16_fast_byzantine_guardian_id_swap_and_active_in_retired_trees_blocked() {
+    #[derive(Clone, Copy)]
+    enum AttackMode {
+        Off,
+        SwapGuardianIds,
+        InjectActiveAsRetired,
+    }
+    let mode = Arc::new(Mutex::new(AttackMode::Off));
+    let mode_g0 = Arc::clone(&mode);
+
+    let g0_ic: InterceptFn = Arc::new(move |method, path, _req, resp| {
+        if method == "GET" && path == "/v1/info" {
+            let m = *mode_g0.lock().unwrap();
+            if let Ok(mut info) = serde_json::from_slice::<FederationInfo>(resp) {
+                match m {
+                    AttackMode::Off => return None,
+                    AttackMode::SwapGuardianIds => {
+                        let id0 = info.custody.guardians[0].guardian_id;
+                        let id1 = info.custody.guardians[1].guardian_id;
+                        info.custody.guardians[0].guardian_id = id1;
+                        info.custody.guardians[1].guardian_id = id0;
+                        return respond_json(200, &serde_json::to_string(&info).unwrap());
+                    }
+                    AttackMode::InjectActiveAsRetired => {
+                        info.trees.retired_trees.push(scruple_cash_core::RetiredTreeInfo {
+                            tree_id: info.trees.active_tree_id,
+                            final_root: [0xAA; 32],
+                            leaf_count: 1,
+                            retired_at_epoch: 1,
+                            sunset_unix: 2_000_000_000,
+                        });
+                        return respond_json(200, &serde_json::to_string(&info).unwrap());
+                    }
+                }
+            }
+        }
+        None
+    });
+
+    let fed = spawn_multi_proxy_fed(
+        Network::Devnet,
+        116,
+        [
+            g0_ic,
+            honest_interceptor(),
+            honest_interceptor(),
+            honest_interceptor(),
+        ],
+    )
+    .await;
+    let fed_id = fed.fed_id;
+
+    let dir = tempfile::tempdir().unwrap();
+    let (mut wallet, _) = Wallet::init(dir.path(), Network::Devnet, None, None).unwrap();
+    let initial = wallet.join_federation(&fed.urls, None).await.unwrap();
+    let honest_id_pks: Vec<(u8, Vec<u8>)> = initial
+        .custody
+        .guardians
+        .iter()
+        .map(|g| (g.guardian_id, g.mldsa65_pk.clone()))
+        .collect();
+
+    // Attack 1: Byzantine G0 swaps guardian_ids while 3 honest peers remain honest.
+    // Speculative sync must NOT adopt G0's poisoned info or brick subsequent syncs!
+    *mode.lock().unwrap() = AttackMode::SwapGuardianIds;
+    for _ in 0..3 {
+        let synced = wallet
+            .sync_federation(&fed_id)
+            .await
+            .expect("honest quorum must defeat fast Byzantine guardian_id swap");
+        let got_id_pks: Vec<(u8, Vec<u8>)> = synced
+            .custody
+            .guardians
+            .iter()
+            .map(|g| (g.guardian_id, g.mldsa65_pk.clone()))
+            .collect();
+        assert_eq!(got_id_pks, honest_id_pks);
+    }
+
+    // Attack 2: Byzantine G0 injects active_tree_id into retired_trees.
+    *mode.lock().unwrap() = AttackMode::InjectActiveAsRetired;
+    let synced2 = wallet
+        .sync_federation(&fed_id)
+        .await
+        .expect("honest quorum must reject active_tree_id in retired_trees");
+    assert!(
+        !synced2
+            .trees
+            .retired_trees
+            .iter()
+            .any(|t| t.tree_id == synced2.trees.active_tree_id)
+    );
+}
+
+#[tokio::test]
+async fn pr16_corrupt_subtree_does_not_poison_cache_and_bucket_height_zero_falls_back() {
+    #[derive(Clone, Copy)]
+    enum SubtreeAttack {
+        Off,
+        CorruptLeaves,
+        ShrinkToSingleLeafBucket,
+    }
+    let mode = Arc::new(Mutex::new(SubtreeAttack::Off));
+    let mode_g0 = Arc::clone(&mode);
+    let corrupt_hits = Arc::new(AtomicUsize::new(0));
+    let corrupt_hits_g0 = Arc::clone(&corrupt_hits);
+    let shrink_hits = Arc::new(AtomicUsize::new(0));
+    let shrink_hits_g0 = Arc::clone(&shrink_hits);
+
+    let g0_ic: InterceptFn = Arc::new(move |method, path, _req, resp| {
+        if method == "GET" && path.starts_with("/v1/merkle/subtree/") {
+            let m = *mode_g0.lock().unwrap();
+            if let Ok(mut sub) =
+                serde_json::from_slice::<scruple_cash_core::MerkleSubtreeResponse>(resp)
+            {
+                match m {
+                    SubtreeAttack::Off => return None,
+                    SubtreeAttack::CorruptLeaves => {
+                        corrupt_hits_g0.fetch_add(1, Ordering::SeqCst);
+                        // Keep honest anchor_root + guardian_sigs, corrupt every leaf so
+                        // extraction fails; cache MUST NOT be poisoned by this unverified response!
+                        for leaf in &mut sub.leaves {
+                            leaf[0] ^= 0xFF;
+                        }
+                        return respond_json(200, &serde_json::to_string(&sub).unwrap());
+                    }
+                    SubtreeAttack::ShrinkToSingleLeafBucket => {
+                        // Return a cryptographically valid bucket_height = 0 subtree for the
+                        // recipient leaf (the highest populated leaf in the 2-output swap)
+                        // so `recip_subtree` verifies for recipient_leaf while failing for
+                        // change_leaf (recip_leaf - 1) — same-bucket change reuse MUST detect
+                        // non-canonical bucket_height and fall back cleanly instead of wedging!
+                        let target_leaf = sub
+                            .leaves
+                            .iter()
+                            .rposition(|l| *l != [0u8; 32])
+                            .unwrap_or(0);
+                        if sub.leaves.len() > target_leaf && sub.bucket_height > 0 {
+                            shrink_hits_g0.fetch_add(1, Ordering::SeqCst);
+                            let mut level = sub.leaves.clone();
+                            let mut siblings = Vec::new();
+                            let mut idx = target_leaf;
+                            for _ in 0..sub.bucket_height {
+                                siblings.push(level[idx ^ 1]);
+                                let half = level.len() / 2;
+                                for i in 0..half {
+                                    level[i] = scruple_cash_core::merkle_node_hash(
+                                        &level[2 * i],
+                                        &level[2 * i + 1],
+                                    );
+                                }
+                                level.truncate(half);
+                                idx >>= 1;
+                            }
+                            siblings.extend_from_slice(&sub.upper_siblings);
+                            sub.bucket_height = 0;
+                            sub.bucket_index = target_leaf as u32;
+                            sub.leaves = vec![sub.leaves[target_leaf]];
+                            sub.upper_siblings = siblings;
+                            return respond_json(200, &serde_json::to_string(&sub).unwrap());
+                        }
+                    }
+                }
+            }
+        }
+        None
+    });
+
+    let fed = spawn_multi_proxy_fed(
+        Network::Devnet,
+        117,
+        [
+            g0_ic,
+            honest_interceptor(),
+            honest_interceptor(),
+            honest_interceptor(),
+        ],
+    )
+    .await;
+    let fed_id = fed.fed_id;
+
+    let dir = tempfile::tempdir().unwrap();
+    let (mut wallet, _) = Wallet::init(dir.path(), Network::Devnet, None, None).unwrap();
+    wallet.join_federation(&fed.urls, None).await.unwrap();
+    fund_wallet(&fed, &mut wallet, 50_000).await;
+
+    // 1. Corrupt subtree on G0 must not poison rec.cached_subtrees; failover to honest G1..G3 succeeds.
+    *mode.lock().unwrap() = SubtreeAttack::CorruptLeaves;
+    let res1 = wallet
+        .send(&fed_id, 10_000, "corrupt-subtree-failover")
+        .await
+        .expect("failover must recover from Byzantine corrupt subtree without cache poisoning");
+    assert_eq!(res1.amount_grains, 10_000);
+    assert!(res1.change_grains > 0);
+    assert!(
+        corrupt_hits.load(Ordering::SeqCst) >= 1,
+        "test must actually exercise G0's corrupt subtree response"
+    );
+
+    // 2. Non-canonical bucket_height=0 subtree on G0 must not wedge same-bucket change verification.
+    *mode.lock().unwrap() = SubtreeAttack::ShrinkToSingleLeafBucket;
+    let res2 = wallet
+        .send(&fed_id, 10_000, "bucket-height-fallback")
+        .await
+        .expect("same-bucket change check must fall back when bucket_height != 10");
+    assert_eq!(res2.amount_grains, 10_000);
+    assert!(res2.change_grains > 0);
+    assert!(
+        shrink_hits.load(Ordering::SeqCst) >= 1,
+        "test must actually exercise G0's bucket_height=0 response"
+    );
+}
+
+#[tokio::test]
+async fn pr16_http_client_refuses_redirects() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let target_hits = Arc::new(AtomicUsize::new(0));
+    let target_hits_srv = Arc::clone(&target_hits);
+
+    let target_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let target_addr = target_listener.local_addr().unwrap();
+    let target_task = tokio::spawn(async move {
+        if let Ok((mut s, _)) = target_listener.accept().await {
+            target_hits_srv.fetch_add(1, Ordering::SeqCst);
+            let mut buf = [0u8; 1024];
+            let _ = s.read(&mut buf).await;
+            let _ = s
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")
+                .await;
+        }
+    });
+
+    let redir_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let redir_addr = redir_listener.local_addr().unwrap();
+    let redir_task = tokio::spawn(async move {
+        if let Ok((mut s, _)) = redir_listener.accept().await {
+            let mut buf = [0u8; 1024];
+            let _ = s.read(&mut buf).await;
+            let resp = format!(
+                "HTTP/1.1 307 Temporary Redirect\r\nLocation: http://{target_addr}/v1/info\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            );
+            let _ = s.write_all(resp.as_bytes()).await;
+        }
+    });
+
+    let client =
+        scruple_cash_wallet::FederationClient::new(vec![format!("http://{redir_addr}")]).unwrap();
+    let err = client
+        .info_at(0)
+        .await
+        .expect_err("307 redirect must be rejected, not followed");
+    assert!(
+        matches!(err, WalletError::Api { status: 307, .. }),
+        "expected HTTP 307 API error, got {err:?}"
+    );
+    assert_eq!(
+        target_hits.load(Ordering::SeqCst),
+        0,
+        "redirect target must NEVER be contacted"
+    );
+
+    redir_task.abort();
+    target_task.abort();
+}
