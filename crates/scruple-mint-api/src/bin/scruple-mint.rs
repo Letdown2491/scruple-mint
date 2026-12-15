@@ -19,14 +19,14 @@ use scruple_cash_core::{
 use scruple_mint_api::{
     assemble_federation_dir, build_peer_router, build_router, build_router_with_peers,
     combine_governance_bundles_dir, combine_refill_offline, export_distributed_cold_refill_dir,
-    finalize_and_broadcast_refill, init_federation_dir, init_guardian_dir, load_federation_auto,
-    load_federation_engine, load_federation_file_config, serve_listener,
+    finalize_and_broadcast_refill, init_federation_dir, init_guardian_dir, inspect_refill_input,
+    load_federation_auto, load_federation_engine, load_federation_file_config, serve_listener,
     sign_governance_action_dir, sign_refill_offline, spawn_background_tasks,
     spawn_distributed_background_tasks, submit_governance_bundle_dir, ApiConfig, ApiState,
     AssembleFederationParams, BackgroundTaskConfig, DistributedBftDriver, InitFederationOutput,
-    InitFederationParams, InitGuardianParams, IpCidr, PolicyOverrides,
-    DEFAULT_COLD_SIGN_MAX_SCAN_INDEX, DEFAULT_EXPLORER_BASE_URL, FEDERATION_CONFIG_FILE,
-    STATE_DB_FILE,
+    InitFederationParams, InitGuardianParams, IpCidr, PolicyOverrides, RefillCheck,
+    RefillInspection, RefillOutputRole, DEFAULT_COLD_SIGN_MAX_SCAN_INDEX,
+    DEFAULT_EXPLORER_BASE_URL, FEDERATION_CONFIG_FILE, STATE_DB_FILE,
 };
 use scruple_mint_fed::{
     FedStorage, FederationEngine, GovernanceActionSpec, GovernanceBundle, HttpScrupleL1Rpc,
@@ -235,12 +235,25 @@ enum Commands {
         /// Optional file containing the 64-byte Cold master seed hex (defaults to SCRUPLE_COLD_SEED_HEX or stdin).
         #[arg(long)]
         seed_file: Option<PathBuf>,
-        /// Optional path to federation.json for O(1) Cold derivation index lookup.
+        /// The federation's public federation.json (defaults to <data-dir>/federation.json). Required:
+        /// the refill is checked against it so it can only pay this federation's own Hot Payout Pool
+        /// and Cold Reserve change address.
         #[arg(long)]
         federation: Option<PathBuf>,
         /// Fallback Cold HD derivation scan limit if neither export indices nor federation.json cover an input.
         #[arg(long, default_value_t = DEFAULT_COLD_SIGN_MAX_SCAN_INDEX)]
         max_scan_index: u32,
+        /// Maximum refill fee in grains (defaults to 500000, built into the binary).
+        #[arg(long)]
+        max_fee_grains: Option<u64>,
+        /// Federation id (64 hex) confirmed at setup. federation.json must describe exactly this
+        /// federation or signing is refused. Required with --yes.
+        #[arg(long)]
+        federation_id: Option<String>,
+        /// Sign without the interactive confirmation after printing the refill summary.
+        /// Requires --federation-id, since nobody compares the printed federation id by eye.
+        #[arg(long, default_value_t = false, requires = "federation_id")]
+        yes: bool,
     },
     /// Offline combiner merging partial SQIsign signatures from multiple guardian-signed refill files.
     CombineRefill {
@@ -259,6 +272,15 @@ enum Commands {
         /// Verify and finalize without broadcasting to L1 RPC.
         #[arg(long, default_value_t = false)]
         dry_run: bool,
+        /// The federation's public federation.json (defaults to <data-dir>/federation.json).
+        #[arg(long)]
+        federation: Option<PathBuf>,
+        /// Maximum refill fee in grains (defaults to 500000, built into the binary).
+        #[arg(long)]
+        max_fee_grains: Option<u64>,
+        /// Federation id (64 hex) the refill must belong to (optional extra check).
+        #[arg(long)]
+        federation_id: Option<String>,
     },
     /// Out-of-band M-of-N ML-DSA-65 operator governance ceremony (sign -> combine -> submit) for
     /// distributed BFT federations (never exports keys and never opens federation.redb).
@@ -458,6 +480,102 @@ fn parse_hash32_hex(raw: &str, label: &str) -> Result<Hash32, String> {
     bytes
         .try_into()
         .map_err(|_| format!("{label} must be 32 bytes (64 hex chars)"))
+}
+
+/// Resolve the federation's public `federation.json` for refill checks: `--federation` if given,
+/// otherwise `<data-dir>/federation.json`.
+fn resolve_federation_json(
+    cli: &Cli,
+    federation: Option<&PathBuf>,
+    cmd_name: &str,
+) -> Result<PathBuf, String> {
+    let path = federation
+        .cloned()
+        .unwrap_or_else(|| cli.data_dir.join(FEDERATION_CONFIG_FILE));
+    if !path.exists() {
+        return Err(format!(
+            "{cmd_name} needs the federation's public federation.json to check where the refill pays, but {} does not exist; copy it to this machine and pass --federation <path>",
+            path.display()
+        ));
+    }
+    Ok(path)
+}
+
+fn format_grains_xsl(grains: u64) -> String {
+    format!(
+        "{} grains ({}.{:08} XSL)",
+        grains,
+        grains / 100_000_000,
+        grains % 100_000_000
+    )
+}
+
+/// Print a checked Cold refill so the operator can confirm it before signing.
+fn print_refill_inspection(ins: &RefillInspection) {
+    eprintln!("Cold refill {} on {}", ins.txid, ins.network);
+    eprintln!("  Federation ID: {}", ins.federation_id);
+    eprintln!("  Check that this matches the federation ID every operator confirmed at setup.");
+    eprintln!("  Spends from the Cold Reserve:");
+    for i in &ins.inputs {
+        eprintln!(
+            "    {} (cold index {}): {}",
+            i.address,
+            i.cold_derivation_index,
+            format_grains_xsl(i.amount_grains)
+        );
+    }
+    eprintln!("  Pays:");
+    for o in &ins.outputs {
+        let role = match o.role {
+            RefillOutputRole::HotPayoutPool => "Hot Payout Pool",
+            RefillOutputRole::ColdReserveChange => "Cold Reserve change",
+        };
+        eprintln!(
+            "    {} ({role}): {}",
+            o.address,
+            format_grains_xsl(o.amount_grains)
+        );
+    }
+    eprintln!(
+        "  Fee: {} (limit {})",
+        format_grains_xsl(ins.fee_grains),
+        format_grains_xsl(ins.max_fee_grains)
+    );
+}
+
+/// Ask for confirmation on the controlling terminal rather than stdin, which may be carrying
+/// the cold seed. Without a terminal, the operator must pass `--yes` explicitly.
+fn confirm_on_terminal(question: &str) -> Result<(), String> {
+    #[cfg(unix)]
+    {
+        use std::io::Write;
+        let tty = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open("/dev/tty")
+            .map_err(|_| {
+                "no terminal available to confirm; review the summary above and pass --yes to sign"
+                    .to_string()
+            })?;
+        let mut writer = &tty;
+        write!(writer, "{question} Type 'yes' to continue: ")
+            .and_then(|_| writer.flush())
+            .map_err(|e| format!("failed to write confirmation prompt: {e}"))?;
+        let mut answer = String::new();
+        io::BufReader::new(&tty)
+            .read_line(&mut answer)
+            .map_err(|e| format!("failed to read confirmation: {e}"))?;
+        if answer.trim() == "yes" {
+            Ok(())
+        } else {
+            Err("not confirmed; nothing was signed".into())
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = question;
+        Err("interactive confirmation is not supported on this platform; review the summary above and pass --yes to sign".into())
+    }
 }
 
 fn read_cold_seed_hex(seed_file: Option<&PathBuf>) -> Result<Zeroizing<String>, String> {
@@ -691,17 +809,30 @@ async fn run(cli: Cli) -> Result<(), String> {
             seed_file,
             federation,
             max_scan_index,
+            max_fee_grains,
+            federation_id,
+            yes,
         } => {
             let raw_input = fs::read_to_string(input)
                 .map_err(|e| format!("failed to read {}: {e}", input.display()))?;
-            let seed_hex = read_cold_seed_hex(seed_file.as_ref())?;
-            let default_fed_path = cli.data_dir.join(FEDERATION_CONFIG_FILE);
-            let fed_path = match federation {
-                Some(p) => Some(p.as_path()),
-                None if default_fed_path.exists() => Some(default_fed_path.as_path()),
-                None => None,
+            let fed_path = resolve_federation_json(&cli, federation.as_ref(), "sign-refill")?;
+            let check = RefillCheck {
+                federation_json_path: &fed_path,
+                expected_federation_id: federation_id
+                    .as_deref()
+                    .map(|raw| parse_hash32_hex(raw, "federation_id"))
+                    .transpose()?,
+                max_fee_grains: *max_fee_grains,
             };
-            let signed = sign_refill_offline(&raw_input, &seed_hex, fed_path, *max_scan_index)
+            // Check and show the refill BEFORE the cold seed is read, so an operator never
+            // enters the seed for a transaction they have not seen.
+            let inspection = inspect_refill_input(&raw_input, &check).map_err(|e| e.to_string())?;
+            print_refill_inspection(&inspection);
+            if !*yes {
+                confirm_on_terminal("Sign this Cold refill with your Cold master seed?")?;
+            }
+            let seed_hex = read_cold_seed_hex(seed_file.as_ref())?;
+            let signed = sign_refill_offline(&raw_input, &seed_hex, &check, *max_scan_index)
                 .map_err(|e| e.to_string())?;
             let out_json =
                 serde_json::to_string_pretty(&signed.partial_tx).map_err(|e| e.to_string())?;
@@ -757,15 +888,31 @@ async fn run(cli: Cli) -> Result<(), String> {
             }
             Ok(())
         }
-        Commands::BroadcastRefill { input, dry_run } => {
+        Commands::BroadcastRefill {
+            input,
+            dry_run,
+            federation,
+            max_fee_grains,
+            federation_id,
+        } => {
             let raw_input = fs::read_to_string(input)
                 .map_err(|e| format!("failed to read {}: {e}", input.display()))?;
+            let fed_path = resolve_federation_json(&cli, federation.as_ref(), "broadcast-refill")?;
+            let check = RefillCheck {
+                federation_json_path: &fed_path,
+                expected_federation_id: federation_id
+                    .as_deref()
+                    .map(|raw| parse_hash32_hex(raw, "federation_id"))
+                    .transpose()?,
+                max_fee_grains: *max_fee_grains,
+            };
             let res = if *dry_run {
-                finalize_and_broadcast_refill::<HttpScrupleL1Rpc>(&raw_input, None)
+                finalize_and_broadcast_refill::<HttpScrupleL1Rpc>(&raw_input, &check, None)
                     .map_err(|e| e.to_string())?
             } else {
                 let rpc = HttpScrupleL1Rpc::with_cookie_source(rpc_url, rpc_cookie);
-                finalize_and_broadcast_refill(&raw_input, Some(&rpc)).map_err(|e| e.to_string())?
+                finalize_and_broadcast_refill(&raw_input, &check, Some(&rpc))
+                    .map_err(|e| e.to_string())?
             };
             print_json(&res)
         }

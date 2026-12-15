@@ -20,14 +20,14 @@ use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
 use scruple_cash_core::{
-    compute_federation_id, validate_federation_quorum, validate_guardian_descriptors, Hash32,
-    Network, PK_LEN,
+    compute_federation_id, format_address_bech32m, validate_federation_quorum,
+    validate_guardian_descriptors, Hash32, Network, ADDR_VERSION_MULTISIG_SQISIGN_L1, PK_LEN,
 };
 use scruple_mint_fed::{
     export_cold_to_hot_refill, sign_cold_refill_partial_tx, BftActionOutcome, ColdRefillExport,
     FedError, FedResult, GovernanceActionSpec, GovernanceBundle, GuardianBftKeypair,
-    GuardianQuorum, LocalGuardianSecretFile, PartialTx, ScrupleL1Rpc, VaultKeyManager, VaultTier,
-    VaultUtxoRecord, XSLMS_PREFIX,
+    GuardianQuorum, LocalGuardianSecretFile, MultisigDescriptor, PartialTx, ScrupleL1Rpc,
+    VaultKeyManager, VaultTier, VaultUtxoRecord, XSLMS_PREFIX,
 };
 
 use crate::bft_driver::{ForwardActionRequest, DEFAULT_FORWARD_TIMEOUT};
@@ -39,6 +39,22 @@ use crate::config::{
 /// Default fallback Cold HD scan bound when neither `ColdRefillExport::input_derivation_indices`
 /// nor `federation.json` is supplied to `sign-refill`.
 pub const DEFAULT_COLD_SIGN_MAX_SCAN_INDEX: u32 = 1024;
+
+/// Default ceiling on a Cold refill's fee when the operator does not pass one. Fixed in the
+/// binary rather than read from `federation.json`, so an edited file cannot raise it.
+pub const DEFAULT_MAX_REFILL_FEE_GRAINS: u64 = 500_000;
+
+/// What a Cold refill is checked against before anyone signs or broadcasts it.
+#[derive(Debug, Clone, Copy)]
+pub struct RefillCheck<'a> {
+    /// The federation's public `federation.json`.
+    pub federation_json_path: &'a Path,
+    /// Federation id the operator confirmed at setup. When set, a `federation.json` describing
+    /// any other federation is refused outright instead of relying on a visual comparison.
+    pub expected_federation_id: Option<Hash32>,
+    /// Fee ceiling in grains (defaults to [`DEFAULT_MAX_REFILL_FEE_GRAINS`]).
+    pub max_fee_grains: Option<u64>,
+}
 
 fn unix_now() -> u64 {
     SystemTime::now()
@@ -339,6 +355,7 @@ pub struct RefillSignOutput {
     pub matched_descriptors: usize,
     pub ready_to_finalize: bool,
     pub progress: Vec<RefillSigProgress>,
+    pub inspection: RefillInspection,
     pub partial_tx: PartialTx,
 }
 
@@ -373,35 +390,233 @@ fn format_progress(ptx: &PartialTx) -> FedResult<(Vec<RefillSigProgress>, bool)>
     Ok((progress, ready))
 }
 
+/// One spent Cold Reserve input, as shown to an operator before signing a refill.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RefillInputSummary {
+    pub address: String,
+    pub cold_derivation_index: u32,
+    pub amount_grains: u64,
+}
+
+/// Where a refill output pays, as checked against the federation's own vault addresses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RefillOutputRole {
+    /// Hot Payout Pool index 0, the refill destination used by `export-refill`.
+    HotPayoutPool,
+    /// Cold Reserve index 0, the change address used by `export-refill`.
+    ColdReserveChange,
+}
+
+/// One refill output, as shown to an operator before signing.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RefillOutputSummary {
+    pub address: String,
+    pub role: RefillOutputRole,
+    pub amount_grains: u64,
+}
+
+/// Everything an operator must see before co-signing a Cold -> Hot refill, after
+/// [`inspect_refill`] has checked it against the federation's public `federation.json`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RefillInspection {
+    /// Federation id recomputed from `federation.json`. Operators must compare it against the
+    /// id they confirmed out-of-band at setup: it commits to the guardians' master keys, which
+    /// fix the only two addresses a refill may pay.
+    pub federation_id: String,
+    pub network: Network,
+    pub txid: String,
+    pub inputs: Vec<RefillInputSummary>,
+    pub outputs: Vec<RefillOutputSummary>,
+    pub total_in_grains: u64,
+    pub total_out_grains: u64,
+    pub fee_grains: u64,
+    pub max_fee_grains: u64,
+}
+
+/// Check a Cold -> Hot refill `PartialTx` against the federation's public `federation.json`
+/// before anyone signs or broadcasts it:
+/// - every output must pay Hot Payout Pool index 0 or Cold Reserve index 0 (the only two
+///   addresses `export-refill` uses), and at least one must pay the Hot Payout Pool. Both
+///   addresses are built from the guardians' `hot_master_pk` / `cold_master_pk`, which
+///   `federation_id` commits to, so an edited `federation.json` cannot redirect funds without
+///   also changing the federation id shown to the operator;
+/// - every input must spend a Cold Reserve address listed in `federation.json`;
+/// - if `expected_federation_id` is set, `federation.json` must describe that federation;
+/// - the fee must not exceed `max_fee_grains` (defaults to [`DEFAULT_MAX_REFILL_FEE_GRAINS`]).
+pub fn inspect_refill(
+    partial_tx: &PartialTx,
+    file_cfg: &FederationFileConfig,
+    expected_federation_id: Option<&Hash32>,
+    max_fee_grains: Option<u64>,
+) -> FedResult<RefillInspection> {
+    partial_tx.validate()?;
+    let (fed_id, _) = load_quorum_and_fed_id(file_cfg)?;
+    if let Some(expected) = expected_federation_id {
+        if *expected != fed_id {
+            return Err(FedError::PolicyViolation(format!(
+                "federation.json describes federation {}, not the expected {}; refusing",
+                hex::encode(fed_id),
+                hex::encode(expected)
+            )));
+        }
+    }
+    let network = file_cfg.network;
+    let threshold = file_cfg.threshold;
+    let vault_addr = |pks: Vec<[u8; PK_LEN]>| -> FedResult<(Hash32, String)> {
+        let desc = MultisigDescriptor::new(threshold, pks)?;
+        let addr_hash = desc.addr_hash()?;
+        let address = format_address_bech32m(network, ADDR_VERSION_MULTISIG_SQISIGN_L1, &addr_hash);
+        Ok((addr_hash, address))
+    };
+    let (hot_hash, hot_address) =
+        vault_addr(file_cfg.guardians.iter().map(|g| g.hot_master_pk).collect())?;
+    let (cold_change_hash, cold_change_address) = vault_addr(
+        file_cfg
+            .guardians
+            .iter()
+            .map(|g| g.cold_master_pk)
+            .collect(),
+    )?;
+
+    let mut cold_index_by_hash: BTreeMap<Hash32, u32> = BTreeMap::new();
+    for (idx, pks) in decode_pubkey_batches(&file_cfg.cold_pubkey_batches, "cold")? {
+        cold_index_by_hash.insert(vault_addr(pks)?.0, idx);
+    }
+
+    let mut inputs = Vec::with_capacity(partial_tx.spent_inputs.len());
+    let mut total_in: u64 = 0;
+    for inp in &partial_tx.spent_inputs {
+        let out = &inp.utxo.output;
+        let address = format_address_bech32m(network, out.addr_version, &out.addr_hash);
+        let cold_index = (out.addr_version == ADDR_VERSION_MULTISIG_SQISIGN_L1)
+            .then(|| cold_index_by_hash.get(&out.addr_hash).copied())
+            .flatten()
+            .ok_or_else(|| {
+                FedError::PolicyViolation(format!(
+                    "refill input {address} is not a Cold Reserve address of this federation"
+                ))
+            })?;
+        total_in = total_in
+            .checked_add(out.amount)
+            .ok_or_else(|| FedError::InvalidRequest("refill input total overflows".into()))?;
+        inputs.push(RefillInputSummary {
+            address,
+            cold_derivation_index: cold_index,
+            amount_grains: out.amount,
+        });
+    }
+
+    let mut outputs = Vec::with_capacity(partial_tx.outputs.len());
+    let mut total_out: u64 = 0;
+    let mut pays_hot = false;
+    for out in &partial_tx.outputs {
+        let address = format_address_bech32m(network, out.addr_version, &out.addr_hash);
+        let role = if out.addr_version != ADDR_VERSION_MULTISIG_SQISIGN_L1 {
+            None
+        } else if out.addr_hash == hot_hash {
+            Some(RefillOutputRole::HotPayoutPool)
+        } else if out.addr_hash == cold_change_hash {
+            Some(RefillOutputRole::ColdReserveChange)
+        } else {
+            None
+        };
+        let role = role.ok_or_else(|| {
+            FedError::PolicyViolation(format!(
+                "refill output pays {address}, which is neither this federation's Hot Payout Pool ({}) nor its Cold Reserve change address ({}); refusing",
+                hot_address, cold_change_address
+            ))
+        })?;
+        pays_hot |= role == RefillOutputRole::HotPayoutPool;
+        total_out = total_out
+            .checked_add(out.amount)
+            .ok_or_else(|| FedError::InvalidRequest("refill output total overflows".into()))?;
+        outputs.push(RefillOutputSummary {
+            address,
+            role,
+            amount_grains: out.amount,
+        });
+    }
+    if !pays_hot {
+        return Err(FedError::PolicyViolation(format!(
+            "refill does not pay this federation's Hot Payout Pool ({hot_address})"
+        )));
+    }
+
+    let fee = total_in.checked_sub(total_out).ok_or_else(|| {
+        FedError::InvalidRequest(format!(
+            "refill outputs ({total_out} grains) exceed inputs ({total_in} grains)"
+        ))
+    })?;
+    let max_fee = max_fee_grains.unwrap_or(DEFAULT_MAX_REFILL_FEE_GRAINS);
+    if fee > max_fee {
+        return Err(FedError::PolicyViolation(format!(
+            "refill fee {fee} grains exceeds the limit of {max_fee} grains (raise it with --max-fee-grains only if this fee is intended)"
+        )));
+    }
+
+    Ok(RefillInspection {
+        federation_id: hex::encode(fed_id),
+        network,
+        txid: hex::encode(partial_tx.unsigned_tx().txid()),
+        inputs,
+        outputs,
+        total_in_grains: total_in,
+        total_out_grains: total_out,
+        fee_grains: fee,
+        max_fee_grains: max_fee,
+    })
+}
+
+/// Load `check.federation_json_path` and [`inspect_refill`] `partial_tx` against it.
+fn load_and_inspect_refill(
+    partial_tx: &PartialTx,
+    check: &RefillCheck<'_>,
+) -> FedResult<(FederationFileConfig, RefillInspection)> {
+    let path = check.federation_json_path;
+    let file_cfg: FederationFileConfig = read_json_file(path, &path.display().to_string())?;
+    let inspection = inspect_refill(
+        partial_tx,
+        &file_cfg,
+        check.expected_federation_id.as_ref(),
+        check.max_fee_grains,
+    )?;
+    Ok((file_cfg, inspection))
+}
+
+/// Parse a refill input and [`inspect_refill`] it per `check`, without touching any key material.
+pub fn inspect_refill_input(
+    raw_input: &str,
+    check: &RefillCheck<'_>,
+) -> FedResult<RefillInspection> {
+    let (partial_tx, _) = parse_refill_input(raw_input)?;
+    Ok(load_and_inspect_refill(&partial_tx, check)?.1)
+}
+
 /// Offline Cold Reserve refill signer: takes a `ColdRefillExport` JSON, raw `PartialTx` JSON,
 /// or `xslms1:p:` QR string plus a single guardian's 64-byte hex Cold master seed (from
 /// `init-guardian`'s `cold_master_seed_once_hex`) and appends that guardian's SQIsign partial
 /// signature(s) across all matching Cold Reserve inputs.
+///
+/// The federation's public `federation.json` is required: the refill is first checked with
+/// [`inspect_refill`] and nothing is signed unless it only moves this federation's Cold
+/// Reserve funds into its own Hot Payout Pool (plus Cold change) for a bounded fee.
 pub fn sign_refill_offline(
     raw_input: &str,
     cold_seed_hex: &str,
-    federation_json_path: Option<&Path>,
+    check: &RefillCheck<'_>,
     max_scan_index: u32,
 ) -> FedResult<RefillSignOutput> {
     let (mut partial_tx, hint_indices) = parse_refill_input(raw_input)?;
+    let (file_cfg, inspection) = load_and_inspect_refill(&partial_tx, check)?;
     let cold_seed = decode_cold_seed_hex(cold_seed_hex)?;
-
-    let cold_batches: Option<BTreeMap<u32, Vec<[u8; PK_LEN]>>> = match federation_json_path {
-        Some(path) => {
-            let file_cfg: FederationFileConfig = read_json_file(path, &path.display().to_string())?;
-            Some(decode_pubkey_batches(
-                &file_cfg.cold_pubkey_batches,
-                "cold",
-            )?)
-        }
-        None => None,
-    };
+    let cold_batches = decode_pubkey_batches(&file_cfg.cold_pubkey_batches, "cold")?;
 
     let (added_signatures, matched_descriptors) = sign_cold_refill_partial_tx(
         &mut partial_tx,
         &cold_seed,
         &hint_indices,
-        cold_batches.as_ref(),
+        Some(&cold_batches),
         max_scan_index,
     )?;
     let txid = hex::encode(partial_tx.unsigned_tx().txid());
@@ -412,6 +627,7 @@ pub fn sign_refill_offline(
         matched_descriptors,
         ready_to_finalize,
         progress,
+        inspection,
         partial_tx,
     })
 }
@@ -453,9 +669,11 @@ pub fn combine_refill_offline(raw_inputs: &[String]) -> FedResult<RefillCombineO
 /// broadcast it to L1 via `rpc`.
 pub fn finalize_and_broadcast_refill<R: ScrupleL1Rpc>(
     raw_input: &str,
+    check: &RefillCheck<'_>,
     rpc: Option<&R>,
 ) -> FedResult<RefillBroadcastOutput> {
     let (partial_tx, _) = parse_refill_input(raw_input)?;
+    load_and_inspect_refill(&partial_tx, check)?;
     let tx = partial_tx.finalize()?;
     let sh = partial_tx.sighash()?;
     for entry in &tx.auth {
