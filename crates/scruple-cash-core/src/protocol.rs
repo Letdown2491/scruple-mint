@@ -158,7 +158,9 @@ pub struct FederationInfo {
     pub epoch_id: u64,
     pub epoch_timestamp: u64,
     /// Latest committed BFT `epoch_seq`. Operators use it to pick a short `--max-epoch-seq`
-    /// for governance certificates while `serve` holds the database lock.
+    /// for governance certificates while `serve` holds the database lock. Single-node
+    /// federations never run BFT rounds, so they report `0`; it is absent only on databases
+    /// created before BFT replica state existed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bft_epoch_seq: Option<u64>,
 }
@@ -548,6 +550,16 @@ mod tests {
         let json = serde_json::to_string(&info).unwrap();
         let parsed: FederationInfo = serde_json::from_str(&json).unwrap();
         assert_eq!(parsed, info);
+        // bft_epoch_seq is omitted when absent and round-trips as a plain number when present.
+        assert!(!json.contains("bft_epoch_seq"));
+        let with_seq = FederationInfo {
+            bft_epoch_seq: Some(48_211),
+            ..info.clone()
+        };
+        let json_seq = serde_json::to_string(&with_seq).unwrap();
+        assert!(json_seq.contains("\"bft_epoch_seq\":48211"));
+        let parsed_seq: FederationInfo = serde_json::from_str(&json_seq).unwrap();
+        assert_eq!(parsed_seq, with_seq);
 
         let swap = SwapRequest {
             request_id: "req_123".into(),

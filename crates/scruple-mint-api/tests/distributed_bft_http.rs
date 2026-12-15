@@ -2016,6 +2016,8 @@ async fn mainnet_pilot_governance_policy_cap_and_cold_refill_end_to_end() {
     let info: FederationInfo = info_resp.json().await.unwrap();
     assert_eq!(info.l1_policy.standard_confirmations, 24);
     assert_eq!(info.limits.max_total_deposits_grains, Some(1_000_000));
+    // The wire format carries the committed BFT epoch_seq as a plain number, even at 0.
+    assert!(info.bft_epoch_seq.is_some());
 
     // Also verify deposit cap enforced live over HTTP (600k succeeds, second 500k rejected!).
     let q1 = client
@@ -2149,6 +2151,21 @@ async fn mainnet_pilot_governance_policy_cap_and_cold_refill_end_to_end() {
         // Check via info/solvency that redb is untouched and next_batch_seq stayed 1.
         let batch_opt = eng.build_melt_batch_proposal_action().unwrap();
         assert!(batch_opt.is_none());
+    }
+    // Over HTTP, once rounds have committed, each guardian reports a non-zero epoch_seq that is
+    // at least what its engine had committed a moment earlier.
+    for (eng, url) in engines.iter().zip(&pub_urls) {
+        let committed = eng.bft_replica_state().unwrap().current_epoch_seq;
+        let raw_info: serde_json::Value = TestHttpClient::new()
+            .get_raw(&format!("{url}/v1/info"))
+            .await
+            .json()
+            .await
+            .unwrap();
+        let wire_seq = raw_info["bft_epoch_seq"]
+            .as_u64()
+            .expect("/v1/info must carry bft_epoch_seq as a number");
+        assert!(wire_seq > 0 && wire_seq >= committed);
     }
 
     // Wrong cold seed MUST fail offline signing!
