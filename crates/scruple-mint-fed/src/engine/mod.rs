@@ -82,6 +82,26 @@ pub(super) const ADDRESS_HISTORY_PAGE_LIMIT: usize = 256;
 /// payload well below the 2 MiB peer catch-up log budget).
 pub const MAX_DEPOSIT_SPLIT_CHUNKS: usize = 16;
 
+/// Maximum distance a proposed `ProposeMeltBatch` sequence (`mb_<seq>`) may run ahead of a
+/// guardian's local `next_batch_seq`. Committing a batch advances every guardian's counter past
+/// its sequence, so without this bound a single faulty leader could propose `mb_ffffffffffffffff`
+/// and pin every counter at `u64::MAX`, making every later batch id collide and stalling payouts.
+pub const MAX_MELT_BATCH_SEQ_SKEW: u64 = 1_024;
+
+/// Parse the sequence number of a canonical melt batch id: `mb_` followed by exactly 16
+/// lowercase hex digits. Returns `None` for any other form.
+pub(crate) fn parse_melt_batch_seq(batch_id: &str) -> Option<u64> {
+    let hex_seq = batch_id.strip_prefix("mb_")?;
+    if hex_seq.len() != 16
+        || !hex_seq
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    {
+        return None;
+    }
+    u64::from_str_radix(hex_seq, 16).ok()
+}
+
 /// Configuration for initializing a `FederationEngine`.
 #[derive(Debug, Clone)]
 pub struct FederationConfig {
