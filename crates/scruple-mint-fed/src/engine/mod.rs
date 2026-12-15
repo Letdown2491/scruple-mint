@@ -669,6 +669,10 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
             l1_policy,
             epoch_id: state.epoch_id,
             epoch_timestamp: state.epoch_timestamp,
+            bft_epoch_seq: self
+                .storage
+                .load_bft_replica_state()?
+                .map(|r| r.current_epoch_seq),
         })
     }
 

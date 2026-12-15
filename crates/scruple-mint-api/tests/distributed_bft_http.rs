@@ -2140,6 +2140,12 @@ async fn mainnet_pilot_governance_policy_cap_and_cold_refill_end_to_end() {
     // Verify `next_batch_seq` was NOT mutated on ANY guardian (still 1 everywhere!).
     for eng in &engines {
         assert!(eng.bft_replica_state().unwrap().current_epoch_seq > 0);
+        // `/v1/info` exposes the committed epoch_seq so operators can pick a short
+        // `--max-epoch-seq` without stopping `serve`.
+        assert_eq!(
+            eng.info().unwrap().bft_epoch_seq,
+            Some(eng.bft_replica_state().unwrap().current_epoch_seq)
+        );
         // Check via info/solvency that redb is untouched and next_batch_seq stayed 1.
         let batch_opt = eng.build_melt_batch_proposal_action().unwrap();
         assert!(batch_opt.is_none());

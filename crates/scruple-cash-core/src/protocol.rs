@@ -157,6 +157,10 @@ pub struct FederationInfo {
     pub l1_policy: L1Policy,
     pub epoch_id: u64,
     pub epoch_timestamp: u64,
+    /// Latest committed BFT `epoch_seq`. Operators use it to pick a short `--max-epoch-seq`
+    /// for governance certificates while `serve` holds the database lock.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bft_epoch_seq: Option<u64>,
 }
 
 /// Guardian BFT attestation signature (NIST FIPS-204 ML-DSA-65).
@@ -538,6 +542,7 @@ mod tests {
             },
             epoch_id: 1001,
             epoch_timestamp: 1_800_000_000,
+            bft_epoch_seq: None,
         };
 
         let json = serde_json::to_string(&info).unwrap();

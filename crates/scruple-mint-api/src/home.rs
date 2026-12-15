@@ -1647,6 +1647,7 @@ mod tests {
             },
             epoch_id: 42,
             epoch_timestamp: 1_800_000_000,
+            bft_epoch_seq: None,
         };
 
         let reserves = VaultReservesSnapshot {
