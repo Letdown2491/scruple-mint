@@ -36,10 +36,11 @@ use scruple_cash_zk::{
 };
 
 use crate::attest::{
-    verify_and_extract_subtree_path, verify_federation_info, verify_merkle_root_response,
-    verify_mint_quote_sigs, verify_mint_response, verify_swap_response,
+    extract_verified_subtree_path, verify_federation_info, verify_merkle_root_response,
+    verify_mint_quote_sigs, verify_mint_response, verify_subtree_attestation_against_verified_root,
+    verify_swap_response,
 };
-use crate::client::FederationClient;
+use crate::client::{build_http_client, FederationClient};
 use crate::error::{WalletError, WalletResult};
 use crate::storage::{
     CompletedReceiveRecord, FederationRecord, HtlcSecretRecord, IssuedMintQuoteRef,
@@ -161,6 +162,7 @@ pub struct Wallet {
     data: WalletData,
     master_seed: Zeroizing<[u8; 64]>,
     sqisign_keypair_cache: OnceLock<([u8; PK_LEN], Zeroizing<Vec<u8>>)>,
+    http_client: OnceLock<reqwest::Client>,
 }
 
 impl Wallet {
@@ -190,6 +192,7 @@ impl Wallet {
                 data,
                 master_seed,
                 sqisign_keypair_cache: OnceLock::new(),
+                http_client: OnceLock::new(),
             },
             phrase,
         ))
@@ -215,6 +218,7 @@ impl Wallet {
             data,
             master_seed,
             sqisign_keypair_cache: OnceLock::new(),
+            http_client: OnceLock::new(),
         })
     }
 
@@ -239,6 +243,7 @@ impl Wallet {
             data,
             master_seed,
             sqisign_keypair_cache: OnceLock::new(),
+            http_client: OnceLock::new(),
         })
     }
 
@@ -425,9 +430,21 @@ impl Wallet {
             .collect()
     }
 
-    /// Return a `FederationClient` configured with all `N` failover guardian URLs for `fed_id`.
+    fn http_client(&self) -> WalletResult<reqwest::Client> {
+        if let Some(client) = self.http_client.get() {
+            return Ok(client.clone());
+        }
+        let built = build_http_client()?;
+        Ok(self.http_client.get_or_init(|| built).clone())
+    }
+
+    /// Return a `FederationClient` configured with all `N` failover guardian URLs for `fed_id`,
+    /// reusing this wallet's shared `reqwest::Client` TLS config & HTTP keep-alive pool.
     pub fn client_for(&self, fed_id: &Hash32) -> WalletResult<FederationClient> {
-        FederationClient::new(self.federation_rec(fed_id)?.guardian_urls.clone())
+        FederationClient::with_http_client(
+            self.http_client()?,
+            self.federation_rec(fed_id)?.guardian_urls.clone(),
+        )
     }
 
     /// Return the highest ML-DSA-65 quorum-attested `epoch_timestamp` persisted for `fed_id` (C9).
@@ -450,7 +467,8 @@ impl Wallet {
         bootstrap_urls: &[String],
         soft_balance_cap_grains: Option<u64>,
     ) -> WalletResult<FederationInfo> {
-        let bootstrap_client = FederationClient::new(bootstrap_urls.to_vec())?;
+        let http = self.http_client()?;
+        let bootstrap_client = FederationClient::with_http_client(http.clone(), bootstrap_urls.to_vec())?;
         let mut reachable_bootstrap_urls = Vec::new();
         let mut initial_info: Option<FederationInfo> = None;
         let mut last_err: Option<WalletError> = None;
@@ -496,7 +514,7 @@ impl Wallet {
             }
         }
 
-        let fed_client = FederationClient::new(urls.clone())?;
+        let fed_client = FederationClient::with_http_client(http, urls.clone())?;
         if urls.len() > 1 {
             info = self
                 .fetch_quorum_verified_info(&fed_client, Some(&info.federation_id))
@@ -599,6 +617,11 @@ impl Wallet {
                         continue;
                     }
                     valid_infos.push(info);
+                    // Early-exit as soon as >= M distinct guardians agree on (fed_id, fees, active_tree_id)
+                    // so a single slow or offline guardian never stalls /v1/info sync.
+                    if let Some(chosen) = try_extract_quorum_info(&valid_infos) {
+                        return Ok(chosen);
+                    }
                 }
                 Ok(Err(e)) => last_err = Some(e),
                 Err(e) => {
@@ -711,21 +734,152 @@ impl Wallet {
     /// `$M$-of-$N$` ML-DSA-65 root attestation across `>= N - M + 1` guardians, replacing
     /// unattested `info.epoch_timestamp` with the monotonically persisted attested timestamp (C9).
     pub async fn sync_federation(&mut self, fed_id: &Hash32) -> WalletResult<FederationInfo> {
+        let (info, _root) = self.sync_federation_internal(fed_id, true).await?;
+        Ok(info)
+    }
+
+    /// Internal federation sync that overlaps `/v1/info` and `/v1/merkle/root/{active_tree_id}`
+    /// concurrently when `cached_info.epoch_id > 0` (falling back cleanly if `active_tree_id`
+    /// rotated), returns both the attested `FederationInfo` and `MerkleRootResponse`, and skips
+    /// redundant disk writes when nothing changed.
+    async fn sync_federation_internal(
+        &mut self,
+        fed_id: &Hash32,
+        persist: bool,
+    ) -> WalletResult<(FederationInfo, MerkleRootResponse)> {
+        let cached_info = self.federation_info(fed_id)?;
         let client = self.client_for(fed_id)?;
-        let mut info = self
-            .fetch_quorum_verified_info(&client, Some(fed_id))
-            .await?;
-        let root_resp = self.fetch_attested_latest_root(fed_id, &info).await?;
+
+        let (mut info, root_resp) = if cached_info.epoch_id > 0 {
+            let (info_res, spec_root_res) = tokio::join!(
+                self.fetch_quorum_verified_info(&client, Some(fed_id)),
+                fetch_attested_latest_root_with_client(&client, &cached_info),
+            );
+            let info = info_res?;
+            let root_resp = if info.trees.active_tree_id == cached_info.trees.active_tree_id {
+                spec_root_res?
+            } else {
+                fetch_attested_latest_root_with_client(&client, &info).await?
+            };
+            (info, root_resp)
+        } else {
+            let info = self
+                .fetch_quorum_verified_info(&client, Some(fed_id))
+                .await?;
+            let root_resp = fetch_attested_latest_root_with_client(&client, &info).await?;
+            (info, root_resp)
+        };
+
+        let changed = self.apply_synced_federation(fed_id, &mut info, &root_resp)?;
+        if persist && changed {
+            self.save()?;
+        }
+        Ok((info, root_resp))
+    }
+
+    /// Concurrently run M13/H9 note state reconciliation (`/v1/checkstate` for unspent notes,
+    /// skipped with 0 network calls if none) alongside quorum `/v1/info` + attested `/v1/merkle/root`,
+    /// collapsing 3 sequential WAN round-trips into 1 parallel RTT and at most 1 disk save.
+    async fn sync_notes_and_federation(
+        &mut self,
+        fed_id: &Hash32,
+    ) -> WalletResult<(FederationInfo, MerkleRootResponse)> {
+        let mut by_tree: BTreeMap<u32, Vec<(usize, Hash32)>> = BTreeMap::new();
+        for (idx, n) in self.data.notes.iter().enumerate() {
+            if n.fed_id == *fed_id && n.state == WalletNoteState::Unspent {
+                let nf = n.nullifier()?;
+                by_tree.entry(n.tree_id).or_default().push((idx, nf));
+            }
+        }
+
+        let cached_info = self.federation_info(fed_id)?;
+        let client = self.client_for(fed_id)?;
+
+        let checkstate_fut = async {
+            let mut updates: Vec<(usize, Option<NullifierState>)> = Vec::new();
+            for (tree_id, items) in &by_tree {
+                let nfs: Vec<Hash32> = items.iter().map(|(_, nf)| *nf).collect();
+                let states = self
+                    .checkstate_quorum_agreed(fed_id, *tree_id, &nfs)
+                    .await?;
+                for ((note_idx, _), st) in items.iter().zip(states) {
+                    updates.push((*note_idx, st));
+                }
+            }
+            Ok::<_, WalletError>(updates)
+        };
+
+        let (checkstate_res, info_res, spec_root_opt) = if cached_info.epoch_id > 0 {
+            let (cs, inf, rt) = tokio::join!(
+                checkstate_fut,
+                self.fetch_quorum_verified_info(&client, Some(fed_id)),
+                fetch_attested_latest_root_with_client(&client, &cached_info),
+            );
+            (cs, inf, Some(rt))
+        } else {
+            let (cs, inf) = tokio::join!(
+                checkstate_fut,
+                self.fetch_quorum_verified_info(&client, Some(fed_id)),
+            );
+            (cs, inf, None)
+        };
+
+        // Preserve exact error precedence: checkstate -> info -> root.
+        let note_updates = checkstate_res?;
+        let mut info = info_res?;
+        let root_resp = match spec_root_opt {
+            Some(spec_root_res)
+                if info.trees.active_tree_id == cached_info.trees.active_tree_id =>
+            {
+                spec_root_res?
+            }
+            _ => fetch_attested_latest_root_with_client(&client, &info).await?,
+        };
+
+        let mut marked_spent = 0usize;
+        for (note_idx, st) in note_updates {
+            if matches!(st, Some(NullifierState::Spent | NullifierState::Pruned)) {
+                self.data.notes[note_idx].state = WalletNoteState::Spent;
+                marked_spent += 1;
+            }
+        }
+        let fed_changed = self.apply_synced_federation(fed_id, &mut info, &root_resp)?;
+        if marked_spent > 0 || fed_changed {
+            self.save()?;
+        }
+        Ok((info, root_resp))
+    }
+
+    fn apply_synced_federation(
+        &mut self,
+        fed_id: &Hash32,
+        info: &mut FederationInfo,
+        root_resp: &MerkleRootResponse,
+    ) -> WalletResult<bool> {
+        let rec = self.federation_rec_mut(fed_id)?;
+        if root_resp.epoch_id < rec.last_attested_epoch_id
+            || root_resp.epoch_timestamp < rec.last_attested_epoch_timestamp
+        {
+            return Err(WalletError::InvalidAttestation(format!(
+                "attested root regression: got (epoch_id={}, ts={}) < persisted (epoch_id={}, ts={})",
+                root_resp.epoch_id,
+                root_resp.epoch_timestamp,
+                rec.last_attested_epoch_id,
+                rec.last_attested_epoch_timestamp
+            )));
+        }
 
         // C9: NEVER trust unattested `info.epoch_timestamp` — overwrite with ML-DSA-65 attested values!
         info.epoch_id = root_resp.epoch_id;
         info.epoch_timestamp = root_resp.epoch_timestamp;
 
-        if let Ok(rec) = self.federation_rec_mut(fed_id) {
-            rec.info = info.clone();
-        }
-        self.save()?;
-        Ok(info)
+        let changed = rec.info != *info
+            || rec.last_attested_epoch_id != root_resp.epoch_id
+            || rec.last_attested_epoch_timestamp != root_resp.epoch_timestamp;
+        rec.last_attested_epoch_id = root_resp.epoch_id;
+        rec.last_attested_epoch_timestamp = root_resp.epoch_timestamp;
+        rec.info = info.clone();
+        Ok(changed)
     }
 
     fn enforce_soft_cap(&self, fed_id: &Hash32, incoming_grains: u64) -> WalletResult<()> {
@@ -800,7 +954,8 @@ impl Wallet {
                         && q_i.address == quote.address
                         && q_i.amount_grains == quote.amount_grains
                         && q_i.expiry_unix == quote.expiry_unix
-                        && verify_mint_quote_sigs(&rec_info, q_i).is_ok()
+                        && (q_i.guardian_sigs == quote.guardian_sigs
+                            || verify_mint_quote_sigs(&rec_info, q_i).is_ok())
                 },
                 format!(
                     "mint quote {} failed >= M ({threshold}) distinct guardian cross-check on (quote_id, address, amount_grains, expiry_unix) with valid ML-DSA-65 signatures",
@@ -860,9 +1015,18 @@ impl Wallet {
                             )));
                             continue;
                         }
-                        if let Err(e) = verify_mint_quote_sigs(&rec_info, &q) {
-                            last_err = Some(e);
-                            continue;
+                        let already_verified = best_quote.as_ref().is_some_and(|cur| {
+                            cur.quote_id == q.quote_id
+                                && cur.address == q.address
+                                && cur.amount_grains == q.amount_grains
+                                && cur.expiry_unix == q.expiry_unix
+                                && cur.guardian_sigs == q.guardian_sigs
+                        });
+                        if !already_verified {
+                            if let Err(e) = verify_mint_quote_sigs(&rec_info, &q) {
+                                last_err = Some(e);
+                                continue;
+                            }
                         }
                         let is_better = match &best_quote {
                             None => true,
@@ -1040,7 +1204,7 @@ impl Wallet {
             self.enforce_soft_cap(fed_id, credited)?;
         }
 
-        let info = self.sync_federation(fed_id).await?;
+        let (info, _root_resp) = self.sync_federation_internal(fed_id, true).await?;
         let client = self.client_for(fed_id)?;
 
         // Reuse previously allocated `(tree_id, counter)` for this quote_id on retry (idempotent mint!),
@@ -1062,7 +1226,7 @@ impl Wallet {
         let (req, mut derived) =
             self.build_mint_request(fed_id, quote_id, tree_id, counter, credited)?;
 
-        let resp = match client.mint(&req).await {
+        let (resp, mint_guardian) = match client.mint_with_guardian(&req).await {
             Ok(r) => r,
             Err(err)
                 if tree_id != info.trees.active_tree_id && is_tree_rotation_rejection(&err) =>
@@ -1074,7 +1238,7 @@ impl Wallet {
                 let (retry_req, retry_derived) =
                     self.build_mint_request(fed_id, quote_id, tree_id, counter, credited)?;
                 derived = retry_derived;
-                client.mint(&retry_req).await?
+                client.mint_with_guardian(&retry_req).await?
             }
             Err(err) => return Err(err),
         };
@@ -1084,8 +1248,16 @@ impl Wallet {
             WalletError::InvalidResponse("mint response missing leaf_index".into())
         })?;
 
-        let (path, anchor_root) = self
-            .fetch_verified_path_via_subtree(fed_id, tree_id, leaf_index, &derived.commitment)
+        let mint_known_root = attested_root_from_mint_response(&resp);
+        let (path, anchor_root, _, _) = self
+            .fetch_verified_subtree_path_inner(
+                fed_id,
+                tree_id,
+                leaf_index,
+                &derived.commitment,
+                Some(mint_guardian),
+                mint_known_root.as_ref(),
+            )
             .await?;
 
         let (note, inserted) = self.insert_unspent_note_if_absent(
@@ -1205,6 +1377,35 @@ impl Wallet {
         expected_cm: &Hash32,
         preferred_guardian: Option<usize>,
     ) -> WalletResult<(MerklePath, Hash32)> {
+        let (path, root, _, _) = self
+            .fetch_verified_subtree_path_inner(
+                fed_id,
+                tree_id,
+                leaf_index,
+                expected_cm,
+                preferred_guardian,
+                None,
+            )
+            .await?;
+        Ok((path, root))
+    }
+
+    /// Core 1,024-leaf subtree verification helper returning both the extracted `MerklePath` and
+    /// the verified `(MerkleSubtreeResponse, MerkleRootResponse)` so callers verifying multiple
+    /// leaves in the same bucket (e.g. recipient + change after a swap) pay zero extra HTTP calls.
+    ///
+    /// When `known_root` is provided (already ML-DSA-65 verified from `SwapResponse`,
+    /// `MintResponse`, or `sync_federation`), attempt 0 skips the preliminary `GET /v1/merkle/root`
+    /// round-trip and only fetches `merkle_root` if a concurrent append advanced `anchor_root`.
+    async fn fetch_verified_subtree_path_inner(
+        &mut self,
+        fed_id: &Hash32,
+        tree_id: u32,
+        leaf_index: u32,
+        expected_cm: &Hash32,
+        preferred_guardian: Option<usize>,
+        known_root: Option<&MerkleRootResponse>,
+    ) -> WalletResult<(MerklePath, Hash32, MerkleSubtreeResponse, MerkleRootResponse)> {
         let client = self.client_for(fed_id)?;
         let fed_key = hex::encode(fed_id);
         let info = self.federation_info(fed_id)?;
@@ -1219,8 +1420,14 @@ impl Wallet {
             } else {
                 None
             };
-            let mut root_resp = client.merkle_root_preferring(tree_id, pref).await?;
-            verify_merkle_root_response(&info, &root_resp)?;
+            let mut root_resp = match known_root {
+                Some(kr) if attempt == 0 && kr.tree_id == tree_id => kr.clone(),
+                _ => {
+                    let r = client.merkle_root_preferring(tree_id, pref).await?;
+                    verify_merkle_root_response(&info, &r)?;
+                    r
+                }
+            };
 
             let cached = self
                 .data
@@ -1249,14 +1456,13 @@ impl Wallet {
                 }
             };
 
-            match verify_and_extract_subtree_path(
-                &info,
-                &subtree,
-                Some(&root_resp),
-                leaf_index,
-                expected_cm,
-            ) {
-                Ok(path) => return Ok((path, subtree.anchor_root)),
+            match verify_subtree_attestation_against_verified_root(&info, &subtree, &root_resp)
+                .and_then(|()| extract_verified_subtree_path(&subtree, leaf_index, expected_cm))
+            {
+                Ok(path) => {
+                    let anchor_root = subtree.anchor_root;
+                    return Ok((path, anchor_root, subtree, root_resp));
+                }
                 Err(err @ WalletError::InvalidSubtree(_)) => {
                     last_err = Some(err);
                 }
@@ -1308,15 +1514,36 @@ impl Wallet {
         lock_descriptor: Option<LockDescriptor>,
         secret_override: Option<Hash32>,
     ) -> WalletResult<SendResult> {
+        self.send_with_lock_secret_and_sync(
+            fed_id,
+            amount_grains,
+            memo,
+            lock_descriptor,
+            secret_override,
+            None,
+        )
+        .await
+    }
+
+    async fn send_with_lock_secret_and_sync(
+        &mut self,
+        fed_id: &Hash32,
+        amount_grains: u64,
+        memo: &str,
+        lock_descriptor: Option<LockDescriptor>,
+        secret_override: Option<Hash32>,
+        pre_synced: Option<(FederationInfo, MerkleRootResponse)>,
+    ) -> WalletResult<SendResult> {
         if amount_grains == 0 {
             return Err(WalletError::InvalidArgument(
                 "send amount must be >= 1 grain".into(),
             ));
         }
-        // M13: reconcile stale local spent/pending note states before coin selection!
-        self.sync_note_states(fed_id).await?;
-
-        let info = self.sync_federation(fed_id).await?;
+        // M13 + C9: reconcile stale local note states & sync federation concurrently in 1 RTT!
+        let (info, root_resp) = match pre_synced {
+            Some(pair) => pair,
+            None => self.sync_notes_and_federation(fed_id).await?,
+        };
         let swap_fee = info.fees.swap_fee_grains;
         validate_swap_fee(swap_fee)?;
         if amount_grains <= swap_fee {
@@ -1422,13 +1649,23 @@ impl Wallet {
             .insert(request_id.clone(), pending_rec);
         self.save()?;
 
-        self.resume_pending_send(&request_id).await
+        self.resume_pending_send_with_context(&request_id, Some((info, root_resp)))
+            .await
     }
 
     /// Execute or idempotently resume a write-ahead `PendingSendRecord` by `request_id`, reusing
     /// the exact persisted `request_id`, `recipient_secret`, `change_counter`, `out_commitments`,
     /// `bind_digest`, and `recovery_hints` so a lost HTTP response never strands funds or tokens.
     pub async fn resume_pending_send(&mut self, request_id: &str) -> WalletResult<SendResult> {
+        self.resume_pending_send_with_context(request_id, None)
+            .await
+    }
+
+    async fn resume_pending_send_with_context(
+        &mut self,
+        request_id: &str,
+        pre_synced: Option<(FederationInfo, MerkleRootResponse)>,
+    ) -> WalletResult<SendResult> {
         let rec = self
             .data
             .pending_sends
@@ -1438,13 +1675,21 @@ impl Wallet {
                 WalletError::InvalidArgument(format!("unknown pending send {request_id}"))
             })?;
         let fed_id = rec.fed_id;
-        let info = self.sync_federation(&fed_id).await?;
+        let (info, synced_root) = match pre_synced {
+            Some(pair) => pair,
+            None => self.sync_federation_internal(&fed_id, true).await?,
+        };
 
         let selected =
             self.load_notes_by_ids(&rec.input_note_ids, &format!("pending send {request_id}"))?;
 
         let (input_witnesses, nullifiers, in_lock_hashes, anchor_root) = self
-            .prepare_input_witnesses(&fed_id, rec.in_tree_id, &selected)
+            .prepare_input_witnesses_with_root(
+                &fed_id,
+                rec.in_tree_id,
+                &selected,
+                Some(&synced_root),
+            )
             .await?;
 
         let mut out_witnesses = Vec::with_capacity(rec.out_commitments.len());
@@ -1519,17 +1764,21 @@ impl Wallet {
             &recip_lock_hash,
             &recip_note_id,
         )?;
-        let _ = self
-            .fetch_verified_path_via_subtree_preferring(
+        let swap_known_root = attested_root_from_swap_response(&swap_resp);
+        let (_, _, recip_subtree, recip_root_resp) = self
+            .fetch_verified_subtree_path_inner(
                 &fed_id,
                 rec.out_tree_id,
                 recip_leaf,
                 &recip_cm,
                 Some(swap_guardian),
+                swap_known_root.as_ref(),
             )
             .await?;
 
         // Verify optional change leaf inclusion BEFORE mutating any input note state or WAL!
+        // Because change & recipient leaves are appended atomically in the same swap, they almost
+        // always share the same 1,024-leaf bucket — reuse `recip_subtree` with zero extra HTTP calls!
         let verified_change_note =
             if let (Some(cc), Some(change_secret)) = (rec.change_counter, change_secret_opt) {
                 let change_leaf = *swap_resp.leaf_indices.first().ok_or_else(|| {
@@ -1546,14 +1795,25 @@ impl Wallet {
                         &BEARER_LOCK_HASH,
                         &compute_note_id(&change_secret),
                     )?;
-                    let (change_path, change_root) = self
-                        .fetch_verified_path_via_subtree(
-                            &fed_id,
-                            rec.out_tree_id,
-                            change_leaf,
-                            &change_cm,
-                        )
-                        .await?;
+                    let (change_path, change_root) = if change_leaf / SUBTREE_BUCKET_SIZE
+                        == recip_leaf / SUBTREE_BUCKET_SIZE
+                    {
+                        let p =
+                            extract_verified_subtree_path(&recip_subtree, change_leaf, &change_cm)?;
+                        (p, recip_subtree.anchor_root)
+                    } else {
+                        let (p, r, _, _) = self
+                            .fetch_verified_subtree_path_inner(
+                                &fed_id,
+                                rec.out_tree_id,
+                                change_leaf,
+                                &change_cm,
+                                Some(swap_guardian),
+                                Some(&recip_root_resp),
+                            )
+                            .await?;
+                        (p, r)
+                    };
                     Some((cc, change_secret, change_leaf, change_path, change_root))
                 } else {
                     None
@@ -1808,7 +2068,59 @@ impl Wallet {
             }
         }
 
-        let info = self.sync_federation(&fed_id).await?;
+        let cached_info = self.federation_info(&fed_id)?;
+        let (info, synced_root, prefetched_subtrees) =
+            if matches!(mode, ReceiveMode::Plain) && cached_info.epoch_id > 0 {
+                // Overlap `/v1/info`, `/v1/merkle/root`, and input 1,024-leaf privacy subtree
+                // bucket fetch(es) concurrently in 1 WAN RTT!
+                let client = self.client_for(&fed_id)?;
+                let mut unique_buckets = Vec::new();
+                for cn in &token.notes {
+                    let b = cn.leaf_index / SUBTREE_BUCKET_SIZE;
+                    if !unique_buckets.contains(&b) {
+                        unique_buckets.push(b);
+                    }
+                }
+                let subtree_fut = async {
+                    let mut map = BTreeMap::new();
+                    if unique_buckets.len() == 1 {
+                        let b = unique_buckets[0];
+                        if let Ok(sub) = client.merkle_subtree(in_tree_id, b).await {
+                            map.insert(b, sub);
+                        }
+                    } else {
+                        let mut set = tokio::task::JoinSet::new();
+                        for b in unique_buckets {
+                            let c = client.clone();
+                            set.spawn(async move { (b, c.merkle_subtree(in_tree_id, b).await) });
+                        }
+                        while let Some(joined) = set.join_next().await {
+                            if let Ok((b, Ok(sub))) = joined {
+                                map.insert(b, sub);
+                            }
+                        }
+                    }
+                    map
+                };
+                let (info_res, spec_root_res, prefetched) = tokio::join!(
+                    self.fetch_quorum_verified_info(&client, Some(&fed_id)),
+                    fetch_attested_latest_root_with_client(&client, &cached_info),
+                    subtree_fut,
+                );
+                let mut info = info_res?;
+                let root_resp = if info.trees.active_tree_id == cached_info.trees.active_tree_id {
+                    spec_root_res?
+                } else {
+                    fetch_attested_latest_root_with_client(&client, &info).await?
+                };
+                if self.apply_synced_federation(&fed_id, &mut info, &root_resp)? {
+                    self.save()?;
+                }
+                (info, root_resp, Some(prefetched))
+            } else {
+                let (info, root_resp) = self.sync_federation_internal(&fed_id, true).await?;
+                (info, root_resp, None)
+            };
         let attested_epoch_ts = self.attested_epoch_timestamp(&fed_id)?;
 
         if let ReceiveMode::HtlcClaim(_) = mode {
@@ -1880,7 +2192,13 @@ impl Wallet {
             })
             .collect();
         let (input_witnesses, nullifiers, in_lock_hashes, anchor_root) = self
-            .prepare_input_witnesses_for_specs(&fed_id, in_tree_id, &input_specs)
+            .prepare_input_witnesses_for_specs_with_context(
+                &fed_id,
+                in_tree_id,
+                &input_specs,
+                Some(&synced_root),
+                prefetched_subtrees.as_ref(),
+            )
             .await?;
 
         // Only initialize/access the SQIsign signing key when an input actually carries a lock.
@@ -2078,13 +2396,15 @@ impl Wallet {
         let new_leaf_index = *swap_resp.leaf_indices.first().ok_or_else(|| {
             WalletError::InvalidResponse("swap response missing leaf_index".into())
         })?;
-        let (rx_path, rx_root) = self
-            .fetch_verified_path_via_subtree_preferring(
+        let swap_known_root = attested_root_from_swap_response(&swap_resp);
+        let (rx_path, rx_root, _, _) = self
+            .fetch_verified_subtree_path_inner(
                 &fed_id,
                 out_tree_id,
                 new_leaf_index,
                 &rx_cm,
                 Some(swap_guardian),
+                swap_known_root.as_ref(),
             )
             .await?;
 
@@ -2159,10 +2479,8 @@ impl Wallet {
             )));
         }
 
-        // M13: reconcile stale local spent/pending note states before coin selection!
-        self.sync_note_states(fed_id).await?;
-
-        let info = self.sync_federation(fed_id).await?;
+        // M13 + C9: reconcile stale local note states & sync federation concurrently in 1 RTT!
+        let (info, synced_root) = self.sync_notes_and_federation(fed_id).await?;
         let client = self.client_for(fed_id)?;
         let quote = client
             .create_melt_quote(&MeltQuoteRequest {
@@ -2341,11 +2659,20 @@ impl Wallet {
         );
         self.save()?;
 
-        self.execute_pending_melt(&quote.quote_id).await
+        self.execute_pending_melt_with_root(&quote.quote_id, Some(&synced_root))
+            .await
     }
 
     /// Execute or idempotently retry a persisted write-ahead `PendingMeltRecord`.
     pub async fn execute_pending_melt(&mut self, quote_id: &str) -> WalletResult<MeltSubmission> {
+        self.execute_pending_melt_with_root(quote_id, None).await
+    }
+
+    async fn execute_pending_melt_with_root(
+        &mut self,
+        quote_id: &str,
+        known_root: Option<&MerkleRootResponse>,
+    ) -> WalletResult<MeltSubmission> {
         let rec = self
             .data
             .pending_melts
@@ -2363,7 +2690,7 @@ impl Wallet {
         let selected = self.load_notes_by_ids(&rec.input_note_ids, &format!("melt {quote_id}"))?;
 
         let (input_witnesses, nullifiers, in_lock_hashes, anchor_root) = self
-            .prepare_input_witnesses(&fed_id, rec.in_tree_id, &selected)
+            .prepare_input_witnesses_with_root(&fed_id, rec.in_tree_id, &selected, known_root)
             .await?;
 
         let out_witnesses: Vec<OutputNoteWitness> = rec
@@ -2591,18 +2918,25 @@ impl Wallet {
                 });
             }
             MeltPollOutcome::NonTerminal(q) => {
+                let mut changed = false;
                 if let Some(m) = self.data.pending_melts.get_mut(quote_id) {
                     if !matches!(
                         m.state,
                         MeltState::Confirmed | MeltState::Refunded | MeltState::Expired
                     ) {
-                        m.state = q.state;
-                        if q.l1_txid.is_some() {
+                        if m.state != q.state {
+                            m.state = q.state;
+                            changed = true;
+                        }
+                        if q.l1_txid.is_some() && m.l1_txid != q.l1_txid {
                             m.l1_txid = q.l1_txid;
+                            changed = true;
                         }
                     }
                 }
-                self.save()?;
+                if changed {
+                    self.save()?;
+                }
                 return Ok(q);
             }
             MeltPollOutcome::TerminalVerified(q) => q,
@@ -3626,6 +3960,8 @@ impl Wallet {
             if !candidates.is_empty() {
                 let nfs: Vec<Hash32> = candidates.iter().map(|c| c.5).collect();
                 let states = self.checkstate_quorum_agreed(fed_id, tree_id, &nfs).await?;
+                let mut verified_buckets: BTreeMap<u32, MerkleSubtreeResponse> = BTreeMap::new();
+                let mut tree_known_root: Option<MerkleRootResponse> = None;
 
                 for ((counter, secret, leaf_index, amount, lock_hash, _nf), nf_state) in
                     candidates.into_iter().zip(states)
@@ -3659,17 +3995,37 @@ impl Wallet {
                     };
                     // M7: Skip/warn on a single corrupt or unverifiable candidate hint instead of
                     // aborting the entire restore!
-                    let (path, root) = match self
-                        .fetch_verified_path_via_subtree(fed_id, tree_id, leaf_index, &cm)
-                        .await
-                    {
-                        Ok(pr) => pr,
-                        Err(err) => {
-                            eprintln!(
-                                "[scruple-cash] warning: skipping unverifiable restored hint at tree {tree_id} leaf {leaf_index}: {err}"
-                            );
-                            continue;
-                        }
+                    let bucket_index = leaf_index / SUBTREE_BUCKET_SIZE;
+                    let cached_extract = verified_buckets.get(&bucket_index).and_then(|sub| {
+                        extract_verified_subtree_path(sub, leaf_index, &cm)
+                            .ok()
+                            .map(|p| (p, sub.anchor_root))
+                    });
+                    let (path, root) = match cached_extract {
+                        Some(pr) => pr,
+                        None => match self
+                            .fetch_verified_subtree_path_inner(
+                                fed_id,
+                                tree_id,
+                                leaf_index,
+                                &cm,
+                                None,
+                                tree_known_root.as_ref(),
+                            )
+                            .await
+                        {
+                            Ok((p, r, sub, rresp)) => {
+                                verified_buckets.insert(bucket_index, sub);
+                                tree_known_root = Some(rresp);
+                                (p, r)
+                            }
+                            Err(err) => {
+                                eprintln!(
+                                    "[scruple-cash] warning: skipping unverifiable restored hint at tree {tree_id} leaf {leaf_index}: {err}"
+                                );
+                                continue;
+                            }
+                        },
                     };
                     existing_cms.insert((tree_id, leaf_index));
                     let _ = self.insert_unspent_note_if_absent(
@@ -3732,8 +4088,7 @@ impl Wallet {
     /// STARK `/v1/swap` per SIP-0002 §5.3, sorting descending and batching large + small notes so
     /// dust notes piggyback cleanly above `swap_fee_grains` (M12).
     pub async fn migrate_retired_notes(&mut self, fed_id: &Hash32) -> WalletResult<usize> {
-        self.sync_note_states(fed_id).await?;
-        let info = self.sync_federation(fed_id).await?;
+        let (info, _synced_root) = self.sync_notes_and_federation(fed_id).await?;
         let active_tree_id = info.trees.active_tree_id;
         let retired_ids: BTreeSet<u32> =
             info.trees.retired_trees.iter().map(|t| t.tree_id).collect();
@@ -3807,18 +4162,22 @@ impl Wallet {
                     recovery_hints,
                 )
                 .await?;
-                let swap_resp = self.client_for(fed_id)?.swap(&swap_req).await?;
+                let (swap_resp, swap_guardian) =
+                    self.client_for(fed_id)?.swap_with_guardian(&swap_req).await?;
                 verify_swap_response(&info, &swap_resp, 1, &request_id, active_tree_id)?;
 
                 let leaf_idx = *swap_resp.leaf_indices.first().ok_or_else(|| {
                     WalletError::InvalidResponse("migrate swap response missing leaf_index".into())
                 })?;
-                let (path, root) = self
-                    .fetch_verified_path_via_subtree(
+                let swap_known_root = attested_root_from_swap_response(&swap_resp);
+                let (path, root, _, _) = self
+                    .fetch_verified_subtree_path_inner(
                         fed_id,
                         active_tree_id,
                         leaf_idx,
                         &derived.commitment,
+                        Some(swap_guardian),
+                        swap_known_root.as_ref(),
                     )
                     .await?;
 
@@ -3915,7 +4274,7 @@ impl Wallet {
                 "HTLC locktime_offset_secs must be > 0 to prevent permanent lockup".into(),
             ));
         }
-        let _info = self.sync_federation(fed_id).await?;
+        let (info, root_resp) = self.sync_notes_and_federation(fed_id).await?;
         let attested_ts = self.attested_epoch_timestamp(fed_id)?;
         let locktime = attested_ts
             .checked_add(locktime_offset_secs)
@@ -3928,11 +4287,13 @@ impl Wallet {
             refund_pk,
         };
         let send_res = self
-            .send_with_lock(
+            .send_with_lock_secret_and_sync(
                 fed_id,
                 amount_grains,
                 memo,
                 Some(LockDescriptor::Htlc(htlc_lock.clone())),
+                None,
+                Some((info, root_resp)),
             )
             .await?;
         Ok((send_res, htlc_lock))
@@ -4037,6 +4398,8 @@ impl Wallet {
         leaf_indices: &[u32],
     ) -> WalletResult<Vec<(PendingOutputNote, u32, MerklePath, Hash32)>> {
         let mut verified = Vec::with_capacity(outputs.len());
+        let mut bucket_cache: BTreeMap<(Hash32, u32, u32), (MerkleSubtreeResponse, MerkleRootResponse)> =
+            BTreeMap::new();
         for (pending, &leaf_idx) in outputs.iter().zip(leaf_indices.iter()) {
             let cm = compute_commitment(
                 &pending.fed_id,
@@ -4045,9 +4408,43 @@ impl Wallet {
                 &pending.lock_hash,
                 &compute_note_id(&pending.secret),
             )?;
-            let (path, root) = self
-                .fetch_verified_path_via_subtree(&pending.fed_id, pending.tree_id, leaf_idx, &cm)
-                .await?;
+            let bucket_key = (
+                pending.fed_id,
+                pending.tree_id,
+                leaf_idx / SUBTREE_BUCKET_SIZE,
+            );
+            let (path, root) = if let Some((sub, _)) = bucket_cache.get(&bucket_key) {
+                match extract_verified_subtree_path(sub, leaf_idx, &cm) {
+                    Ok(p) => (p, sub.anchor_root),
+                    Err(_) => {
+                        let (p, r, fresh_sub, fresh_root) = self
+                            .fetch_verified_subtree_path_inner(
+                                &pending.fed_id,
+                                pending.tree_id,
+                                leaf_idx,
+                                &cm,
+                                None,
+                                None,
+                            )
+                            .await?;
+                        bucket_cache.insert(bucket_key, (fresh_sub, fresh_root));
+                        (p, r)
+                    }
+                }
+            } else {
+                let (p, r, fresh_sub, fresh_root) = self
+                    .fetch_verified_subtree_path_inner(
+                        &pending.fed_id,
+                        pending.tree_id,
+                        leaf_idx,
+                        &cm,
+                        None,
+                        None,
+                    )
+                    .await?;
+                bucket_cache.insert(bucket_key, (fresh_sub, fresh_root));
+                (p, r)
+            };
             verified.push((pending.clone(), leaf_idx, path, root));
         }
         Ok(verified)
@@ -4114,6 +4511,24 @@ impl Wallet {
             }
 
             notes.sort_by_key(|a| std::cmp::Reverse(a.amount));
+            // Stay below the 2-input vs 3-input STARK cliff (128 vs 256 slots = 2x RAM & prove time):
+            // when top 2 notes cover `target_grains`, prefer an exact 2-note match (0 change, zero
+            // UTXO fragmentation) before falling back to largest-first.
+            if notes.len() >= 2 && notes[0].amount.saturating_add(notes[1].amount) >= target_grains {
+                let mut lo = 0usize;
+                let mut hi = notes.len() - 1;
+                while lo < hi {
+                    let pair_sum = notes[lo].amount.saturating_add(notes[hi].amount);
+                    if pair_sum == target_grains {
+                        return Ok(vec![notes[lo].clone(), notes[hi].clone()]);
+                    } else if pair_sum > target_grains {
+                        lo += 1;
+                    } else {
+                        hi -= 1;
+                    }
+                }
+            }
+
             let mut chosen = Vec::new();
             let mut sum = 0u64;
             for n in notes.into_iter().take(MAX_SWAP_INPUTS) {
@@ -4137,6 +4552,17 @@ impl Wallet {
         in_tree_id: u32,
         selected: &[WalletNote],
     ) -> WalletResult<(Vec<InputNoteWitness>, Vec<Hash32>, Vec<Hash32>, Hash32)> {
+        self.prepare_input_witnesses_with_root(fed_id, in_tree_id, selected, None)
+            .await
+    }
+
+    async fn prepare_input_witnesses_with_root(
+        &mut self,
+        fed_id: &Hash32,
+        in_tree_id: u32,
+        selected: &[WalletNote],
+        known_root: Option<&MerkleRootResponse>,
+    ) -> WalletResult<(Vec<InputNoteWitness>, Vec<Hash32>, Vec<Hash32>, Hash32)> {
         let specs: Vec<InputNoteSpec> = selected
             .iter()
             .map(|n| InputNoteSpec {
@@ -4146,31 +4572,144 @@ impl Wallet {
                 lock_hash: n.lock_hash,
             })
             .collect();
-        self.prepare_input_witnesses_for_specs(fed_id, in_tree_id, &specs)
-            .await
+        self.prepare_input_witnesses_for_specs_with_context(
+            fed_id,
+            in_tree_id,
+            &specs,
+            known_root,
+            None,
+        )
+        .await
     }
 
-    async fn prepare_input_witnesses_for_specs(
+    async fn prepare_input_witnesses_for_specs_with_context(
         &mut self,
         fed_id: &Hash32,
         in_tree_id: u32,
         specs: &[InputNoteSpec],
+        known_root: Option<&MerkleRootResponse>,
+        prefetched_subtrees: Option<&BTreeMap<u32, MerkleSubtreeResponse>>,
     ) -> WalletResult<(Vec<InputNoteWitness>, Vec<Hash32>, Vec<Hash32>, Hash32)> {
         let client = self.client_for(fed_id)?;
         let fed_key = hex::encode(fed_id);
         let info = self.federation_info(fed_id)?;
 
+        // Collect unique bucket indices once up front so multi-input swaps spanning multiple
+        // 1,024-leaf buckets fetch uncached buckets in parallel and verify each bucket's
+        // attestation once per bucket rather than once per input note.
+        let mut unique_buckets: Vec<u32> = Vec::new();
+        for spec in specs {
+            let b = spec.leaf_index / SUBTREE_BUCKET_SIZE;
+            if !unique_buckets.contains(&b) {
+                unique_buckets.push(b);
+            }
+        }
+
         let mut last_err = None;
-        for _attempt in 0..SUBTREE_SYNC_MAX_ATTEMPTS {
-            let root_resp = client.merkle_root(in_tree_id).await?;
-            verify_merkle_root_response(&info, &root_resp)?;
-            let anchor_root = root_resp.anchor_root;
+        for attempt in 0..SUBTREE_SYNC_MAX_ATTEMPTS {
+            let mut root_resp = match known_root {
+                Some(kr) if attempt == 0 && kr.tree_id == in_tree_id => kr.clone(),
+                _ => {
+                    let r = client.merkle_root(in_tree_id).await?;
+                    verify_merkle_root_response(&info, &r)?;
+                    r
+                }
+            };
+            let mut anchor_root = root_resp.anchor_root;
 
             let mut bucket_cache: BTreeMap<u32, MerkleSubtreeResponse> = BTreeMap::new();
+            let mut to_fetch: Vec<u32> = Vec::new();
+
+            for &bucket_index in &unique_buckets {
+                if attempt == 0 {
+                    if let Some(sub) = prefetched_subtrees
+                        .and_then(|m| m.get(&bucket_index))
+                        .filter(|s| s.anchor_root == anchor_root)
+                    {
+                        let sub_key = FederationRecord::subtree_key(in_tree_id, bucket_index);
+                        if let Some(rec) = self.data.federations.get_mut(&fed_key) {
+                            rec.cached_subtrees.insert(sub_key, sub.clone());
+                        }
+                        bucket_cache.insert(bucket_index, sub.clone());
+                        continue;
+                    }
+                }
+                let sub_key = FederationRecord::subtree_key(in_tree_id, bucket_index);
+                let cached = self
+                    .data
+                    .federations
+                    .get(&fed_key)
+                    .and_then(|r| r.cached_subtrees.get(&sub_key))
+                    .filter(|s| s.anchor_root == anchor_root)
+                    .cloned();
+                match cached {
+                    Some(s) => {
+                        bucket_cache.insert(bucket_index, s);
+                    }
+                    None => to_fetch.push(bucket_index),
+                }
+            }
+
+            if to_fetch.len() == 1 {
+                let b = to_fetch[0];
+                let fresh = client.merkle_subtree(in_tree_id, b).await?;
+                bucket_cache.insert(b, fresh);
+            } else if to_fetch.len() > 1 {
+                let mut set = tokio::task::JoinSet::new();
+                for b in to_fetch {
+                    let c = client.clone();
+                    set.spawn(async move {
+                        let sub = c.merkle_subtree(in_tree_id, b).await?;
+                        Ok::<_, WalletError>((b, sub))
+                    });
+                }
+                while let Some(joined) = set.join_next().await {
+                    let (b, fresh) = joined.map_err(|e| {
+                        WalletError::Transport(format!("subtree fetch task join error: {e}"))
+                    })??;
+                    bucket_cache.insert(b, fresh);
+                }
+            }
+
+            // If all fetched buckets share a newer anchor_root than `root_resp` (e.g., concurrent
+            // append landed between `sync_federation` and `merkle_subtree`), refresh `root_resp`
+            // once in place instead of throwing away the fetched subtrees.
+            let first_sub_root = bucket_cache.values().next().map(|s| s.anchor_root);
+            if let Some(sr) = first_sub_root {
+                if sr != anchor_root && bucket_cache.values().all(|s| s.anchor_root == sr) {
+                    let fresh_root = client.merkle_root(in_tree_id).await?;
+                    verify_merkle_root_response(&info, &fresh_root)?;
+                    root_resp = fresh_root;
+                    anchor_root = root_resp.anchor_root;
+                }
+            }
+
+            // Persist matching subtrees into the local cache and verify each bucket's attestation once.
+            let mut mismatch = false;
+            for (&bucket_index, subtree) in &bucket_cache {
+                if subtree.anchor_root == anchor_root {
+                    let sub_key = FederationRecord::subtree_key(in_tree_id, bucket_index);
+                    if let Some(rec) = self.data.federations.get_mut(&fed_key) {
+                        rec.cached_subtrees.insert(sub_key, subtree.clone());
+                    }
+                }
+                match verify_subtree_attestation_against_verified_root(&info, subtree, &root_resp) {
+                    Ok(()) => {}
+                    Err(err @ WalletError::InvalidSubtree(_)) => {
+                        last_err = Some(err);
+                        mismatch = true;
+                        break;
+                    }
+                    Err(err) => return Err(err),
+                }
+            }
+            if mismatch {
+                continue;
+            }
+
             let mut witnesses = Vec::with_capacity(specs.len());
             let mut nullifiers = Vec::with_capacity(specs.len());
             let mut lock_hashes = Vec::with_capacity(specs.len());
-            let mut mismatch = false;
 
             for spec in specs {
                 let note_id = compute_note_id(&spec.secret);
@@ -4178,41 +4717,9 @@ impl Wallet {
                     compute_commitment(fed_id, in_tree_id, spec.amount, &spec.lock_hash, &note_id)?;
                 let nf = compute_nullifier(fed_id, in_tree_id, &cm, &spec.secret);
                 let bucket_index = spec.leaf_index / SUBTREE_BUCKET_SIZE;
-
-                if let std::collections::btree_map::Entry::Vacant(e) =
-                    bucket_cache.entry(bucket_index)
-                {
-                    let sub_key = FederationRecord::subtree_key(in_tree_id, bucket_index);
-                    let cached = self
-                        .data
-                        .federations
-                        .get(&fed_key)
-                        .and_then(|r| r.cached_subtrees.get(&sub_key))
-                        .filter(|s| s.anchor_root == anchor_root)
-                        .cloned();
-                    let sub = match cached {
-                        Some(s) => s,
-                        None => {
-                            let fresh = client.merkle_subtree(in_tree_id, bucket_index).await?;
-                            if fresh.anchor_root == anchor_root {
-                                if let Some(rec) = self.data.federations.get_mut(&fed_key) {
-                                    rec.cached_subtrees.insert(sub_key, fresh.clone());
-                                }
-                            }
-                            fresh
-                        }
-                    };
-                    e.insert(sub);
-                }
-
                 let subtree = &bucket_cache[&bucket_index];
-                match verify_and_extract_subtree_path(
-                    &info,
-                    subtree,
-                    Some(&root_resp),
-                    spec.leaf_index,
-                    &cm,
-                ) {
+
+                match extract_verified_subtree_path(subtree, spec.leaf_index, &cm) {
                     Ok(path) => {
                         witnesses.push(InputNoteWitness {
                             secret: spec.secret,
@@ -4460,9 +4967,19 @@ async fn fetch_attested_latest_root_with_client(
                         )));
                         continue;
                     }
-                    if let Err(e) = verify_merkle_root_response(info, &root_resp) {
-                        last_err = Some(e);
-                        continue;
+                    let already_verified = valid_roots.iter().any(|v| {
+                        v.epoch_id == root_resp.epoch_id
+                            && v.epoch_timestamp == root_resp.epoch_timestamp
+                            && v.tree_id == root_resp.tree_id
+                            && v.leaf_count == root_resp.leaf_count
+                            && v.anchor_root == root_resp.anchor_root
+                            && v.guardian_sigs == root_resp.guardian_sigs
+                    });
+                    if !already_verified {
+                        if let Err(e) = verify_merkle_root_response(info, &root_resp) {
+                            last_err = Some(e);
+                            continue;
+                        }
                     }
                     valid_roots.push(root_resp);
                     if valid_roots.len() >= threshold {
@@ -4502,6 +5019,89 @@ async fn fetch_attested_latest_root_with_client(
         .max_by_key(|r| (r.epoch_id, r.epoch_timestamp))
         .expect("valid_roots is non-empty");
     Ok(best)
+}
+
+fn try_extract_quorum_info(valid_infos: &[FederationInfo]) -> Option<FederationInfo> {
+    let mut by_fed: BTreeMap<Hash32, Vec<&FederationInfo>> = BTreeMap::new();
+    for info in valid_infos {
+        by_fed.entry(info.federation_id).or_default().push(info);
+    }
+    for group in by_fed.into_values() {
+        let threshold = group[0].custody.threshold as usize;
+        if group.len() < threshold {
+            continue;
+        }
+        let mut fee_counts: BTreeMap<(u64, u64), usize> = BTreeMap::new();
+        let mut tree_counts: BTreeMap<u32, usize> = BTreeMap::new();
+        for info in &group {
+            *fee_counts
+                .entry((
+                    info.fees.swap_fee_grains,
+                    info.fees.min_melt_fee_reserve_grains,
+                ))
+                .or_insert(0) += 1;
+            *tree_counts.entry(info.trees.active_tree_id).or_insert(0) += 1;
+        }
+        let Some(agreed_fees) = fee_counts
+            .into_iter()
+            .find(|(_, count)| *count >= threshold)
+            .map(|((swap_fee, min_melt), _)| scruple_cash_core::FeePolicy {
+                swap_fee_grains: swap_fee,
+                min_melt_fee_reserve_grains: min_melt,
+            })
+        else {
+            continue;
+        };
+        let Some(agreed_tree) = tree_counts
+            .into_iter()
+            .filter(|(_, count)| *count >= threshold)
+            .map(|(tid, _)| tid)
+            .max()
+        else {
+            continue;
+        };
+        if let Some(chosen) = group
+            .into_iter()
+            .find(|i| i.trees.active_tree_id == agreed_tree && i.fees == agreed_fees)
+        {
+            let mut out = chosen.clone();
+            out.fees = agreed_fees;
+            return Some(out);
+        }
+    }
+    None
+}
+
+/// Reconstruct the verified `MerkleRootResponse` committed inside an already-verified
+/// `SwapResponse` (`verify_swap_response` verified `leaf_count = max(leaf_indices) + 1`).
+fn attested_root_from_swap_response(resp: &SwapResponse) -> Option<MerkleRootResponse> {
+    let last_idx = *resp.leaf_indices.iter().max()?;
+    let leaf_count = last_idx.checked_add(1)?;
+    Some(MerkleRootResponse {
+        tree_id: resp.out_tree_id,
+        state: TreeState::Active,
+        leaf_count,
+        anchor_root: resp.new_root,
+        epoch_id: resp.epoch_id,
+        epoch_timestamp: resp.epoch_timestamp,
+        guardian_sigs: resp.guardian_sigs.clone(),
+    })
+}
+
+/// Reconstruct the verified `MerkleRootResponse` committed inside an already-verified
+/// `MintResponse` (`verify_mint_response` verified `leaf_count = max(leaf_indices) + 1`).
+fn attested_root_from_mint_response(resp: &MintResponse) -> Option<MerkleRootResponse> {
+    let last_idx = *resp.leaf_indices.iter().max()?;
+    let leaf_count = last_idx.checked_add(1)?;
+    Some(MerkleRootResponse {
+        tree_id: resp.tree_id,
+        state: TreeState::Active,
+        leaf_count,
+        anchor_root: resp.new_root,
+        epoch_id: resp.epoch_id,
+        epoch_timestamp: resp.epoch_timestamp,
+        guardian_sigs: resp.guardian_sigs.clone(),
+    })
 }
 
 fn derive_receive_request_id(
@@ -4662,5 +5262,105 @@ mod tests {
         let tags2: Vec<HintTag> = (0u8..70).map(|i| [i; 16]).collect();
         let rbatch2 = build_padded_restore_batch(&tags2);
         assert_eq!(rbatch2.len(), 128);
+    }
+
+    #[test]
+    fn coin_selection_prefers_exact_single_then_exact_pair_avoiding_three_input_cliff() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut wallet, _) = Wallet::init(dir.path(), Network::Devnet, None, None).unwrap();
+        let fed_id = [0x33u8; 32];
+        let info = FederationInfo {
+            federation_id: fed_id,
+            network: Network::Devnet,
+            suite_id: SUITE_PQ_STARK_BLAKE3,
+            status: scruple_cash_core::FederationStatus::Active,
+            migration_target_fed_id: None,
+            migration_deadline_unix: None,
+            custody: scruple_cash_core::CustodyConfig {
+                mode: CustodyMode::SingleNodeDev,
+                threshold: 1,
+                guardians_total: 1,
+                guardians: Vec::new(),
+                cold_vault_addrs: Vec::new(),
+                hot_pool_addrs: Vec::new(),
+                hot_pool_cap_grains: 0,
+                hot_hourly_rate_limit_grains: 0,
+                hot_daily_rate_limit_grains: 0,
+                hot_refill_threshold_grains: 0,
+            },
+            trees: scruple_cash_core::TreesInfo {
+                active_tree_id: 0,
+                retired_trees: Vec::new(),
+            },
+            fees: scruple_cash_core::FeePolicy {
+                swap_fee_grains: 1,
+                min_melt_fee_reserve_grains: 1_000,
+            },
+            limits: scruple_cash_core::MintLimits {
+                min_mint_grains: 1_000,
+                max_mint_grains: 100_000_000,
+                min_melt_grains: 1_000,
+                max_melt_grains: 100_000_000,
+                max_stark_proof_bytes: 65_536,
+                max_total_deposits_grains: None,
+            },
+            l1_policy: scruple_cash_core::L1Policy {
+                standard_confirmations: 1,
+                fast_confirmations: None,
+                fast_mint_max_grains: 0,
+                melt_batch_interval_secs: 60,
+                melt_timeout_secs: 3600,
+                late_deposit_monitor_secs: 3600,
+            },
+            epoch_id: 1,
+            epoch_timestamp: 1_800_000_000,
+            bft_epoch_seq: Some(0),
+        };
+
+        for (i, amt) in [60u64, 50, 40, 20].into_iter().enumerate() {
+            wallet.data.notes.push(WalletNote {
+                id: format!("n{i}"),
+                fed_id,
+                tree_id: 0,
+                leaf_index: i as u32,
+                amount: amt,
+                lock_hash: BEARER_LOCK_HASH,
+                lock_desc: None,
+                secret: [i as u8 + 1; 32],
+                hd_counter: Some(i as u32),
+                state: WalletNoteState::Unspent,
+                cached_path: None,
+                cached_anchor_root: None,
+            });
+        }
+
+        // Exact 1-note match -> 1 input, 0 change (64 slots = 16,384 rows).
+        let sel1 = wallet
+            .select_unspent_bearer_notes(&fed_id, 50, &info)
+            .unwrap();
+        assert_eq!(sel1.len(), 1);
+        assert_eq!(sel1[0].amount, 50);
+
+        // Exact 2-note match -> picks [60, 40] (0 change!) instead of [60, 50] (10 change).
+        let sel2 = wallet
+            .select_unspent_bearer_notes(&fed_id, 100, &info)
+            .unwrap();
+        let mut amts2: Vec<u64> = sel2.iter().map(|n| n.amount).collect();
+        amts2.sort_unstable();
+        assert_eq!(amts2, vec![40, 60]);
+
+        // Non-exact 2-note match -> stays at 2 inputs ([60, 50]) below 3-input cliff.
+        let sel3 = wallet
+            .select_unspent_bearer_notes(&fed_id, 105, &info)
+            .unwrap();
+        assert_eq!(sel3.len(), 2);
+        assert_eq!(sel3.iter().map(|n| n.amount).sum::<u64>(), 110);
+
+        // Needs 3 inputs -> falls back to largest-first [60, 50, 40].
+        let sel4 = wallet
+            .select_unspent_bearer_notes(&fed_id, 130, &info)
+            .unwrap();
+        assert_eq!(sel4.len(), 3);
+        assert_eq!(sel4.iter().map(|n| n.amount).sum::<u64>(), 150);
     }
 }

@@ -11,9 +11,12 @@
 //! - Explicit in-circuit AIR AND Fiat-Shamir transcript binding of `bind_digest`
 
 pub mod air;
+#[cfg(target_arch = "x86_64")]
+pub(crate) mod avx2_kernels;
 pub mod blake3_spec;
 pub mod error;
 pub mod prover;
+pub(crate) mod streaming_lde;
 pub mod trace;
 pub mod types;
 

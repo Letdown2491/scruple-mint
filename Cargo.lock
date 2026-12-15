@@ -1515,9 +1515,11 @@ name = "scruple-cash-zk"
 version = "0.1.0"
 dependencies = [
  "blake3",
+ "rayon",
  "scruple-cash-core",
  "serde",
  "thiserror",
+ "winter-prover",
  "winterfell",
  "zeroize",
 ]

@@ -41,8 +41,24 @@ impl Clone for FederationClient {
     }
 }
 
+/// Build a configured `reqwest::Client` tuned for multi-guardian HTTP keep-alive reuse.
+pub(crate) fn build_http_client() -> WalletResult<Client> {
+    Client::builder()
+        .timeout(Duration::from_secs(30))
+        .connect_timeout(Duration::from_secs(10))
+        .pool_idle_timeout(Duration::from_secs(90))
+        .pool_max_idle_per_host(8)
+        .tcp_nodelay(true)
+        .build()
+        .map_err(|e| WalletError::Transport(format!("failed to build HTTP client: {e}")))
+}
+
 impl FederationClient {
     pub fn new(urls: Vec<String>) -> WalletResult<Self> {
+        Self::with_http_client(build_http_client()?, urls)
+    }
+
+    pub(crate) fn with_http_client(http: Client, urls: Vec<String>) -> WalletResult<Self> {
         let cleaned: Vec<String> = urls
             .into_iter()
             .map(|u| u.trim().trim_end_matches('/').to_string())
@@ -53,11 +69,6 @@ impl FederationClient {
                 "at least one guardian URL is required".into(),
             ));
         }
-        let http = Client::builder()
-            .timeout(Duration::from_secs(30))
-            .connect_timeout(Duration::from_secs(10))
-            .build()
-            .map_err(|e| WalletError::Transport(format!("failed to build HTTP client: {e}")))?;
         Ok(Self {
             http,
             urls: cleaned,
@@ -258,6 +269,10 @@ impl FederationClient {
 
     pub async fn mint(&self, req: &MintRequest) -> WalletResult<MintResponse> {
         self.post_json("/v1/mint/xsl", req, None).await
+    }
+
+    pub async fn mint_with_guardian(&self, req: &MintRequest) -> WalletResult<(MintResponse, usize)> {
+        self.post_json_with_guardian("/v1/mint/xsl", req, None).await
     }
 
     pub async fn swap(&self, req: &SwapRequest) -> WalletResult<SwapResponse> {
