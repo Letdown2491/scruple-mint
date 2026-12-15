@@ -233,7 +233,8 @@ wallet.set_soft_balance_cap(&fed_id, 2_000_000_000)?;
     "late_deposit_monitor_secs": 2592000
   },
   "epoch_id": 0,
-  "epoch_timestamp": 1800000000
+  "epoch_timestamp": 1800000000,
+  "bft_epoch_seq": 48211
 }
 ```
 ```json
