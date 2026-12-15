@@ -196,11 +196,20 @@ Every deposit quote checks whether the Hot Payout Pool balance is below `--hot-c
     --rpc-cookie ~/.scruple/.cookie \
     export-refill --amount 10000000000 --out ./refill-tx.json
 
-  # 2. Each of >= M operators verifies `/v1/reserves` + the refill destination/amount and signs
-  #    OFFLINE on their air-gapped machine using their 64-byte hex `cold_master_seed_once_hex`
-  #    (read from `--seed-file`, `SCRUPLE_COLD_SEED_HEX`, or stdin — never passed as a CLI arg):
+  # 2. Each of >= M operators signs OFFLINE on their air-gapped machine with their 64-byte hex
+  #    `cold_master_seed_once_hex` (read from `--seed-file`, `SCRUPLE_COLD_SEED_HEX`, or stdin,
+  #    never passed as a CLI argument). Copy the federation's public federation.json to the
+  #    offline machine too: sign-refill refuses any refill that pays anything other than this
+  #    federation's Hot Payout Pool and Cold Reserve change address, or whose fee exceeds
+  #    500000 grains (override with --max-fee-grains). It prints the federation ID, every input,
+  #    every output and the fee, then asks for confirmation on the terminal before reading the
+  #    seed. Check the printed federation ID against the one recorded at setup: a tampered
+  #    federation.json shows a different ID. Passing --federation-id makes that check automatic
+  #    and refuses any other federation outright; --yes skips the prompt and requires it:
   ./target/release/scruple-mint sign-refill \
     --in ./refill-tx.json \
+    --federation ./federation.json \
+    --federation-id <FEDERATION_ID_HEX> \
     --out ./refill-sig-g1.json
 
   # 3. Combine >= M guardian-signed files offline into a ready-to-finalize PartialTx:
@@ -208,9 +217,11 @@ Every deposit quote checks whether the Hot Payout Pool balance is below `--hot-c
     --inputs ./refill-sig-g1.json ./refill-sig-g2.json ./refill-sig-g3.json \
     --out ./refill-combined.json
 
-  # 4. Finalize, verify all SQIsign signatures, and broadcast to L1 (pass --dry-run to inspect first):
+  # 4. Finalize, re-check the destinations and fee against <data-dir>/federation.json, verify all
+  #    SQIsign signatures, and broadcast to L1 (pass --dry-run to inspect first):
   ./target/release/scruple-mint \
     --network mainnet \
+    --data-dir /var/lib/scruple-mint/g1 \
     --rpc-url http://127.0.0.1:18332 \
     --rpc-cookie ~/.scruple/.cookie \
     broadcast-refill --in ./refill-combined.json

@@ -22,25 +22,26 @@ use scruple_cash_core::{
     format_address_bech32m, parse_bech32m_for_network, CheckStateRequest, CheckStateResponse,
     FederationInfo, FederationStatus, Hash32, MeltQuote, MeltRequest, MeltResponse, MeltState,
     MerkleRootResponse, MintQuote, MintQuoteRequest, MintQuoteState, Network, NullifierState,
-    SwapResponse, ADDR_VERSION_SQISIGN_L1, BEARER_LOCK_HASH,
+    SwapResponse, ADDR_VERSION_MULTISIG_SQISIGN_L1, ADDR_VERSION_SQISIGN_L1, BEARER_LOCK_HASH,
 };
 use scruple_mint_api::{
     assemble_federation_dir, build_peer_router, build_router, combine_governance_bundles_dir,
     combine_refill_offline, export_distributed_cold_refill_dir, finalize_and_broadcast_refill,
-    init_guardian_dir, load_federation_auto, serve_listener, sign_governance_action_dir,
-    sign_refill_offline, submit_governance_bundle_dir, ApiConfig, ApiState,
-    AssembleFederationParams, DistributedBftDriver, DistributedDepositReport,
+    init_guardian_dir, inspect_refill_input, load_federation_auto, serve_listener,
+    sign_governance_action_dir, sign_refill_offline, submit_governance_bundle_dir, ApiConfig,
+    ApiState, AssembleFederationParams, DistributedBftDriver, DistributedDepositReport,
     DistributedMeltReport, FinalizeCommitQcRequest, ForwardActionRequest, InitGuardianParams,
-    MeltSigRequest, PolicyOverrides, RateLimitConfig, TxObsRequest, ViewChangeResponse,
-    DEFAULT_CLOCK_MAX_LAG_SECS, DEFAULT_COLD_SIGN_MAX_SCAN_INDEX, FEDERATION_CONFIG_FILE,
-    LOCAL_GUARDIAN_KEY_FILE,
+    MeltSigRequest, PolicyOverrides, RateLimitConfig, RefillCheck, RefillOutputRole, TxObsRequest,
+    ViewChangeResponse, DEFAULT_CLOCK_MAX_LAG_SECS, DEFAULT_COLD_SIGN_MAX_SCAN_INDEX,
+    DEFAULT_MAX_REFILL_FEE_GRAINS, FEDERATION_CONFIG_FILE, LOCAL_GUARDIAN_KEY_FILE,
 };
 use scruple_mint_fed::{
     build_single_guardian_setup, generate_local_guardian_keys_from_seeds, BftAction,
     BftActionOutcome, BftLogEntry, BftProposal, CommitQc, DepositObservation, FedStorage,
     FederationConfig, FederationEngine, GovernanceActionKind, GovernanceActionSpec, GovernanceCert,
-    GuardianPublicBundle, LocalGuardianSecretFile, MeltPartialSig, MockScrupleL1Rpc, Output,
-    PreCommitQc, PreCommitRequest, PrepareQc, ScrupleL1Rpc, TestDigestStarkVerifier, VaultTier,
+    GuardianPublicBundle, LocalGuardianSecretFile, MeltPartialSig, MockScrupleL1Rpc,
+    MultisigDescriptor, Output, PartialTx, PreCommitQc, PreCommitRequest, PrepareQc, ScrupleL1Rpc,
+    TestDigestStarkVerifier, VaultTier,
 };
 
 struct LiveGuardianNode {
@@ -2147,20 +2148,184 @@ async fn mainnet_pilot_governance_policy_cap_and_cold_refill_end_to_end() {
 
     // Wrong cold seed MUST fail offline signing!
     let export_json = serde_json::to_string_pretty(&export).unwrap();
+    let fed_json_path = dirs[0].join(FEDERATION_CONFIG_FILE);
+    let real_fed_id = engines[0].federation_id();
+    fn check(path: &std::path::Path, max_fee_grains: Option<u64>) -> RefillCheck<'_> {
+        RefillCheck {
+            federation_json_path: path,
+            expected_federation_id: None,
+            max_fee_grains,
+        }
+    }
     assert!(sign_refill_offline(
         &export_json,
         &hex::encode([0xFF; 64]),
-        Some(&dirs[0].join(FEDERATION_CONFIG_FILE)),
+        &check(&fed_json_path, None),
         DEFAULT_COLD_SIGN_MAX_SCAN_INDEX,
     )
     .is_err());
 
-    // Guardian 1 signs offline WITH federation.json; Guardians 2 & 3 sign COMPLETELY air-gapped
-    // WITHOUT federation.json (relying on `export.input_derivation_indices`)!
+    // The signer MUST refuse refills that pay anyone but this federation, before touching the
+    // cold seed: a tampered export redirecting the Hot Pool output to an outside address, an
+    // inflated fee, a refill that never pays the Hot Pool, and an edited federation.json.
+    let attacker_addr = format_address_bech32m(
+        Network::Devnet,
+        ADDR_VERSION_MULTISIG_SQISIGN_L1,
+        &[0xAB; 32],
+    );
+    let (_, attacker_hash) = parse_bech32m_for_network(&attacker_addr, Network::Devnet).unwrap();
+    let (hot_ver, hot_hash) =
+        parse_bech32m_for_network(&export.target_hot_address, Network::Devnet).unwrap();
+    let tamper = |f: &dyn Fn(&mut PartialTx)| -> String {
+        let mut ptx = export.partial_tx.clone();
+        f(&mut ptx);
+        ptx.outputs.sort();
+        serde_json::to_string(&ptx).unwrap()
+    };
+    let redirected = tamper(&|ptx| {
+        for o in ptx.outputs.iter_mut() {
+            if o.addr_version == hot_ver && o.addr_hash == hot_hash {
+                o.addr_hash = attacker_hash;
+            }
+        }
+    });
+    let err = sign_refill_offline(
+        &redirected,
+        &cold_seeds_hex[0],
+        &check(&fed_json_path, None),
+        DEFAULT_COLD_SIGN_MAX_SCAN_INDEX,
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(err.contains(&attacker_addr), "unexpected error: {err}");
+    let extra_output = tamper(&|ptx| {
+        let hot = ptx
+            .outputs
+            .iter_mut()
+            .find(|o| o.addr_hash == hot_hash)
+            .unwrap();
+        hot.amount -= 10_000;
+        ptx.outputs.push(Output::new(
+            ADDR_VERSION_MULTISIG_SQISIGN_L1,
+            attacker_hash,
+            10_000,
+        ));
+    });
+    assert!(inspect_refill_input(&extra_output, &check(&fed_json_path, None)).is_err());
+    let burned = tamper(&|ptx| {
+        let hot = ptx
+            .outputs
+            .iter_mut()
+            .find(|o| o.addr_hash == hot_hash)
+            .unwrap();
+        hot.amount -= 100_000;
+    });
+    let err = inspect_refill_input(&burned, &check(&fed_json_path, Some(50_000)))
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("exceeds the limit"), "unexpected error: {err}");
+    assert!(inspect_refill_input(&burned, &check(&fed_json_path, Some(1_000_000))).is_ok());
+    let no_hot = tamper(&|ptx| ptx.outputs.retain(|o| o.addr_hash != hot_hash));
+    // A descriptor that no input spends (here the Hot Payout Pool's) must be refused, so it can
+    // never send the signer into the slow fallback derivation scan.
+    let hot_desc = MultisigDescriptor::new(
+        engines[0].config().threshold,
+        engines[0]
+            .config()
+            .guardians
+            .iter()
+            .map(|g| g.hot_master_pk)
+            .collect(),
+    )
+    .unwrap();
+    assert_eq!(hot_desc.addr_hash().unwrap(), hot_hash);
+    let extra_descriptor = tamper(&|ptx| ptx.multisig_descriptors.push(hot_desc.clone()));
+    let err = inspect_refill_input(&extra_descriptor, &check(&fed_json_path, None))
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("none of its inputs spend"),
+        "unexpected error: {err}"
+    );
+    assert!(inspect_refill_input(&no_hot, &check(&fed_json_path, Some(u64::MAX))).is_err());
+
+    // An edited federation.json whose guardian hot master key points elsewhere changes the
+    // federation id the operator is shown, so the redirect cannot hide behind the real id.
+    let ok = inspect_refill_input(&export_json, &check(&fed_json_path, None)).unwrap();
+    assert_eq!(ok.federation_id, hex::encode(engines[0].federation_id()));
+    assert_eq!(ok.inputs.len(), 2);
+    // The default fee limit is built into the binary, never read from federation.json.
+    assert_eq!(ok.max_fee_grains, DEFAULT_MAX_REFILL_FEE_GRAINS);
+    let mut raised: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&fed_json_path).unwrap()).unwrap();
+    raised["hot_signer_policy"]["max_rbf_fee_grains"] = serde_json::json!(u64::MAX);
+    let raised_path = dirs[0].join("federation-raised-fee.json");
+    std::fs::write(&raised_path, serde_json::to_string(&raised).unwrap()).unwrap();
+    assert!(inspect_refill_input(&burned, &check(&raised_path, Some(50_000))).is_err());
+    assert_eq!(
+        inspect_refill_input(&export_json, &check(&raised_path, None))
+            .unwrap()
+            .max_fee_grains,
+        DEFAULT_MAX_REFILL_FEE_GRAINS
+    );
+    assert!(ok.outputs.iter().any(
+        |o| o.role == RefillOutputRole::HotPayoutPool && o.address == export.target_hot_address
+    ));
+    let mut edited: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&fed_json_path).unwrap()).unwrap();
+    let guardians = edited["guardians"].as_array_mut().unwrap();
+    guardians[0]["hot_master_pk"] = guardians[0]["cold_master_pk"].clone();
+    let edited_path = dirs[0].join("federation-edited.json");
+    std::fs::write(&edited_path, serde_json::to_string(&edited).unwrap()).unwrap();
+    let edited_result = inspect_refill_input(&export_json, &check(&edited_path, None));
+    assert!(
+        !edited_result
+            .as_ref()
+            .is_ok_and(|ins| ins.federation_id == ok.federation_id),
+        "an edited federation.json must not reproduce the real federation id"
+    );
+    // A cold key batch without one key per guardian is refused.
+    let mut short_batch: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&fed_json_path).unwrap()).unwrap();
+    short_batch["cold_pubkey_batches"]["0"]
+        .as_array_mut()
+        .unwrap()
+        .pop();
+    let short_batch_path = dirs[0].join("federation-short-batch.json");
+    std::fs::write(
+        &short_batch_path,
+        serde_json::to_string(&short_batch).unwrap(),
+    )
+    .unwrap();
+    let err = inspect_refill_input(&export_json, &check(&short_batch_path, None))
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("one per guardian"), "unexpected error: {err}");
+
+    // With the federation id pinned (as `sign-refill --yes` requires), the edited file is a hard
+    // refusal rather than something an operator has to spot, and the real file still passes.
+    let pinned = |path| RefillCheck {
+        expected_federation_id: Some(real_fed_id),
+        ..check(path, None)
+    };
+    let err = inspect_refill_input(&export_json, &pinned(&edited_path))
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("not the expected"), "unexpected error: {err}");
+    assert!(sign_refill_offline(
+        &export_json,
+        &cold_seeds_hex[0],
+        &pinned(&edited_path),
+        DEFAULT_COLD_SIGN_MAX_SCAN_INDEX,
+    )
+    .is_err());
+    assert!(inspect_refill_input(&export_json, &pinned(&fed_json_path)).is_ok());
+
+    // Guardians 1, 2 and 3 each sign offline, checking the refill against federation.json.
     let s1 = sign_refill_offline(
         &export_json,
         &cold_seeds_hex[0],
-        Some(&dirs[0].join(FEDERATION_CONFIG_FILE)),
+        &check(&fed_json_path, None),
         DEFAULT_COLD_SIGN_MAX_SCAN_INDEX,
     )
     .unwrap();
@@ -2170,7 +2335,7 @@ async fn mainnet_pilot_governance_policy_cap_and_cold_refill_end_to_end() {
     let s2 = sign_refill_offline(
         &export_json,
         &cold_seeds_hex[1],
-        None,
+        &check(&fed_json_path, None),
         DEFAULT_COLD_SIGN_MAX_SCAN_INDEX,
     )
     .unwrap();
@@ -2179,7 +2344,7 @@ async fn mainnet_pilot_governance_policy_cap_and_cold_refill_end_to_end() {
     let s3 = sign_refill_offline(
         &export_json,
         &cold_seeds_hex[2],
-        None,
+        &check(&fed_json_path, None),
         DEFAULT_COLD_SIGN_MAX_SCAN_INDEX,
     )
     .unwrap();
@@ -2193,6 +2358,7 @@ async fn mainnet_pilot_governance_policy_cap_and_cold_refill_end_to_end() {
     assert!(!partial_2.ready_to_finalize);
     assert!(finalize_and_broadcast_refill(
         &serde_json::to_string(&partial_2.partial_tx).unwrap(),
+        &check(&fed_json_path, None),
         Some(&rpc)
     )
     .is_err());
@@ -2203,7 +2369,16 @@ async fn mainnet_pilot_governance_policy_cap_and_cold_refill_end_to_end() {
     assert_eq!(combined.merged_signatures, 6);
     let combined_json = serde_json::to_string(&combined.partial_tx).unwrap();
 
-    let bcast = finalize_and_broadcast_refill(&combined_json, Some(&rpc)).unwrap();
+    // broadcast-refill re-checks destinations against federation.json too.
+    assert!(finalize_and_broadcast_refill(
+        &combined_json,
+        &check(&dirs[0].join("missing-federation.json"), None),
+        Some(&rpc)
+    )
+    .is_err());
+    let bcast =
+        finalize_and_broadcast_refill(&combined_json, &check(&fed_json_path, None), Some(&rpc))
+            .unwrap();
     assert!(bcast.broadcast);
     assert_eq!(bcast.txid, combined.txid);
     assert!(bcast.raw_tx_bytes > 0);

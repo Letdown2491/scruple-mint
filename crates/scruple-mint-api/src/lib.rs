@@ -38,10 +38,11 @@ pub use error::{codes as error_codes, ApiError, ApiJson, ApiPath, ErrorBody};
 pub use home::{render_home_page, DEFAULT_EXPLORER_BASE_URL};
 pub use ops::{
     combine_governance_bundles_dir, combine_refill_offline, decode_cold_seed_hex,
-    export_distributed_cold_refill_dir, finalize_and_broadcast_refill, parse_refill_input,
-    sign_governance_action_dir, sign_refill_offline, submit_governance_bundle_dir,
-    RefillBroadcastOutput, RefillCombineOutput, RefillSigProgress, RefillSignOutput,
-    DEFAULT_COLD_SIGN_MAX_SCAN_INDEX,
+    export_distributed_cold_refill_dir, finalize_and_broadcast_refill, inspect_refill,
+    inspect_refill_input, parse_refill_input, sign_governance_action_dir, sign_refill_offline,
+    submit_governance_bundle_dir, RefillBroadcastOutput, RefillCheck, RefillCombineOutput,
+    RefillInputSummary, RefillInspection, RefillOutputRole, RefillOutputSummary, RefillSigProgress,
+    RefillSignOutput, DEFAULT_COLD_SIGN_MAX_SCAN_INDEX, DEFAULT_MAX_REFILL_FEE_GRAINS,
 };
 pub use peer_router::{
     build_peer_router, ClockSampleQuery, LogQuery, PeerOkResponse, DEFAULT_PEER_MAX_BODY_BYTES,
