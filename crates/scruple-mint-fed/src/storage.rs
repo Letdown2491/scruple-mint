@@ -39,6 +39,11 @@ pub const FED_DEPOSITS_TABLE: TableDefinition<&str, &[u8]> =
 /// `O(active)` without decoding historical quotes.
 pub const UNPAID_DEPOSIT_EXPIRY_TABLE: TableDefinition<(u64, &str), ()> =
     TableDefinition::new("UNPAID_DEPOSIT_EXPIRY_TABLE");
+/// Secondary index of `Paid` (confirmed on L1, not yet issued) deposit quotes:
+/// `quote_id -> credited_grains`. Maintained by `write_deposit_in_wtx` so the total deposit cap
+/// never has to scan all deposit history.
+pub const PAID_UNISSUED_DEPOSITS_TABLE: TableDefinition<&str, u64> =
+    TableDefinition::new("PAID_UNISSUED_DEPOSITS_TABLE");
 pub const MERKLE_TREES_TABLE: TableDefinition<(u32, u8, u32), [u8; 32]> =
     TableDefinition::new("MERKLE_TREES_TABLE");
 pub const MERKLE_TREE_META_TABLE: TableDefinition<u32, &[u8]> =
@@ -78,6 +83,7 @@ pub const USED_GOV_CERTS_TABLE: TableDefinition<&[u8; 32], u64> =
 
 const META_KEY_STATE: &str = "federation_state";
 const META_KEY_UNPAID_EXPIRY_IDX_V1: &str = "unpaid_expiry_idx_v1";
+const META_KEY_PAID_UNISSUED_IDX_V1: &str = "paid_unissued_idx_v1";
 const VAULT_KEY_HOT_SIGNER: &str = "signer:hot";
 const BFT_LOCK_KEY: &str = "lock";
 const IDEMPOTENCY_PTR_PREFIX: &[u8] = b"ptr:";
@@ -597,8 +603,14 @@ struct DepositExpiryProbe {
 struct DepositObligationProbe {
     state: MintQuoteState,
     requested_amount_grains: u64,
-    credited_grains: u64,
     expiry_unix: u64,
+}
+
+#[derive(Deserialize)]
+struct DepositPaidProbe {
+    quote_id: String,
+    state: MintQuoteState,
+    credited_grains: u64,
 }
 
 #[derive(Deserialize)]
@@ -712,6 +724,7 @@ impl FedStorage {
             wtx.open_table(EPOCHS_TABLE).db_err()?;
             wtx.open_table(FED_DEPOSITS_TABLE).db_err()?;
             wtx.open_table(UNPAID_DEPOSIT_EXPIRY_TABLE).db_err()?;
+            wtx.open_table(PAID_UNISSUED_DEPOSITS_TABLE).db_err()?;
             wtx.open_table(MERKLE_TREES_TABLE).db_err()?;
             wtx.open_table(MERKLE_TREE_META_TABLE).db_err()?;
             wtx.open_table(SPENT_NULLIFIERS_TABLE).db_err()?;
@@ -762,6 +775,37 @@ impl FedStorage {
                 wtx.open_table(FED_META_TABLE)
                     .db_err()?
                     .insert(META_KEY_UNPAID_EXPIRY_IDX_V1, b"1".as_slice())
+                    .db_err()?;
+            }
+
+            // One-time backfill of the paid-unissued deposit index for existing databases.
+            let needs_paid_backfill = wtx
+                .open_table(FED_META_TABLE)
+                .db_err()?
+                .get(META_KEY_PAID_UNISSUED_IDX_V1)
+                .db_err()?
+                .is_none();
+            if needs_paid_backfill {
+                let paid: Vec<(String, u64)> = {
+                    let tbl = wtx.open_table(FED_DEPOSITS_TABLE).db_err()?;
+                    let mut out = Vec::new();
+                    for item in tbl.iter().db_err()? {
+                        let (_, val) = item.db_err()?;
+                        let q: DepositPaidProbe = decode_json(val.value(), "deposit quote")?;
+                        if q.state == MintQuoteState::Paid {
+                            out.push((q.quote_id, q.credited_grains));
+                        }
+                    }
+                    out
+                };
+                let mut idx = wtx.open_table(PAID_UNISSUED_DEPOSITS_TABLE).db_err()?;
+                for (qid, credited) in &paid {
+                    idx.insert(qid.as_str(), *credited).db_err()?;
+                }
+                drop(idx);
+                wtx.open_table(FED_META_TABLE)
+                    .db_err()?
+                    .insert(META_KEY_PAID_UNISSUED_IDX_V1, b"1".as_slice())
                     .db_err()?;
             }
         }
@@ -1647,6 +1691,14 @@ impl FedStorage {
             idx.remove((quote.expiry_unix, quote.quote_id.as_str()))
                 .db_err()?;
         }
+        let mut paid_idx = wtx.open_table(PAID_UNISSUED_DEPOSITS_TABLE).db_err()?;
+        if quote.state == MintQuoteState::Paid {
+            paid_idx
+                .insert(quote.quote_id.as_str(), quote.credited_grains)
+                .db_err()?;
+        } else {
+            paid_idx.remove(quote.quote_id.as_str()).db_err()?;
+        }
         Ok(())
     }
 
@@ -1723,30 +1775,43 @@ impl FedStorage {
         self.count_expiry_index_from(UNPAID_DEPOSIT_EXPIRY_TABLE, now_unix)
     }
 
-    /// Sum `(paid_unissued_grains, open_unpaid_grains)` across `FED_DEPOSITS_TABLE` at `now_unix`
-    /// for enforcing `max_total_deposits_grains` deterministically in BFT validation:
+    /// Sum `(paid_unissued_grains, open_unpaid_grains)` at `now_unix` for enforcing
+    /// `max_total_deposits_grains` deterministically in BFT validation:
     /// - `paid_unissued_grains`: `credited_grains` of quotes in `MintQuoteState::Paid` (confirmed on
-    ///   L1, awaiting `/v1/mint/xsl` issuance).
+    ///   L1, awaiting `/v1/mint/xsl` issuance), read from `PAID_UNISSUED_DEPOSITS_TABLE`.
     /// - `open_unpaid_grains`: `requested_amount_grains` of quotes in `Unpaid | SeenMempool` whose
-    ///   `expiry_unix >= now_unix` (not yet expired under consensus time).
+    ///   `expiry_unix >= now_unix`, read through `UNPAID_DEPOSIT_EXPIRY_TABLE`.
+    ///
+    /// Cost is `O(paid_unissued + open_unpaid)` rather than a scan of all deposit history.
     pub fn sum_pending_deposit_obligations(&self, now_unix: u64) -> FedResult<(u64, u64)> {
         let rtx = self.db.begin_read().db_err()?;
-        let tbl = rtx.open_table(FED_DEPOSITS_TABLE).db_err()?;
         let mut paid_unissued = 0u64;
+        for item in rtx
+            .open_table(PAID_UNISSUED_DEPOSITS_TABLE)
+            .db_err()?
+            .iter()
+            .db_err()?
+        {
+            let (_, credited) = item.db_err()?;
+            paid_unissued = paid_unissued.saturating_add(credited.value());
+        }
+        let deposits = rtx.open_table(FED_DEPOSITS_TABLE).db_err()?;
+        let idx = rtx.open_table(UNPAID_DEPOSIT_EXPIRY_TABLE).db_err()?;
         let mut open_unpaid = 0u64;
-        for item in tbl.iter().db_err()? {
-            let (_, val) = item.db_err()?;
-            let probe: DepositObligationProbe = decode_json(val.value(), "deposit quote")?;
-            match probe.state {
-                MintQuoteState::Paid => {
-                    paid_unissued = paid_unissued.saturating_add(probe.credited_grains);
-                }
+        for item in idx.range((now_unix, "")..).db_err()? {
+            let (key, _) = item.db_err()?;
+            let (_, quote_id) = key.value();
+            let Some(raw) = deposits.get(quote_id).db_err()? else {
+                continue;
+            };
+            let probe: DepositObligationProbe = decode_json(raw.value(), "deposit quote")?;
+            // Re-check state and expiry so a stale index entry can never inflate the total.
+            if matches!(
+                probe.state,
                 MintQuoteState::Unpaid | MintQuoteState::SeenMempool
-                    if probe.expiry_unix >= now_unix =>
-                {
-                    open_unpaid = open_unpaid.saturating_add(probe.requested_amount_grains);
-                }
-                _ => {}
+            ) && probe.expiry_unix >= now_unix
+            {
+                open_unpaid = open_unpaid.saturating_add(probe.requested_amount_grains);
             }
         }
         Ok((paid_unissued, open_unpaid))
@@ -2389,6 +2454,112 @@ impl FedStorage {
 mod tests {
     use super::*;
     use scruple_cash_core::{verify_merkle_path, IncrementalMerkleTree};
+
+    fn test_deposit(i: u32, state: MintQuoteState, expiry_unix: u64) -> StoredDepositQuote {
+        StoredDepositQuote {
+            quote_id: format!("mq_{i:04}"),
+            tier: VaultTier::HotPayoutPool,
+            derivation_index: i,
+            address: format!("addr_{i}"),
+            addr_hash: [i as u8; 32],
+            requested_amount_grains: 10_000 + u64::from(i) * 7,
+            credited_grains: 20_000 + u64::from(i) * 13,
+            confirmations: 0,
+            required_confirmations: 6,
+            state,
+            created_unix: 1_000,
+            expiry_unix,
+            monitor_until_unix: expiry_unix + 2_592_000,
+            l1_txid: None,
+            used_fast_confirmations: false,
+            fast_reorg_absorbed: false,
+            issued_request_hash: None,
+            issued_response: None,
+            guardian_sigs: Vec::new(),
+            credited_l1_txids: Vec::new(),
+            additional_quote_ids: Vec::new(),
+        }
+    }
+
+    /// Reference implementation: the full-table scan the indexed sum replaced.
+    fn brute_force_obligations(store: &FedStorage, now_unix: u64) -> (u64, u64) {
+        let mut paid = 0u64;
+        let mut open = 0u64;
+        for q in store.list_all_deposits().unwrap() {
+            match q.state {
+                MintQuoteState::Paid => paid += q.credited_grains,
+                MintQuoteState::Unpaid | MintQuoteState::SeenMempool
+                    if q.expiry_unix >= now_unix =>
+                {
+                    open += q.requested_amount_grains
+                }
+                _ => {}
+            }
+        }
+        (paid, open)
+    }
+
+    #[test]
+    fn pending_deposit_obligations_match_full_scan_and_backfill_on_upgrade() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("federation.redb");
+        let now = 5_000u64;
+        {
+            let store = FedStorage::open(&path).unwrap();
+            let states = [
+                MintQuoteState::Unpaid,
+                MintQuoteState::SeenMempool,
+                MintQuoteState::Paid,
+                MintQuoteState::Issued,
+                MintQuoteState::Expired,
+                MintQuoteState::DoubleSpendDetected,
+            ];
+            let wtx = store.begin_write().unwrap();
+            for i in 0..36u32 {
+                let expiry = if i % 2 == 0 { now + 100 } else { now - 100 };
+                let q = test_deposit(i, states[i as usize % states.len()], expiry);
+                FedStorage::write_deposit_in_wtx(&wtx, &q).unwrap();
+            }
+            // Lifecycle transitions must keep the index in step: Unpaid -> Paid -> Issued, and
+            // Paid -> credited amount growing on a top-up.
+            let mut q = test_deposit(100, MintQuoteState::Unpaid, now + 100);
+            FedStorage::write_deposit_in_wtx(&wtx, &q).unwrap();
+            q.state = MintQuoteState::Paid;
+            FedStorage::write_deposit_in_wtx(&wtx, &q).unwrap();
+            q.state = MintQuoteState::Issued;
+            FedStorage::write_deposit_in_wtx(&wtx, &q).unwrap();
+            let mut topped = test_deposit(101, MintQuoteState::Paid, now + 100);
+            FedStorage::write_deposit_in_wtx(&wtx, &topped).unwrap();
+            topped.credited_grains += 55_555;
+            FedStorage::write_deposit_in_wtx(&wtx, &topped).unwrap();
+            wtx.commit().unwrap();
+
+            let expected = brute_force_obligations(&store, now);
+            assert!(expected.0 > 0 && expected.1 > 0);
+            assert_eq!(
+                store.sum_pending_deposit_obligations(now).unwrap(),
+                expected
+            );
+            assert_eq!(
+                store.sum_pending_deposit_obligations(now + 1_000).unwrap(),
+                brute_force_obligations(&store, now + 1_000)
+            );
+
+            // Simulate a database written before the index existed.
+            let wtx = store.begin_write().unwrap();
+            wtx.delete_table(PAID_UNISSUED_DEPOSITS_TABLE).unwrap();
+            wtx.open_table(FED_META_TABLE)
+                .unwrap()
+                .remove(META_KEY_PAID_UNISSUED_IDX_V1)
+                .unwrap();
+            wtx.commit().unwrap();
+        }
+        let store = FedStorage::open(&path).unwrap();
+        assert_eq!(
+            store.sum_pending_deposit_obligations(now).unwrap(),
+            brute_force_obligations(&store, now)
+        );
+    }
 
     #[test]
     fn redb_sparse_merkle_matches_core_incremental_tree_bit_for_bit() {
