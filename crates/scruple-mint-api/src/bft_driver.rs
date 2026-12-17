@@ -3398,10 +3398,16 @@ where
                     let Some(interval_secs) = melt_batch_interval_secs else {
                         continue;
                     };
-                    let has_due = self
+                    let has_due = match self
                         .run_blocking(move |eng| eng.has_due_melt_work(interval_secs))
                         .await
-                        .unwrap_or(false);
+                    {
+                        Ok(due) => due,
+                        Err(e) => {
+                            eprintln!("[scruple-mint] distributed melt readiness check error: {e}");
+                            false
+                        }
+                    };
                     if has_due {
                         match self.tick_distributed_melts().await {
                             Ok(rep) => {

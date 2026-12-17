@@ -2609,5 +2609,97 @@ async fn distributed_l1_sync_dispatches_immediate_and_due_batched_melts() {
         "immediate melt must be proposed before idle AdvanceClock"
     );
 
+    // 3. Anti-zombie recovery solely through `tick_distributed_l1_sync_leader_with_melts`:
+    //    Broadcast the Immediate batch, evict it from L1 mempool, advance past `melt_timeout_secs`,
+    //    verify timeout -> `Invalidating`, evict the sweep tx to simulate a transient broadcast
+    //    failure with no other melts queued, verify `has_due_melt_work` re-triggers sweep
+    //    submission and then clears once on L1, and confirm `RefundMeltBatch`.
+    let leader_idx = current_leader_idx(&nodes).await;
+    let imm_bcast = nodes[leader_idx]
+        .driver
+        .tick_distributed_l1_sync_leader_with_melts(DEFAULT_CLOCK_MAX_LAG_SECS, Some(3600))
+        .await;
+    assert_eq!(imm_bcast.melts_broadcast, 1);
+
+    let active_batches = nodes[0].engine.list_active_melt_batches().unwrap();
+    assert_eq!(active_batches.len(), 1);
+    assert!(rpc.evict_from_mempool(&active_batches[0].l1_txid));
+
+    let future_ts = nodes[0].engine.info().unwrap().epoch_timestamp + 90_000;
+    for node in &nodes {
+        node.engine
+            .set_consensus_timestamp_for_test(future_ts)
+            .unwrap();
+    }
+
+    let leader_idx = current_leader_idx(&nodes).await;
+    assert!(
+        nodes[leader_idx].engine.has_due_melt_work(3600).unwrap(),
+        "timed-out Broadcast batch must trigger has_due_melt_work"
+    );
+    let _ = nodes[leader_idx]
+        .driver
+        .tick_distributed_l1_sync_leader_with_melts(DEFAULT_CLOCK_MAX_LAG_SECS, Some(3600))
+        .await;
+
+    for n in &nodes {
+        let _ = n.driver.sync_from_peers().await;
+    }
+    let inv_batches = nodes[0].engine.list_active_melt_batches().unwrap();
+    assert_eq!(inv_batches.len(), 1);
+    assert_eq!(
+        inv_batches[0].state,
+        scruple_mint_fed::MeltBatchState::Invalidating
+    );
+    let inv_txid = inv_batches[0]
+        .invalidation_txid
+        .expect("Invalidating batch must record invalidation_txid");
+    assert!(
+        rpc.get_tx(&inv_txid).unwrap().is_some(),
+        "anti-zombie sweep tx must be submitted to L1 mempool"
+    );
+    // Once the sweep tx is already on L1, `has_due_melt_work` must NOT spin on it.
+    let leader_idx = current_leader_idx(&nodes).await;
+    assert!(
+        !nodes[leader_idx].engine.has_due_melt_work(3600).unwrap(),
+        "already-broadcast Invalidating sweep must not keep triggering tick_distributed_melts"
+    );
+
+    // Simulate a missed/dropped sweep submission: evict sweep tx from L1 with ZERO other melts queued.
+    assert!(rpc.evict_from_mempool(&inv_txid));
+    assert!(rpc.get_tx(&inv_txid).unwrap().is_none());
+    let leader_idx = current_leader_idx(&nodes).await;
+    assert!(
+        nodes[leader_idx].engine.has_due_melt_work(3600).unwrap(),
+        "Invalidating batch whose sweep tx is missing from L1 must trigger has_due_melt_work"
+    );
+    let _ = nodes[leader_idx]
+        .driver
+        .tick_distributed_l1_sync_leader_with_melts(DEFAULT_CLOCK_MAX_LAG_SECS, Some(3600))
+        .await;
+    assert!(
+        rpc.get_tx(&inv_txid).unwrap().is_some(),
+        "leader l1_sync pass must re-submit missing Invalidating anti-zombie sweep tx"
+    );
+
+    // Mine the sweep tx and verify `RefundMeltBatch` commits through `l1_sync`.
+    rpc.mine_mempool_block();
+    rpc.mine_empty_blocks(2);
+    for n in &nodes {
+        let _ = n.engine.sync_vault_utxos_from_l1();
+    }
+    let leader_idx = current_leader_idx(&nodes).await;
+    let _ = nodes[leader_idx]
+        .driver
+        .tick_distributed_l1_sync_leader_with_melts(DEFAULT_CLOCK_MAX_LAG_SECS, Some(3600))
+        .await;
+    for n in &nodes {
+        let _ = n.driver.sync_from_peers().await;
+    }
+    let q_imm_after = client
+        .get_melt_quote(&nodes[0].public_url, &imm_quote.quote_id)
+        .await;
+    assert_eq!(q_imm_after.state, MeltState::Refunded);
+
     shutdown_cluster(&nodes);
 }
