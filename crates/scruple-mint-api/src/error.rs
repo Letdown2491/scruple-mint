@@ -28,6 +28,7 @@ pub mod codes {
     pub const LOCK_VERIFICATION_FAILED: u32 = 1004;
     pub const QUOTE_EXPIRED: u32 = 1005;
     pub const INVALID_ANCHOR_ROOT: u32 = 1006;
+    pub const MINT_AUTH_FAILED: u32 = 1007;
 
     pub const PAYMENT_REQUIRED: u32 = 2001;
 
@@ -125,6 +126,9 @@ impl From<FedError> for ApiError {
             }
             FedError::LockVerificationFailed(_) => {
                 Self::bad_request(codes::LOCK_VERIFICATION_FAILED, detail)
+            }
+            FedError::MintAuthFailed(_) => {
+                Self::new(StatusCode::UNAUTHORIZED, codes::MINT_AUTH_FAILED, detail)
             }
             FedError::InvalidAnchorRoot(_) => Self::bad_request(codes::INVALID_ANCHOR_ROOT, detail),
             FedError::QuoteExpired => Self::bad_request(codes::QUOTE_EXPIRED, detail),

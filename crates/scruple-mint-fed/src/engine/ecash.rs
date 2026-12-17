@@ -5,23 +5,25 @@ use std::collections::BTreeSet;
 
 use base64::engine::general_purpose::STANDARD as BASE64_STD;
 use base64::Engine;
+use rand::rngs::OsRng;
+use rand::RngCore;
 
 use scruple_cash_core::{
-    blake3_domain, compute_melt_bind_digest_with_refund, compute_mint_quote_attestation_digest,
+    blake3_domain, compute_melt_bind_digest_with_refund, compute_mint_quote_attestation_digest_for,
     compute_spend_digest, compute_swap_bind_digest, parse_bech32m_for_network,
-    validate_and_compute_mint_commitments, validate_non_negative_amount,
-    validate_recovery_hint_ciphertext, FederationStatus, FeePolicy, GuardianSignature, Hash32,
-    LockAuthorization, MeltQuote, MeltQuoteRequest, MeltRequest, MeltResponse, MeltState,
-    MintLimits, MintQuote, MintQuoteRequest, MintQuoteState, MintRequest, MintResponse,
-    NullifierState, RecoveryHintEnvelope, SwapRequest, SwapResponse, TreeState, BEARER_LOCK_HASH,
-    DUST_FLOOR, MAX_SWAP_INPUTS, MAX_SWAP_OUTPUTS, MIN_SWAP_INPUTS,
+    validate_and_compute_mint_commitments, validate_non_negative_amount, validate_public_key_curve,
+    validate_recovery_hint_ciphertext, verify_mint_claim_signature, FederationStatus, FeePolicy,
+    GuardianSignature, Hash32, LockAuthorization, MeltQuote, MeltQuoteRequest, MeltRequest,
+    MeltResponse, MeltState, MintLimits, MintQuote, MintQuoteRequest, MintQuoteState, MintRequest,
+    MintResponse, NullifierState, RecoveryHintEnvelope, SwapRequest, SwapResponse, TreeState,
+    BEARER_LOCK_HASH, DUST_FLOOR, MAX_SWAP_INPUTS, MAX_SWAP_OUTPUTS, MIN_SWAP_INPUTS,
 };
 
 use crate::bft::{StarkVerifier, SwapMeltStatement};
 use crate::error::{FedError, FedResult};
 use crate::rpc_client::ScrupleL1Rpc;
 use crate::storage::{
-    FedStorage, IdempotencyMatchKind, StoredEpochHeader, StoredFederationState,
+    FedStorage, IdempotencyMatchKind, StoredDepositQuote, StoredEpochHeader, StoredFederationState,
     StoredMeltIdempotency, StoredMeltRecord, StoredSwapIdempotency,
 };
 use crate::vault::VaultTier;
@@ -38,18 +40,20 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
 
     /// `POST /v1/mint/quote/xsl`
     pub fn create_mint_quote(&self, req: MintQuoteRequest) -> FedResult<MintQuote> {
+        validate_public_key_curve(&req.claim_pubkey)?;
         let mut guard = self.inner.lock().unwrap();
         let mut state = self.load_state()?;
         let slot =
             self.prepare_new_mint_quote_slot(&mut guard, &mut state, req.amount_grains, true)?;
         let (required_confirmations, used_fast) =
             self.required_confirmations_for_new_quote(&state, req.amount_grains);
-        let mq_digest = compute_mint_quote_attestation_digest(
+        let mq_digest = compute_mint_quote_attestation_digest_for(
             &self.federation_id,
             &slot.quote_id,
             &slot.address,
             req.amount_grains,
             slot.expiry_unix,
+            Some(&req.claim_pubkey),
         );
         let guardian_sigs = self.sign_quorum_or_local(&mq_digest)?;
         let stored = Self::new_stored_deposit_quote(
@@ -64,6 +68,7 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
             slot.created_unix,
             slot.expiry_unix,
             slot.monitor_until_unix,
+            Some(req.claim_pubkey),
             guardian_sigs,
         );
 
@@ -90,7 +95,7 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
         let _guard = self.inner.lock().unwrap();
         let req_hash = hash_mint_request(&req);
         let mut state = self.load_state()?;
-        let commitments = match self.validate_mint_request(&state, &req, req_hash)? {
+        let commitments = match self.validate_mint_request(&state, &req, req_hash, false)? {
             MintCheck::AlreadyIssued(resp) => return Ok(resp),
             MintCheck::Ready(c) => c,
         };
@@ -131,6 +136,22 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
             return Ok(None);
         }
         let req_hash = hash_mint_request(req);
+        if quote.claim_pubkey.is_none() {
+            // Pre-upgrade legacy quote that was ALREADY issued before owner-binding:
+            // only return the cached response if the caller supplies the exact 256-bit
+            // `note_id`/output preimage hash that originally issued it; otherwise fail closed
+            // with 401 so probes cannot enumerate outputs.
+            if quote.issued_request_hash == Some(req_hash) {
+                if let Some(resp) = quote.issued_response {
+                    return Ok(Some(resp));
+                }
+            }
+            return Err(FedError::MintAuthFailed(format!(
+                "mint quote {} is a pre-upgrade legacy quote without a bound claim_pubkey",
+                req.quote_id
+            )));
+        }
+        verify_mint_claim_auth(&self.federation_id, &quote, req, false)?;
         if quote.issued_request_hash == Some(req_hash) {
             if let Some(resp) = quote.issued_response {
                 return Ok(Some(resp));
@@ -243,7 +264,7 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
     /// BFT leader or acquiring `commit_lock`.
     pub fn pre_validate_mint(&self, req: &MintRequest) -> FedResult<()> {
         let state = self.load_state()?;
-        let _ = self.validate_mint_request(&state, req, hash_mint_request(req))?;
+        let _ = self.validate_mint_request(&state, req, hash_mint_request(req), false)?;
         Ok(())
     }
 
@@ -550,16 +571,23 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
                 derived.address
             )));
         }
-        let seq = state.next_quote_seq;
         if advance_counters {
-            state.next_quote_seq += 1;
+            state.next_quote_seq = state.next_quote_seq.saturating_add(1);
         }
+        let quote_id = loop {
+            let mut quote_id_bytes = [0u8; 16];
+            OsRng.fill_bytes(&mut quote_id_bytes);
+            let candidate = format!("mq_{}", hex::encode(quote_id_bytes));
+            if self.storage.load_deposit(&candidate)?.is_none() {
+                break candidate;
+            }
+        };
         let created_unix = state.epoch_timestamp;
         let expiry_unix = created_unix.saturating_add(self.config.mint_quote_ttl_secs);
         let monitor_until_unix =
             expiry_unix.saturating_add(self.config.l1_policy.late_deposit_monitor_secs);
         Ok(NewMintQuoteSlot {
-            quote_id: format!("mq_{seq:016x}"),
+            quote_id,
             tier,
             derivation_index,
             address: derived.address,
@@ -655,15 +683,31 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
         state: &StoredFederationState,
         req: &MintRequest,
         req_hash: Hash32,
+        allow_legacy_replay: bool,
     ) -> FedResult<MintCheck> {
         let quote = self
             .storage
             .load_deposit(&req.quote_id)?
             .ok_or_else(|| FedError::NotFound(format!("mint quote {}", req.quote_id)))?;
         if quote.state == MintQuoteState::Issued {
-            if quote.issued_request_hash == Some(req_hash) {
-                if let Some(resp) = quote.issued_response {
-                    return Ok(MintCheck::AlreadyIssued(resp));
+            if quote.claim_pubkey.is_none() {
+                if quote.issued_request_hash == Some(req_hash) {
+                    if let Some(resp) = quote.issued_response {
+                        return Ok(MintCheck::AlreadyIssued(resp));
+                    }
+                }
+                if !allow_legacy_replay {
+                    return Err(FedError::MintAuthFailed(format!(
+                        "mint quote {} is a pre-upgrade legacy quote without a bound claim_pubkey",
+                        req.quote_id
+                    )));
+                }
+            } else {
+                verify_mint_claim_auth(&self.federation_id, &quote, req, allow_legacy_replay)?;
+                if quote.issued_request_hash == Some(req_hash) {
+                    if let Some(resp) = quote.issued_response {
+                        return Ok(MintCheck::AlreadyIssued(resp));
+                    }
                 }
             }
             return Err(FedError::Conflict(format!(
@@ -674,6 +718,7 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
         if quote.state != MintQuoteState::Paid {
             return Err(FedError::QuoteNotPaid(quote.state));
         }
+        verify_mint_claim_auth(&self.federation_id, &quote, req, allow_legacy_replay)?;
         if req.tree_id != state.active_tree_id {
             return Err(FedError::InvalidRequest(format!(
                 "mint tree_id {} != active_tree_id {}",
@@ -1360,6 +1405,44 @@ fn encode_spend_common(
     }
     buf.extend_from_slice(&fee.to_le_bytes());
     buf.extend_from_slice(bind_digest);
+}
+
+pub(super) fn verify_mint_claim_auth(
+    fed_id: &Hash32,
+    quote: &StoredDepositQuote,
+    req: &MintRequest,
+    allow_legacy_replay: bool,
+) -> FedResult<()> {
+    let Some(claim_pk) = quote.claim_pubkey else {
+        if allow_legacy_replay {
+            return Ok(());
+        }
+        return Err(FedError::MintAuthFailed(format!(
+            "mint quote {} is a pre-upgrade legacy quote without a bound claim_pubkey and cannot be minted; contact federation operators for migration/recovery",
+            req.quote_id
+        )));
+    };
+    let sig = req.claim_sig.as_ref().ok_or_else(|| {
+        FedError::MintAuthFailed(format!(
+            "missing SQIsign claim_sig for mint quote {}",
+            req.quote_id
+        ))
+    })?;
+    verify_mint_claim_signature(
+        &claim_pk,
+        fed_id,
+        &req.quote_id,
+        req.tree_id,
+        quote.credited_grains,
+        &req.outputs,
+        sig,
+    )
+    .map_err(|e| {
+        FedError::MintAuthFailed(format!(
+            "invalid SQIsign claim_sig for mint quote {}: {e}",
+            req.quote_id
+        ))
+    })
 }
 
 pub(super) fn hash_mint_request(req: &MintRequest) -> Hash32 {

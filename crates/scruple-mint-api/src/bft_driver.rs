@@ -518,7 +518,7 @@ struct LocalViewState {
 }
 
 enum ForwardResult {
-    Outcome(BftActionOutcome),
+    Outcome(Box<BftActionOutcome>),
     RemoteRejected(FedError),
     LeaderUnavailable(String),
 }
@@ -1423,7 +1423,7 @@ where
                 {
                     ForwardResult::Outcome(outcome) => {
                         let _ = self.sync_from_peers().await;
-                        return Ok(outcome);
+                        return Ok(*outcome);
                     }
                     ForwardResult::RemoteRejected(err) => return Err(err),
                     ForwardResult::LeaderUnavailable(reason) => {
@@ -1558,10 +1558,22 @@ where
 
     async fn refresh_leader_action(&self, action: &BftAction) -> FedResult<BftAction> {
         match action {
-            BftAction::CreateMintQuote { amount_grains, .. } => {
+            BftAction::CreateMintQuote {
+                amount_grains,
+                claim_pubkey,
+                ..
+            } => {
                 let amt = *amount_grains;
+                let pk = claim_pubkey.ok_or_else(|| {
+                    FedError::InvalidRequest(
+                        "CreateMintQuote requires a valid SQIsign claim_pubkey".into(),
+                    )
+                })?;
                 self.run_blocking(move |eng| {
-                    eng.build_create_mint_quote_action(&MintQuoteRequest { amount_grains: amt })
+                    eng.build_create_mint_quote_action(&MintQuoteRequest {
+                        amount_grains: amt,
+                        claim_pubkey: pk,
+                    })
                 })
                 .await
             }
@@ -1630,7 +1642,7 @@ where
         let status = resp.status();
         if status.is_success() {
             match read_bounded_json::<BftActionOutcome>(resp, DEFAULT_PEER_MAX_BODY_BYTES).await {
-                Ok(outcome) => ForwardResult::Outcome(outcome),
+                Ok(outcome) => ForwardResult::Outcome(Box::new(outcome)),
                 Err(e) => ForwardResult::LeaderUnavailable(format!("decode forward outcome: {e}")),
             }
         } else if status.as_u16() == 502 || status.as_u16() == 504 {
@@ -3460,6 +3472,7 @@ fn map_error_body_to_fed_error(body: ErrorBody) -> FedError {
         codes::NULLIFIER_PENDING => FedError::NullifierPending,
         codes::STARK_VERIFICATION_FAILED => FedError::StarkVerificationFailed(body.detail),
         codes::LOCK_VERIFICATION_FAILED => FedError::LockVerificationFailed(body.detail),
+        codes::MINT_AUTH_FAILED => FedError::MintAuthFailed(body.detail),
         codes::INVALID_ANCHOR_ROOT => FedError::InvalidAnchorRoot(0),
         codes::QUOTE_EXPIRED => FedError::QuoteExpired,
         codes::PAYMENT_REQUIRED => FedError::QuoteNotPaid(MintQuoteState::Unpaid),

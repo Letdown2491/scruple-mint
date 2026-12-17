@@ -16,7 +16,7 @@ use std::sync::Mutex;
 use serde::{Deserialize, Serialize};
 
 use scruple_cash_core::{
-    compute_federation_id, compute_mint_quote_attestation_digest, format_address_bech32m,
+    compute_federation_id, compute_mint_quote_attestation_digest_for, format_address_bech32m,
     validate_federation_quorum, CheckStateRequest, CheckStateResponse, CustodyConfig, CustodyMode,
     FederationInfo, FederationStatus, FeePolicy, GuardianDescriptor, GuardianSignature, Hash32,
     L1Policy, MeltSpeed, MeltState, MerklePathResponse, MerkleRootResponse, MerkleSubtreeResponse,
@@ -601,14 +601,15 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
     }
 
     /// Verify that a [`MintQuote`] carries `>= M` distinct valid ML-DSA-65 guardian signatures
-    /// over [`compute_mint_quote_attestation_digest`] (C7, #5 bounded sig vector).
+    /// over [`compute_mint_quote_attestation_digest_for`] (C7, #5 bounded sig vector).
     pub fn verify_mint_quote_sigs(&self, quote: &MintQuote) -> FedResult<()> {
-        let digest = compute_mint_quote_attestation_digest(
+        let digest = compute_mint_quote_attestation_digest_for(
             &self.federation_id,
             &quote.quote_id,
             &quote.address,
             quote.amount_grains,
             quote.expiry_unix,
+            quote.claim_pubkey.as_ref(),
         );
         let label = format!("MintQuote {} guardian_sigs", quote.quote_id);
         let valid = self.count_distinct_quorum(&quote.guardian_sigs, &label, |gs| {
@@ -1535,6 +1536,7 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
         created_unix: u64,
         expiry_unix: u64,
         monitor_until_unix: u64,
+        claim_pubkey: Option<[u8; scruple_cash_core::PK_LEN]>,
         guardian_sigs: Vec<GuardianSignature>,
     ) -> StoredDepositQuote {
         StoredDepositQuote {
@@ -1556,6 +1558,7 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
             fast_reorg_absorbed: false,
             issued_request_hash: None,
             issued_response: None,
+            claim_pubkey,
             guardian_sigs,
             credited_l1_txids: Vec::new(),
             additional_quote_ids: Vec::new(),

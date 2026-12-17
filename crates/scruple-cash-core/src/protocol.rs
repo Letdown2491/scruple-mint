@@ -3,8 +3,10 @@ use serde::{Deserialize, Serialize};
 use crate::crypto::{Hash32, HintTag};
 use crate::locks::LockAuthorization;
 use crate::params::Network;
-use crate::serde_hex::{hex16, hex16_vec, hex32, hex32_vec, hex83, hex_bytes, opt_hex32};
-use crate::sqisign::PK_LEN;
+use crate::serde_hex::{
+    hex16, hex16_vec, hex32, hex32_vec, hex83, hex_bytes, opt_hex176, opt_hex32, opt_hex83,
+};
+use crate::sqisign::{PK_LEN, SIG_LEN};
 
 /// Immutable cryptographic identity + mutable endpoint metadata of a federation guardian.
 ///
@@ -245,6 +247,10 @@ pub enum MintQuoteState {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MintQuoteRequest {
     pub amount_grains: u64,
+    /// 83-byte SQIsign Round-3 Level 1 public key binding ownership of this deposit quote
+    /// (and any supplemental quotes created for deposits to the same address).
+    #[serde(with = "hex83")]
+    pub claim_pubkey: [u8; PK_LEN],
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -260,7 +266,11 @@ pub struct MintQuote {
     pub monitor_until_unix: u64,
     #[serde(default, with = "opt_hex32")]
     pub l1_txid: Option<Hash32>,
-    /// ML-DSA-65 guardian quorum signatures over `compute_mint_quote_attestation_digest` (C7).
+    /// Owner's 83-byte SQIsign Round-3 Level 1 claim public key committed inside the v2 guardian
+    /// quorum attestation (`None` only for legacy pre-owner-binding quotes).
+    #[serde(default, skip_serializing_if = "Option::is_none", with = "opt_hex83")]
+    pub claim_pubkey: Option<[u8; PK_LEN]>,
+    /// ML-DSA-65 guardian quorum signatures over `compute_mint_quote_attestation_digest_for` (C7).
     #[serde(default)]
     pub guardian_sigs: Vec<GuardianSignature>,
     /// Supplemental `PAID` quote IDs created when additional L1 deposits confirm to this quote's
@@ -285,6 +295,12 @@ pub struct MintRequest {
     pub quote_id: String,
     pub tree_id: u32,
     pub outputs: Vec<MintOutputSpec>,
+    /// 176-byte SQIsign Round-3 Level 1 signature from the quote's bound `claim_pubkey` over
+    /// `compute_mint_claim_digest(fed_id, quote_id, tree_id, credited_grains, outputs)`.
+    /// Required for all live `POST /v1/mint/xsl` requests (`None` is rejected with HTTP 401
+    /// and retained only for deserializing historical pre-patch BFT log entries).
+    #[serde(default, skip_serializing_if = "Option::is_none", with = "opt_hex176")]
+    pub claim_sig: Option<[u8; SIG_LEN]>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

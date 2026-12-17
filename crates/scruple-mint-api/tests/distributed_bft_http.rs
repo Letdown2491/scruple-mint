@@ -15,14 +15,15 @@ use tokio::sync::watch;
 
 use common::{
     build_test_melt_request, build_test_swap_request, fund_address_on_rpc, make_db_paths,
-    spawn_mock_router, TestHttpClient,
+    spawn_mock_router, test_claim_keypair, TestHttpClient,
 };
 use scruple_cash_core::{
-    compute_commitment, compute_mint_quote_attestation_digest, compute_note_id, compute_nullifier,
-    format_address_bech32m, parse_bech32m_for_network, CheckStateRequest, CheckStateResponse,
-    FederationInfo, FederationStatus, Hash32, MeltQuote, MeltRequest, MeltResponse, MeltState,
-    MerkleRootResponse, MintQuote, MintQuoteRequest, MintQuoteState, Network, NullifierState,
-    SwapResponse, ADDR_VERSION_MULTISIG_SQISIGN_L1, ADDR_VERSION_SQISIGN_L1, BEARER_LOCK_HASH,
+    compute_commitment, compute_mint_quote_attestation_digest_for, compute_note_id,
+    compute_nullifier, format_address_bech32m, parse_bech32m_for_network, CheckStateRequest,
+    CheckStateResponse, FederationInfo, FederationStatus, Hash32, MeltQuote, MeltRequest,
+    MeltResponse, MeltState, MerkleRootResponse, MintQuote, MintQuoteRequest, MintQuoteState,
+    Network, NullifierState, SwapResponse, ADDR_VERSION_MULTISIG_SQISIGN_L1,
+    ADDR_VERSION_SQISIGN_L1, BEARER_LOCK_HASH,
 };
 use scruple_mint_api::{
     assemble_federation_dir, build_peer_router, build_router, combine_governance_bundles_dir,
@@ -1113,6 +1114,7 @@ async fn distributed_bft_audit_hardening_c2_c3_c4_h2_h3_m4() {
     let m4_out = m4_driver
         .execute_create_mint_quote(&MintQuoteRequest {
             amount_grains: 33_000,
+            claim_pubkey: test_claim_keypair().0,
         })
         .await
         .unwrap();
@@ -1154,12 +1156,13 @@ async fn wave2_c3_c7_h4_h5_m1_distributed_http_regressions() {
         "C7: distributed POST /v1/mint/quote/xsl MUST immediately return >= M guardian_sigs, got {}",
         mq.guardian_sigs.len()
     );
-    let mq_digest = compute_mint_quote_attestation_digest(
+    let mq_digest = compute_mint_quote_attestation_digest_for(
         &fed_id,
         &mq.quote_id,
         &mq.address,
         mq.amount_grains,
         mq.expiry_unix,
+        mq.claim_pubkey.as_ref(),
     );
     nodes[0]
         .engine
@@ -1857,6 +1860,7 @@ async fn distributed_bft_hash_only_phases_and_cache_miss_fallback() {
             &format!("{}/v1/mint/quote/xsl", nodes[1].public_url),
             &MintQuoteRequest {
                 amount_grains: 75_000,
+                claim_pubkey: test_claim_keypair().0,
             },
         )
         .await;
@@ -2060,6 +2064,7 @@ async fn mainnet_pilot_governance_policy_cap_and_cold_refill_end_to_end() {
             &format!("{}/v1/mint/quote/xsl", pub_urls[1]),
             &MintQuoteRequest {
                 amount_grains: 600_000,
+                claim_pubkey: test_claim_keypair().0,
             },
         )
         .await;
@@ -2069,6 +2074,7 @@ async fn mainnet_pilot_governance_policy_cap_and_cold_refill_end_to_end() {
             &format!("{}/v1/mint/quote/xsl", pub_urls[2]),
             &MintQuoteRequest {
                 amount_grains: 500_000,
+                claim_pubkey: test_claim_keypair().0,
             },
         )
         .await;

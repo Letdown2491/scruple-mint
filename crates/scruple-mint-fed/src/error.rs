@@ -31,6 +31,9 @@ pub enum FedError {
     #[error("lock authorization verification failed: {0}")]
     LockVerificationFailed(String),
 
+    #[error("mint claim authentication failed: {0}")]
+    MintAuthFailed(String),
+
     #[error("invalid or expired anchor_root for tree {0}")]
     InvalidAnchorRoot(u32),
 
@@ -78,6 +81,7 @@ impl FedError {
             | Self::InvalidAnchorRoot(_)
             | Self::QuoteExpired
             | Self::MultisigQr(_) => 400,
+            Self::MintAuthFailed(_) => 401,
             Self::NotFound(_) => 404,
             Self::Conflict(_)
             | Self::NullifierAlreadySpent

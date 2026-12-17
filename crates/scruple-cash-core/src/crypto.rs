@@ -5,7 +5,9 @@ use zeroize::{Zeroize, ZeroizeOnDrop};
 use crate::error::{CoreError, CoreResult};
 use crate::params::{validate_bft_quorum_numbers, validate_note_amount};
 use crate::protocol::{GuardianDescriptor, MintOutputSpec, RecoveryHintEnvelope};
-use crate::sqisign::validate_public_key_curve;
+use crate::sqisign::{
+    check_signature_hints_fast, validate_public_key_curve, verify_signature, PK_LEN, SIG_LEN,
+};
 
 /// 256-bit hash / digest size in bytes.
 pub const HASH_LEN: usize = 32;
@@ -37,6 +39,12 @@ pub const DOMAIN_SPEND: &[u8] = b"scruple-ecash-spend-v1";
 pub const DOMAIN_TOKEN: &[u8] = b"scruple-ecash-token-v1";
 pub const DOMAIN_BIND: &[u8] = b"scruple-ecash-bind-v1";
 pub const DOMAIN_MINT_QUOTE: &[u8] = b"scruple-ecash-mint-quote-v1";
+/// Domain separation tag for v2 owner-bound `MintQuote` guardian attestations committing `claim_pubkey`.
+pub const DOMAIN_MINT_QUOTE_V2: &[u8] = b"scruple-ecash-mint-quote-v2";
+/// Domain separation tag for SQIsign owner claim signatures on `POST /v1/mint/xsl`.
+pub const DOMAIN_MINT_CLAIM: &[u8] = b"scruple-ecash-mint-claim-v1";
+/// Domain separation tag for deterministic per-quote SQIsign mint claim key derivation.
+pub const DOMAIN_MINT_CLAIM_HD: &[u8] = b"scruple-ecash-mint-claim-hd-v1";
 /// Domain separation tag for canonical epoch Merkle root attestation messages.
 pub const DOMAIN_EPOCH_ATTEST: &[u8] = b"scruple-ecash-epoch-v1";
 /// Domain separation context passed to FIPS-204 ML-DSA-65 for all SIP-0002 BFT attestations.
@@ -280,6 +288,119 @@ pub fn compute_mint_quote_attestation_digest(
     hasher.update(&amount_grains.to_le_bytes());
     hasher.update(&expiry_unix.to_le_bytes());
     *hasher.finalize().as_bytes()
+}
+
+/// Compute the canonical quorum attestation digest for a [`crate::MintQuote`] with an optional
+/// owner `claim_pubkey`:
+///
+/// - When `claim_pubkey` is `None` (legacy pre-owner-binding quotes): identical to
+///   [`compute_mint_quote_attestation_digest`] (`"scruple-ecash-mint-quote-v1"`).
+/// - When `claim_pubkey` is `Some(pk)` (all owner-bound quotes):
+///   ```text
+///   BLAKE3(
+///       "scruple-ecash-mint-quote-v2"
+///       || fed_id (32 B)
+///       || u32_le(quote_id.len()) || quote_id
+///       || u32_le(address.len())  || address
+///       || u64_le(amount_grains)
+///       || u64_le(expiry_unix)
+///       || claim_pubkey (83 B)
+///   )
+///   ```
+pub fn compute_mint_quote_attestation_digest_for(
+    fed_id: &Hash32,
+    quote_id: &str,
+    address: &str,
+    amount_grains: u64,
+    expiry_unix: u64,
+    claim_pubkey: Option<&[u8; PK_LEN]>,
+) -> Hash32 {
+    let Some(pk) = claim_pubkey else {
+        return compute_mint_quote_attestation_digest(
+            fed_id,
+            quote_id,
+            address,
+            amount_grains,
+            expiry_unix,
+        );
+    };
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(DOMAIN_MINT_QUOTE_V2);
+    hasher.update(fed_id);
+    hasher.update(&(quote_id.len() as u32).to_le_bytes());
+    hasher.update(quote_id.as_bytes());
+    hasher.update(&(address.len() as u32).to_le_bytes());
+    hasher.update(address.as_bytes());
+    hasher.update(&amount_grains.to_le_bytes());
+    hasher.update(&expiry_unix.to_le_bytes());
+    hasher.update(pk);
+    *hasher.finalize().as_bytes()
+}
+
+/// Compute the canonical domain-separated digest signed by the mint quote owner's SQIsign
+/// `claim_pubkey` when claiming a `PAID` deposit via `POST /v1/mint/xsl`:
+///
+/// ```text
+/// BLAKE3(
+///     "scruple-ecash-mint-claim-v1"
+///     || fed_id (32 B)
+///     || u32_le(quote_id.len()) || quote_id
+///     || u32_le(tree_id)
+///     || u64_le(credited_grains)
+///     || u32_le(outputs.len())
+///     || for each output in outputs:
+///          u64_le(output.amount)
+///          || output.lock_hash (32 B)
+///          || output.note_id (32 B)
+///          || (0x00 if recovery_hint is None, else 0x01 || tag (16 B) || u32_le(ct.len()) || ct)
+/// )
+/// ```
+pub fn compute_mint_claim_digest(
+    fed_id: &Hash32,
+    quote_id: &str,
+    tree_id: u32,
+    credited_grains: u64,
+    outputs: &[MintOutputSpec],
+) -> Hash32 {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(DOMAIN_MINT_CLAIM);
+    hasher.update(fed_id);
+    hasher.update(&(quote_id.len() as u32).to_le_bytes());
+    hasher.update(quote_id.as_bytes());
+    hasher.update(&tree_id.to_le_bytes());
+    hasher.update(&credited_grains.to_le_bytes());
+    hasher.update(&(outputs.len() as u32).to_le_bytes());
+    for out in outputs {
+        hasher.update(&out.amount.to_le_bytes());
+        hasher.update(&out.lock_hash);
+        hasher.update(&out.note_id);
+        match &out.recovery_hint {
+            None => {
+                hasher.update(&[0u8]);
+            }
+            Some(hint) => {
+                hasher.update(&[1u8]);
+                hash_hint_envelope(&mut hasher, hint);
+            }
+        }
+    }
+    *hasher.finalize().as_bytes()
+}
+
+/// Verify an owner SQIsign signature over [`compute_mint_claim_digest`], including fast canonical
+/// hint pre-checks before full SQIsign verification.
+pub fn verify_mint_claim_signature(
+    claim_pubkey: &[u8; PK_LEN],
+    fed_id: &Hash32,
+    quote_id: &str,
+    tree_id: u32,
+    credited_grains: u64,
+    outputs: &[MintOutputSpec],
+    claim_sig: &[u8; SIG_LEN],
+) -> CoreResult<()> {
+    check_signature_hints_fast(claim_pubkey, claim_sig)?;
+    let digest = compute_mint_claim_digest(fed_id, quote_id, tree_id, credited_grains, outputs);
+    verify_signature(claim_pubkey, &digest, claim_sig)
 }
 
 /// Sentinel byte separating `change_hints` from an optional Path B `refund_recovery_hint` inside
@@ -868,6 +989,127 @@ mod tests {
         );
         assert_ne!(d1, d4);
         assert_ne!(d1, d5);
+
+        // v2 owner-bound attestation digest is distinct from v1 and binds claim_pubkey.
+        let pk_a = [0x11u8; PK_LEN];
+        let pk_b = [0x22u8; PK_LEN];
+        assert_eq!(
+            compute_mint_quote_attestation_digest_for(
+                &fed,
+                "mq_1",
+                "xsl1zabc",
+                100_000,
+                1_800_000_000,
+                None
+            ),
+            d1
+        );
+        let d_v2_a = compute_mint_quote_attestation_digest_for(
+            &fed,
+            "mq_1",
+            "xsl1zabc",
+            100_000,
+            1_800_000_000,
+            Some(&pk_a),
+        );
+        let d_v2_b = compute_mint_quote_attestation_digest_for(
+            &fed,
+            "mq_1",
+            "xsl1zabc",
+            100_000,
+            1_800_000_000,
+            Some(&pk_b),
+        );
+        assert_ne!(d_v2_a, d1);
+        assert_ne!(d_v2_a, d_v2_b);
+    }
+
+    #[test]
+    fn mint_claim_digest_and_signature_verify_and_bind_all_fields() {
+        let fed = [0x42u8; 32];
+        let (pk, sk) = crate::sqisign::generate_keypair_from_seed([0x77u8; 32]);
+        let (other_pk, _other_sk) = crate::sqisign::generate_keypair_from_seed([0x88u8; 32]);
+        let out = MintOutputSpec {
+            amount: 5_000,
+            lock_hash: BEARER_LOCK_HASH,
+            note_id: [0x12u8; 32],
+            recovery_hint: None,
+        };
+        let digest =
+            compute_mint_claim_digest(&fed, "mq_abc", 0, 5_000, std::slice::from_ref(&out));
+        let sig = crate::sqisign::sign_message(&sk, &digest).unwrap();
+
+        // Valid signature verifies.
+        verify_mint_claim_signature(
+            &pk,
+            &fed,
+            "mq_abc",
+            0,
+            5_000,
+            std::slice::from_ref(&out),
+            &sig,
+        )
+        .unwrap();
+
+        // Wrong pubkey fails.
+        assert!(verify_mint_claim_signature(
+            &other_pk,
+            &fed,
+            "mq_abc",
+            0,
+            5_000,
+            std::slice::from_ref(&out),
+            &sig,
+        )
+        .is_err());
+
+        // Altered quote_id / tree_id / credited_grains / fed_id / outputs fail.
+        assert!(verify_mint_claim_signature(
+            &pk,
+            &[0x43u8; 32],
+            "mq_abc",
+            0,
+            5_000,
+            std::slice::from_ref(&out),
+            &sig,
+        )
+        .is_err());
+        assert!(verify_mint_claim_signature(
+            &pk,
+            &fed,
+            "mq_abd",
+            0,
+            5_000,
+            std::slice::from_ref(&out),
+            &sig,
+        )
+        .is_err());
+        assert!(verify_mint_claim_signature(
+            &pk,
+            &fed,
+            "mq_abc",
+            1,
+            5_000,
+            std::slice::from_ref(&out),
+            &sig,
+        )
+        .is_err());
+        assert!(verify_mint_claim_signature(
+            &pk,
+            &fed,
+            "mq_abc",
+            0,
+            5_001,
+            std::slice::from_ref(&out),
+            &sig,
+        )
+        .is_err());
+        let mut tampered_out = out.clone();
+        tampered_out.note_id = [0x99u8; 32];
+        assert!(
+            verify_mint_claim_signature(&pk, &fed, "mq_abc", 0, 5_000, &[tampered_out], &sig,)
+                .is_err()
+        );
     }
 
     #[test]

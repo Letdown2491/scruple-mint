@@ -1,14 +1,16 @@
+use std::sync::OnceLock;
+
 use base64::engine::general_purpose::STANDARD as BASE64_STD;
 use base64::Engine;
 use scruple_cash_core::{
     compute_commitment, compute_htlc_digest, compute_melt_bind_digest,
-    compute_melt_bind_digest_with_refund, compute_note_id, compute_spend_digest,
-    compute_swap_bind_digest, decrypt_recovery_hint, derive_multisig_keypair,
+    compute_melt_bind_digest_with_refund, compute_mint_claim_digest, compute_note_id,
+    compute_spend_digest, compute_swap_bind_digest, decrypt_recovery_hint, derive_multisig_keypair,
     derive_multisig_pubkey, encrypt_recovery_hint, format_address_bech32m,
     generate_keypair_from_seed, parse_bech32m_for_network, sign_message, verify_merkle_path,
     HtlcLock, HtlcWitness, LockAuthorization, LockDescriptor, LockWitness, MeltQuoteRequest,
     MeltRequest, MintOutputSpec, MintQuoteRequest, MintRequest, MintResponse, Note, NullifierState,
-    SwapRequest, SwapResponse, ADDR_VERSION_SQISIGN_L1, BEARER_LOCK_HASH, TREE_DEPTH,
+    SwapRequest, SwapResponse, ADDR_VERSION_SQISIGN_L1, BEARER_LOCK_HASH, PK_LEN, TREE_DEPTH,
 };
 
 use super::l1_sync::split_deposit_amount;
@@ -79,6 +81,38 @@ fn build_fixture<V: StarkVerifier>(
     }
 }
 
+fn test_claim_kp() -> &'static ([u8; PK_LEN], Vec<u8>) {
+    static KP: OnceLock<([u8; PK_LEN], Vec<u8>)> = OnceLock::new();
+    KP.get_or_init(|| {
+        let (pk, sk) = generate_keypair_from_seed([0x5Cu8; 32]);
+        (pk, sk.to_vec())
+    })
+}
+
+fn test_mq_req(amount_grains: u64) -> MintQuoteRequest {
+    MintQuoteRequest {
+        amount_grains,
+        claim_pubkey: test_claim_kp().0,
+    }
+}
+
+fn signed_mint_req(
+    fed_id: &Hash32,
+    quote_id: String,
+    tree_id: u32,
+    credited_grains: u64,
+    outputs: Vec<MintOutputSpec>,
+) -> MintRequest {
+    let digest = compute_mint_claim_digest(fed_id, &quote_id, tree_id, credited_grains, &outputs);
+    let sig = sign_message(&test_claim_kp().1, &digest).unwrap();
+    MintRequest {
+        quote_id,
+        tree_id,
+        outputs,
+        claim_sig: Some(sig),
+    }
+}
+
 fn fund_and_mint_note<V: StarkVerifier>(
     fx: &TestFedFixture<V>,
     amount: u64,
@@ -86,12 +120,7 @@ fn fund_and_mint_note<V: StarkVerifier>(
     lock_hash: Hash32,
     with_hint: bool,
 ) -> (Note, u32, MintResponse) {
-    let q = fx
-        .engine
-        .create_mint_quote(MintQuoteRequest {
-            amount_grains: amount,
-        })
-        .unwrap();
+    let q = fx.engine.create_mint_quote(test_mq_req(amount)).unwrap();
     let (ver, hash) = parse_bech32m_for_network(&q.address, fx.engine.network()).unwrap();
     fx.rpc
         .credit_confirmed_outputs(vec![Output::new(ver, hash, amount)]);
@@ -115,16 +144,18 @@ fn fund_and_mint_note<V: StarkVerifier>(
     };
     let resp = fx
         .engine
-        .mint(MintRequest {
-            quote_id: q.quote_id,
+        .mint(signed_mint_req(
+            &fx.engine.federation_id(),
+            q.quote_id,
             tree_id,
-            outputs: vec![MintOutputSpec {
+            amount,
+            vec![MintOutputSpec {
                 amount,
                 lock_hash,
                 note_id: note.note_id(),
                 recovery_hint: hint,
             }],
-        })
+        ))
         .unwrap();
     (note, resp.leaf_indices[0], resp)
 }
@@ -185,29 +216,33 @@ fn full_mint_swap_restore_idempotency_cross_tree_and_sunset_pruning() {
     let hint1 = encrypt_recovery_hint(&secret1, 100_000, &BEARER_LOCK_HASH).unwrap();
     let mint_retry = fx
         .engine
-        .mint(MintRequest {
-            quote_id: mint_resp.quote_id.clone(),
-            tree_id: 0,
-            outputs: vec![MintOutputSpec {
+        .mint(signed_mint_req(
+            &fx.engine.federation_id(),
+            mint_resp.quote_id.clone(),
+            0,
+            100_000,
+            vec![MintOutputSpec {
                 amount: 100_000,
                 lock_hash: BEARER_LOCK_HASH,
                 note_id: note1.note_id(),
                 recovery_hint: Some(hint1.clone()),
             }],
-        })
+        ))
         .unwrap();
     assert_eq!(mint_retry, mint_resp);
 
-    let mint_conflict = fx.engine.mint(MintRequest {
-        quote_id: mint_resp.quote_id,
-        tree_id: 0,
-        outputs: vec![MintOutputSpec {
+    let mint_conflict = fx.engine.mint(signed_mint_req(
+        &fx.engine.federation_id(),
+        mint_resp.quote_id,
+        0,
+        100_000,
+        vec![MintOutputSpec {
             amount: 100_000,
             lock_hash: BEARER_LOCK_HASH,
             note_id: [0xEEu8; 32],
             recovery_hint: None,
         }],
-    });
+    ));
     assert!(matches!(mint_conflict, Err(FedError::Conflict(_))));
 
     // Restore recovery hint.
@@ -326,12 +361,7 @@ fn late_deposit_automatically_reopens_expired_quote_within_30_days() {
         TestDigestStarkVerifier,
         |_| {},
     );
-    let q = fx
-        .engine
-        .create_mint_quote(MintQuoteRequest {
-            amount_grains: 250_000,
-        })
-        .unwrap();
+    let q = fx.engine.create_mint_quote(test_mq_req(250_000)).unwrap();
     // Advance past expiry_unix -> EXPIRED.
     fx.engine
         .set_consensus_timestamp_for_test(q.expiry_unix + 60)
@@ -361,16 +391,18 @@ fn late_deposit_automatically_reopens_expired_quote_within_30_days() {
     // User can now mint the credited late deposit with zero fund loss!
     let resp = fx
         .engine
-        .mint(MintRequest {
-            quote_id: q.quote_id,
-            tree_id: 0,
-            outputs: vec![MintOutputSpec {
+        .mint(signed_mint_req(
+            &fx.engine.federation_id(),
+            q.quote_id,
+            0,
+            240_000,
+            vec![MintOutputSpec {
                 amount: 240_000,
                 lock_hash: BEARER_LOCK_HASH,
                 note_id: compute_note_id(&[0x44; 32]),
                 recovery_hint: None,
             }],
-        })
+        ))
         .unwrap();
     assert_eq!(resp.leaf_indices, vec![0]);
 }
@@ -1059,12 +1091,7 @@ fn dsproof_pauses_fast_confirmations_and_real_scruple_cash_zk_stark_swap() {
     );
 
     // 1. Double-spend fraud proof on mempool deposit pauses fast_confirmations.
-    let q_ds = fx
-        .engine
-        .create_mint_quote(MintQuoteRequest {
-            amount_grains: 50_000,
-        })
-        .unwrap();
+    let q_ds = fx.engine.create_mint_quote(test_mq_req(50_000)).unwrap();
     let (ver, hash) = parse_bech32m_for_network(&q_ds.address, Network::Devnet).unwrap();
     let mp_txid = fx
         .rpc
@@ -1652,12 +1679,7 @@ fn deposit_quote_persists_intermediate_confirmations_before_paid() {
         TestDigestStarkVerifier,
         |_| {},
     );
-    let q = fx
-        .engine
-        .create_mint_quote(MintQuoteRequest {
-            amount_grains: 50_000,
-        })
-        .unwrap();
+    let q = fx.engine.create_mint_quote(test_mq_req(50_000)).unwrap();
     assert_eq!(q.state, MintQuoteState::Unpaid);
     assert_eq!(q.confirmations, 0);
     assert_eq!(q.required_confirmations, 6);
@@ -1809,11 +1831,7 @@ fn wal_crash_after_broadcast_and_restart_reconciliation() {
     };
 
     let engine = open_engine(fault_rpc.clone());
-    let q = engine
-        .create_mint_quote(MintQuoteRequest {
-            amount_grains: 200_000,
-        })
-        .unwrap();
+    let q = engine.create_mint_quote(test_mq_req(200_000)).unwrap();
     let (ver, hash) = parse_bech32m_for_network(&q.address, Network::Devnet).unwrap();
     mock_rpc.credit_confirmed_outputs(vec![Output::new(ver, hash, 200_000)]);
     mock_rpc.mine_empty_blocks(2);
@@ -1821,16 +1839,18 @@ fn wal_crash_after_broadcast_and_restart_reconciliation() {
 
     let note = Note::new_bearer(engine.federation_id(), 0, 200_000, [0x71; 32]).unwrap();
     let mint_resp = engine
-        .mint(MintRequest {
-            quote_id: q.quote_id,
-            tree_id: 0,
-            outputs: vec![MintOutputSpec {
+        .mint(signed_mint_req(
+            &engine.federation_id(),
+            q.quote_id,
+            0,
+            200_000,
+            vec![MintOutputSpec {
                 amount: 200_000,
                 lock_hash: BEARER_LOCK_HASH,
                 note_id: note.note_id(),
                 recovery_hint: None,
             }],
-        })
+        ))
         .unwrap();
 
     let rx_hash = [0x95; 32];
@@ -1941,12 +1961,7 @@ fn cold_refill_reserves_utxos_auto_prunes_sunset_and_resets_fast_confs() {
     assert!(bad_cfg.validate().is_err());
 
     // H8: dsproof pauses fast_confirmations, and reset_fast_confirmations_pause re-enables it!
-    let q_ds = fx
-        .engine
-        .create_mint_quote(MintQuoteRequest {
-            amount_grains: 50_000,
-        })
-        .unwrap();
+    let q_ds = fx.engine.create_mint_quote(test_mq_req(50_000)).unwrap();
     let (ver, hash) = parse_bech32m_for_network(&q_ds.address, Network::Devnet).unwrap();
     let mp_txid = fx
         .rpc
@@ -2012,12 +2027,7 @@ fn multipayment_deposit_m5_liquidity_gap_m11_rbf_dust_and_cached_swap() {
     );
 
     // 1. Double-paying a single deposit quote sums BOTH confirmed L1 outputs!
-    let q = fx
-        .engine
-        .create_mint_quote(MintQuoteRequest {
-            amount_grains: 50_000,
-        })
-        .unwrap();
+    let q = fx.engine.create_mint_quote(test_mq_req(50_000)).unwrap();
     let (ver, hash) = parse_bech32m_for_network(&q.address, Network::Devnet).unwrap();
     fx.rpc
         .credit_confirmed_outputs(vec![Output::new(ver, hash, 30_000)]);
@@ -2033,16 +2043,18 @@ fn multipayment_deposit_m5_liquidity_gap_m11_rbf_dust_and_cached_swap() {
     let note1 = Note::new_bearer(fx.engine.federation_id(), 0, 55_000, secret1).unwrap();
     let mint_resp = fx
         .engine
-        .mint(MintRequest {
-            quote_id: q.quote_id,
-            tree_id: 0,
-            outputs: vec![MintOutputSpec {
+        .mint(signed_mint_req(
+            &fx.engine.federation_id(),
+            q.quote_id,
+            0,
+            55_000,
+            vec![MintOutputSpec {
                 amount: 55_000,
                 lock_hash: BEARER_LOCK_HASH,
                 note_id: note1.note_id(),
                 recovery_hint: None,
             }],
-        })
+        ))
         .unwrap();
 
     // 2. Fast idempotency helper `cached_swap_response` skips STARK verification on retry!
@@ -2495,7 +2507,7 @@ fn dist_create_mint_quote<V: StarkVerifier>(
     amount_grains: u64,
 ) -> MintQuote {
     let act = nodes[online[0]]
-        .build_create_mint_quote_action(&MintQuoteRequest { amount_grains })
+        .build_create_mint_quote_action(&test_mq_req(amount_grains))
         .unwrap();
     match run_bft_round(nodes, online, view, ts, act).0 {
         BftActionOutcome::MintQuote(q) => q,
@@ -2564,16 +2576,18 @@ fn dist_mint_single_bearer<V: StarkVerifier>(
 ) -> (Note, MintRequest, MintResponse) {
     let fed_id = nodes[online[0]].federation_id();
     let note = Note::new_bearer(fed_id, 0, amount, secret).unwrap();
-    let req = MintRequest {
-        quote_id: quote_id.to_string(),
-        tree_id: 0,
-        outputs: vec![MintOutputSpec {
+    let req = signed_mint_req(
+        &fed_id,
+        quote_id.to_string(),
+        0,
+        amount,
+        vec![MintOutputSpec {
             amount,
             lock_hash: BEARER_LOCK_HASH,
             note_id: note.note_id(),
             recovery_hint: None,
         }],
-    };
+    );
     let resp = match run_bft_round(
         nodes,
         online,
@@ -2707,9 +2721,7 @@ fn distributed_bft_four_node_full_lifecycle_real_stark_and_partial_sqisign() {
 
     // 1. CreateMintQuote via BFT
     let mq_action = nodes[0]
-        .build_create_mint_quote_action(&MintQuoteRequest {
-            amount_grains: 120_000,
-        })
+        .build_create_mint_quote_action(&test_mq_req(120_000))
         .unwrap();
     let (out_mq, _) = run_bft_round(&nodes, &all, 0, ts, mq_action);
     let quote = match out_mq {
@@ -2781,16 +2793,18 @@ fn distributed_bft_four_node_full_lifecycle_real_stark_and_partial_sqisign() {
         0,
         ts,
         BftAction::Mint {
-            req: MintRequest {
-                quote_id: quote.quote_id.clone(),
-                tree_id: 0,
-                outputs: vec![MintOutputSpec {
+            req: signed_mint_req(
+                &fed_id,
+                quote.quote_id.clone(),
+                0,
+                120_000,
+                vec![MintOutputSpec {
                     amount: 120_000,
                     lock_hash: BEARER_LOCK_HASH,
                     note_id: note_in.note_id(),
                     recovery_hint: None,
                 }],
-            },
+            ),
         },
     );
     let mint_resp = match out_mint {
@@ -3113,14 +3127,10 @@ fn distributed_bft_byzantine_equivocation_rejected_across_restart() {
 
     // Byzantine leader crafts TWO conflicting proposals at identical (epoch_seq=1, view=0)!
     let act_a = nodes[leader_idx]
-        .build_create_mint_quote_action(&MintQuoteRequest {
-            amount_grains: 50_000,
-        })
+        .build_create_mint_quote_action(&test_mq_req(50_000))
         .unwrap();
     let act_b = nodes[leader_idx]
-        .build_create_mint_quote_action(&MintQuoteRequest {
-            amount_grains: 99_000,
-        })
+        .build_create_mint_quote_action(&test_mq_req(99_000))
         .unwrap();
     let prop_a = nodes[leader_idx].build_proposal(0, ts, act_a).unwrap();
     let prop_b = nodes[leader_idx]
@@ -3536,14 +3546,10 @@ fn audit_c2_prepare_lock_unlocks_same_action_higher_view_and_rejects_conflict() 
         .find(|&i| nodes[i].quorum().local_guardian_id() == Some(v0_gid))
         .unwrap();
     let act_a = nodes[v0_idx]
-        .build_create_mint_quote_action(&MintQuoteRequest {
-            amount_grains: 50_000,
-        })
+        .build_create_mint_quote_action(&test_mq_req(50_000))
         .unwrap();
     let act_b = nodes[v0_idx]
-        .build_create_mint_quote_action(&MintQuoteRequest {
-            amount_grains: 77_000,
-        })
+        .build_create_mint_quote_action(&test_mq_req(77_000))
         .unwrap();
     let prop_a_v0 = nodes[v0_idx].build_proposal(0, ts, act_a.clone()).unwrap();
     let (ad_a, env_a_v0) = prop_a_v0.digests();
@@ -3981,9 +3987,7 @@ fn distributed_bft_mint_quote_tracks_intermediate_confirmations_before_paid() {
 
     // 1. Create a 1_000_000 grain Testnet mint quote (requires 6 confirmations).
     let mq_act = nodes[0]
-        .build_create_mint_quote_action(&MintQuoteRequest {
-            amount_grains: 1_000_000,
-        })
+        .build_create_mint_quote_action(&test_mq_req(1_000_000))
         .unwrap();
     let quote = match run_bft_round(&nodes, &all, 0, ts, mq_act).0 {
         BftActionOutcome::MintQuote(q) => q,
@@ -4123,6 +4127,7 @@ fn wave1_c2_c7_h1_vault_isolation_mint_quote_quorum_sigs_and_cold_hd_exhaustion(
                     monitor_until_unix: ts + 3_600 + 86_400,
                     is_hot_address: true,
                     address: bad_addr,
+                    claim_pubkey: Some(test_claim_kp().0),
                 },
             )
             .unwrap();
@@ -4234,9 +4239,7 @@ fn wave1_c2_c7_h1_vault_isolation_mint_quote_quorum_sigs_and_cold_hd_exhaustion(
     for _ in 0..3 {
         let q = fx_h1
             .engine
-            .create_mint_quote(MintQuoteRequest {
-                amount_grains: 200_000, // > hot_pool_cap_grains -> ColdReserve
-            })
+            .create_mint_quote(test_mq_req(200_000)) // > hot_pool_cap_grains -> ColdReserve
             .unwrap();
         assert!(q.guardian_sigs.len() >= 3);
         fx_h1.engine.verify_mint_quote_sigs(&q).unwrap();
@@ -4244,28 +4247,19 @@ fn wave1_c2_c7_h1_vault_isolation_mint_quote_quorum_sigs_and_cold_hd_exhaustion(
     // 4th Cold quote MUST fail with PolicyViolation (503) instead of spilling into Hot Pool!
     let err_cold = fx_h1
         .engine
-        .create_mint_quote(MintQuoteRequest {
-            amount_grains: 200_000,
-        })
+        .create_mint_quote(test_mq_req(200_000))
         .unwrap_err();
     assert!(matches!(err_cold, FedError::PolicyViolation(_)));
     assert_eq!(err_cold.http_status_hint(), 503);
 
     // Exhaust Hot deposit slots up to active unpaid cap (3 Cold + 7 Hot = 10 active unpaid).
     for _ in 0..7 {
-        let _ = fx_h1
-            .engine
-            .create_mint_quote(MintQuoteRequest {
-                amount_grains: 50_000,
-            })
-            .unwrap();
+        let _ = fx_h1.engine.create_mint_quote(test_mq_req(50_000)).unwrap();
     }
     // 11th unpaid quote hits max_active_unpaid_mint_quotes cap!
     let err_cap = fx_h1
         .engine
-        .create_mint_quote(MintQuoteRequest {
-            amount_grains: 50_000,
-        })
+        .create_mint_quote(test_mq_req(50_000))
         .unwrap_err();
     assert!(matches!(err_cap, FedError::PolicyViolation(_)));
 }
@@ -4298,10 +4292,12 @@ fn wave1_c4_canonical_sorting_distributed_melt_batch_and_multi_input_anti_zombie
         0,
         ts,
         BftAction::Mint {
-            req: MintRequest {
-                quote_id: mq1.quote_id,
-                tree_id: 0,
-                outputs: vec![
+            req: signed_mint_req(
+                &fed_id,
+                mq1.quote_id,
+                0,
+                200_000,
+                vec![
                     MintOutputSpec {
                         amount: 100_000,
                         lock_hash: BEARER_LOCK_HASH,
@@ -4315,7 +4311,7 @@ fn wave1_c4_canonical_sorting_distributed_melt_batch_and_multi_input_anti_zombie
                         recovery_hint: None,
                     },
                 ],
-            },
+            ),
         },
     )
     .0
@@ -4591,12 +4587,7 @@ fn wave1_c5_h2_h3_h6_reorg_reservation_inflight_conservation_fast_cap_and_exact_
 
     // 1. H3: Small quote (5_000 <= fast_mint_max_grains) overpaid with 500_000 (> 10_000) MUST
     //    NOT credit at 1 confirmation — must wait for standard_confirmations (6)!
-    let small_q = fx
-        .engine
-        .create_mint_quote(MintQuoteRequest {
-            amount_grains: 5_000,
-        })
-        .unwrap();
+    let small_q = fx.engine.create_mint_quote(test_mq_req(5_000)).unwrap();
     assert_eq!(small_q.required_confirmations, 1);
     let (_, small_hash) = parse_bech32m_for_network(&small_q.address, Network::Testnet).unwrap();
     let (_overpay_txid, _) = fx
@@ -4622,10 +4613,12 @@ fn wave1_c5_h2_h3_h6_reorg_reservation_inflight_conservation_fast_cap_and_exact_
     let n2 = Note::new_bearer(fed_id, 0, 250_000, [0xB2; 32]).unwrap();
     let mint_resp = fx
         .engine
-        .mint(MintRequest {
-            quote_id: small_q.quote_id,
-            tree_id: 0,
-            outputs: vec![
+        .mint(signed_mint_req(
+            &fed_id,
+            small_q.quote_id,
+            0,
+            500_000,
+            vec![
                 MintOutputSpec {
                     amount: 250_000,
                     lock_hash: BEARER_LOCK_HASH,
@@ -4639,7 +4632,7 @@ fn wave1_c5_h2_h3_h6_reorg_reservation_inflight_conservation_fast_cap_and_exact_
                     recovery_hint: None,
                 },
             ],
-        })
+        ))
         .unwrap();
 
     // 2. H6: Exact swap fee check — overpaid swap fee (100 != 1) MUST be rejected!
@@ -4914,11 +4907,7 @@ fn wave1_c6_single_host_swap_and_melt_reject_sunset_pruned_tree_under_lock() {
     let fed_id = engine.federation_id();
 
     // Mint 2 notes on Tree 0, spend note_spent via swap so its nullifier is in SPENT_NULLIFIERS_TABLE.
-    let q = engine
-        .create_mint_quote(MintQuoteRequest {
-            amount_grains: 200_000,
-        })
-        .unwrap();
+    let q = engine.create_mint_quote(test_mq_req(200_000)).unwrap();
     let (_, qh) = parse_bech32m_for_network(&q.address, Network::Devnet).unwrap();
     fx.rpc
         .credit_confirmed_outputs(vec![Output::new_v2(qh, 200_000)]);
@@ -4927,10 +4916,12 @@ fn wave1_c6_single_host_swap_and_melt_reject_sunset_pruned_tree_under_lock() {
     let n_dust = Note::new_bearer(fed_id, 0, 10_000, [0x71; 32]).unwrap();
     let n_spent = Note::new_bearer(fed_id, 0, 190_000, [0x72; 32]).unwrap();
     let mint_resp = engine
-        .mint(MintRequest {
-            quote_id: q.quote_id,
-            tree_id: 0,
-            outputs: vec![
+        .mint(signed_mint_req(
+            &fed_id,
+            q.quote_id,
+            0,
+            200_000,
+            vec![
                 MintOutputSpec {
                     amount: 10_000,
                     lock_hash: BEARER_LOCK_HASH,
@@ -4944,7 +4935,7 @@ fn wave1_c6_single_host_swap_and_melt_reject_sunset_pruned_tree_under_lock() {
                     recovery_hint: None,
                 },
             ],
-        })
+        ))
         .unwrap();
 
     // Spend n_spent legitimately on Tree 0 first.
@@ -5044,11 +5035,7 @@ fn wave1_c6_single_host_swap_and_melt_reject_sunset_pruned_tree_under_lock() {
     let engine2 = Arc::new(fx2.engine);
     engine_slot2.set(Arc::clone(&engine2)).ok().unwrap();
     let fed2 = engine2.federation_id();
-    let q2 = engine2
-        .create_mint_quote(MintQuoteRequest {
-            amount_grains: 200_000,
-        })
-        .unwrap();
+    let q2 = engine2.create_mint_quote(test_mq_req(200_000)).unwrap();
     let (_, qh2) = parse_bech32m_for_network(&q2.address, Network::Devnet).unwrap();
     fx2.rpc
         .credit_confirmed_outputs(vec![Output::new_v2(qh2, 200_000)]);
@@ -5056,16 +5043,18 @@ fn wave1_c6_single_host_swap_and_melt_reject_sunset_pruned_tree_under_lock() {
     engine2.tick_l1_sync().unwrap();
     let nm = Note::new_bearer(fed2, 0, 200_000, [0x75; 32]).unwrap();
     let mr2 = engine2
-        .mint(MintRequest {
-            quote_id: q2.quote_id,
-            tree_id: 0,
-            outputs: vec![MintOutputSpec {
+        .mint(signed_mint_req(
+            &fed2,
+            q2.quote_id,
+            0,
+            200_000,
+            vec![MintOutputSpec {
                 amount: 200_000,
                 lock_hash: BEARER_LOCK_HASH,
                 note_id: nm.note_id(),
                 recovery_hint: None,
             }],
-        })
+        ))
         .unwrap();
     assert_eq!(engine2.maybe_rotate_active_tree(true).unwrap(), Some(1));
     let ts2 = engine2.info().unwrap().epoch_timestamp;
@@ -5146,14 +5135,10 @@ fn wave2_c1_precommit_follower_lock_and_bound_high_qc_action_digest() {
     let third_idx = (v0_idx + 2) % 4;
 
     let act_a = nodes[v0_idx]
-        .build_create_mint_quote_action(&MintQuoteRequest {
-            amount_grains: 42_000,
-        })
+        .build_create_mint_quote_action(&test_mq_req(42_000))
         .unwrap();
     let act_b = nodes[v0_idx]
-        .build_create_mint_quote_action(&MintQuoteRequest {
-            amount_grains: 99_000,
-        })
+        .build_create_mint_quote_action(&test_mq_req(99_000))
         .unwrap();
     let prop_a = nodes[v0_idx].build_proposal(0, ts, act_a).unwrap();
     let (ad_a, env_a) = prop_a.digests();
@@ -5636,9 +5621,7 @@ fn pr1_review_fast_conf_reorg_distributed_accounting() {
     // 1. Create a small mint quote eligible for fast confirmations.
     let fast_amt = 40_000u64.min(nodes[0].config().l1_policy.fast_mint_max_grains);
     let mq_act = nodes[0]
-        .build_create_mint_quote_action(&MintQuoteRequest {
-            amount_grains: fast_amt,
-        })
+        .build_create_mint_quote_action(&test_mq_req(fast_amt))
         .unwrap();
     let mq = match run_bft_round(&nodes, &all, 0, ts, mq_act).0 {
         BftActionOutcome::MintQuote(q) => q,
@@ -5693,16 +5676,18 @@ fn pr1_review_fast_conf_reorg_distributed_accounting() {
         0,
         ts,
         BftAction::Mint {
-            req: MintRequest {
-                quote_id: mq.quote_id.clone(),
-                tree_id: 0,
-                outputs: vec![MintOutputSpec {
+            req: signed_mint_req(
+                &fed_id,
+                mq.quote_id.clone(),
+                0,
+                fast_amt,
+                vec![MintOutputSpec {
                     amount: fast_amt,
                     lock_hash: BEARER_LOCK_HASH,
                     note_id: note.note_id(),
                     recovery_hint: None,
                 }],
-            },
+            ),
         },
     );
 
@@ -6176,6 +6161,7 @@ fn pr1_review_gov_cert_replay_tier_guard_ttl_and_quote_sig_cap() {
                     + nodes[0].config().l1_policy.late_deposit_monitor_secs,
                 is_hot_address: true,
                 address: hot1_addr.clone(),
+                claim_pubkey: Some(test_claim_kp().0),
             },
         )
         .unwrap();
@@ -6201,6 +6187,7 @@ fn pr1_review_gov_cert_replay_tier_guard_ttl_and_quote_sig_cap() {
                 monitor_until_unix: u64::MAX,
                 is_hot_address: true,
                 address: hot1_addr.clone(),
+                claim_pubkey: Some(test_claim_kp().0),
             },
         )
         .unwrap();
@@ -6225,6 +6212,7 @@ fn pr1_review_gov_cert_replay_tier_guard_ttl_and_quote_sig_cap() {
                 monitor_until_unix: u64::MAX,
                 is_hot_address: true,
                 address: hot1_addr.clone(),
+                claim_pubkey: Some(test_claim_kp().0),
             },
         )
         .unwrap();
@@ -6249,6 +6237,7 @@ fn pr1_review_gov_cert_replay_tier_guard_ttl_and_quote_sig_cap() {
                 monitor_until_unix: ts + 1 + nodes[0].config().mint_quote_ttl_secs,
                 is_hot_address: true,
                 address: hot1_addr,
+                claim_pubkey: Some(test_claim_kp().0),
             },
         )
         .unwrap();
@@ -6313,9 +6302,7 @@ fn pr1_review_gov_cert_replay_tier_guard_ttl_and_quote_sig_cap() {
 
     // --- #5: Server-side verify_mint_quote_sigs vector cap ---
     let mq_act = nodes[0]
-        .build_create_mint_quote_action(&MintQuoteRequest {
-            amount_grains: 50_000,
-        })
+        .build_create_mint_quote_action(&test_mq_req(50_000))
         .unwrap();
     let (created_mq, _commit_qc) = match run_bft_round(&nodes, &all, 0, ts, mq_act) {
         (BftActionOutcome::MintQuote(q), cqc) => (q, cqc),
@@ -6860,9 +6847,7 @@ fn pentest_round2_distributed_expiry_and_oversized_deposit_auto_split() {
 
     // --- Fix #1: AdvanceClock deterministically expires unpaid mint & melt quotes ---
     let mq_exp_act = nodes[0]
-        .build_create_mint_quote_action(&MintQuoteRequest {
-            amount_grains: 50_000,
-        })
+        .build_create_mint_quote_action(&test_mq_req(50_000))
         .unwrap();
     let (mq_exp, _) = match run_bft_round(&nodes, &all, 0, ts, mq_exp_act) {
         (BftActionOutcome::MintQuote(q), cqc) => (q, cqc),
@@ -6927,9 +6912,7 @@ fn pentest_round2_distributed_expiry_and_oversized_deposit_auto_split() {
     // --- Fix #7: Oversized deposit (> max_mint_grains) auto-splits across primary + supplementals ---
     // Commit on quorum3 ([0, 1, 2]) while node 3 lags, then catch up node 3 via replay!
     let mq_big_act = nodes[0]
-        .build_create_mint_quote_action(&MintQuoteRequest {
-            amount_grains: 500_000,
-        })
+        .build_create_mint_quote_action(&test_mq_req(500_000))
         .unwrap();
     let (mq_big, _) = match run_bft_round(&nodes, &quorum3, 0, ts, mq_big_act) {
         (BftActionOutcome::MintQuote(q), cqc) => (q, cqc),
@@ -7075,9 +7058,7 @@ fn deposit_cap_enforced_across_bft_and_allows_late_overpayments() {
 
     // 1. Quote 1 (100k) and Quote 2 (100k) succeed -> open unpaid = 200k == cap.
     let act1 = nodes[0]
-        .build_create_mint_quote_action(&MintQuoteRequest {
-            amount_grains: 100_000,
-        })
+        .build_create_mint_quote_action(&test_mq_req(100_000))
         .unwrap();
     let (out1, _) = run_bft_round(&nodes, &all, 0, ts, act1);
     let mq1 = match out1 {
@@ -7086,9 +7067,7 @@ fn deposit_cap_enforced_across_bft_and_allows_late_overpayments() {
     };
 
     let act2 = nodes[0]
-        .build_create_mint_quote_action(&MintQuoteRequest {
-            amount_grains: 100_000,
-        })
+        .build_create_mint_quote_action(&test_mq_req(100_000))
         .unwrap();
     let (out2, _) = run_bft_round(&nodes, &all, 0, ts, act2);
     let mq2 = match out2 {
@@ -7098,9 +7077,7 @@ fn deposit_cap_enforced_across_bft_and_allows_late_overpayments() {
 
     // 2. Quote 3 (even 5k = DUST_FLOOR) MUST be rejected because 200k + 5k > 200k.
     let err3 = nodes[0]
-        .build_create_mint_quote_action(&MintQuoteRequest {
-            amount_grains: 5_000,
-        })
+        .build_create_mint_quote_action(&test_mq_req(5_000))
         .unwrap_err();
     assert!(
         err3.to_string().contains("max_total_deposits_grains"),
@@ -7135,6 +7112,7 @@ fn deposit_cap_enforced_across_bft_and_allows_late_overpayments() {
                 monitor_until_unix: ts + 200 + DEFAULT_LATE_DEPOSIT_MONITOR_SECS,
                 is_hot_address: true,
                 address: next_hot_addr,
+                claim_pubkey: Some(test_claim_kp().0),
             },
         )
         .unwrap();
@@ -7169,27 +7147,25 @@ fn deposit_cap_enforced_across_bft_and_allows_late_overpayments() {
         },
     );
     assert!(nodes[0]
-        .build_create_mint_quote_action(&MintQuoteRequest {
-            amount_grains: 5_000,
-        })
+        .build_create_mint_quote_action(&test_mq_req(5_000))
         .is_err());
 
     // 5. Issue eCash for Quote 1 (outstanding eCash = 100k + open unpaid = 100k) => still at 200k cap.
-    let mint_req = MintRequest {
-        quote_id: mq1.quote_id.clone(),
-        tree_id: 0,
-        outputs: vec![MintOutputSpec {
+    let mint_req = signed_mint_req(
+        &nodes[0].federation_id(),
+        mq1.quote_id.clone(),
+        0,
+        100_000,
+        vec![MintOutputSpec {
             amount: 100_000,
             lock_hash: BEARER_LOCK_HASH,
             note_id: compute_note_id(&[0x55; 32]),
             recovery_hint: None,
         }],
-    };
+    );
     let _ = run_bft_round(&nodes, &all, 0, ts, BftAction::Mint { req: mint_req });
     assert!(nodes[0]
-        .build_create_mint_quote_action(&MintQuoteRequest {
-            amount_grains: 5_000,
-        })
+        .build_create_mint_quote_action(&test_mq_req(5_000))
         .is_err());
 
     // 6. Expire Quote 2 via AdvanceClock -> total drops from 200k to 100k -> Quote 3 (100k) now succeeds!
@@ -7214,9 +7190,7 @@ fn deposit_cap_enforced_across_bft_and_allows_late_overpayments() {
         },
     );
     let act3 = nodes[0]
-        .build_create_mint_quote_action(&MintQuoteRequest {
-            amount_grains: 100_000,
-        })
+        .build_create_mint_quote_action(&test_mq_req(100_000))
         .unwrap();
     let (out3, _) = run_bft_round(&nodes, &all, 0, ts_after_exp, act3);
     let mq3 = match out3 {
@@ -7328,9 +7302,7 @@ fn propose_melt_batch_advances_next_batch_seq_past_committed_seq() {
 
     // Fund Hot Pool via normal deposit + mint so we have a spendable Hot UTXO + eCash note.
     let mq_act = nodes[0]
-        .build_create_mint_quote_action(&MintQuoteRequest {
-            amount_grains: 500_000,
-        })
+        .build_create_mint_quote_action(&test_mq_req(500_000))
         .unwrap();
     let (mq_out, _) = run_bft_round(&nodes, &all, 0, ts, mq_act);
     let mq = match mq_out {
@@ -7373,16 +7345,18 @@ fn propose_melt_batch_advances_next_batch_seq_past_committed_seq() {
         0,
         ts,
         BftAction::Mint {
-            req: MintRequest {
-                quote_id: mq.quote_id.clone(),
-                tree_id: 0,
-                outputs: vec![MintOutputSpec {
+            req: signed_mint_req(
+                &nodes[0].federation_id(),
+                mq.quote_id.clone(),
+                0,
+                500_000,
+                vec![MintOutputSpec {
                     amount: 500_000,
                     lock_hash: BEARER_LOCK_HASH,
                     note_id: note.note_id(),
                     recovery_hint: None,
                 }],
-            },
+            ),
         },
     );
     let mint_resp = match mint_out {
@@ -7518,9 +7492,7 @@ fn propose_melt_batch_rejects_far_ahead_or_non_canonical_batch_id() {
 
     // Fund Hot Pool via normal deposit + mint so we have a spendable Hot UTXO + eCash note.
     let mq_act = nodes[0]
-        .build_create_mint_quote_action(&MintQuoteRequest {
-            amount_grains: 500_000,
-        })
+        .build_create_mint_quote_action(&test_mq_req(500_000))
         .unwrap();
     let (mq_out, _) = run_bft_round(&nodes, &all, 0, ts, mq_act);
     let mq = match mq_out {
@@ -7563,16 +7535,18 @@ fn propose_melt_batch_rejects_far_ahead_or_non_canonical_batch_id() {
         0,
         ts,
         BftAction::Mint {
-            req: MintRequest {
-                quote_id: mq.quote_id.clone(),
-                tree_id: 0,
-                outputs: vec![MintOutputSpec {
+            req: signed_mint_req(
+                &nodes[0].federation_id(),
+                mq.quote_id.clone(),
+                0,
+                500_000,
+                vec![MintOutputSpec {
                     amount: 500_000,
                     lock_hash: BEARER_LOCK_HASH,
                     note_id: note.note_id(),
                     recovery_hint: None,
                 }],
-            },
+            ),
         },
     );
     let mint_resp = match mint_out {
@@ -7727,4 +7701,240 @@ fn parse_melt_batch_seq_accepts_only_canonical_ids() {
     assert_eq!(parse_melt_batch_seq("mb_00000000000000001"), None);
     assert_eq!(parse_melt_batch_seq("vt_refill_0000000000000001"), None);
     assert_eq!(parse_melt_batch_seq(""), None);
+}
+
+#[test]
+fn ghsa_95wp_bft_followers_reject_unauth_mint_and_legacy_replay_still_works() {
+    let rpc = MockScrupleL1Rpc::new(Network::Devnet);
+    let nodes = build_distributed_cluster(
+        Network::Devnet,
+        3,
+        4,
+        rpc.clone(),
+        TestDigestStarkVerifier,
+        None,
+    );
+    let all = [0usize, 1, 2, 3];
+    let fed_id = nodes[0].federation_id();
+    let ts = nodes[0].load_state().unwrap().epoch_timestamp;
+
+    // 1. Malicious leader proposing CreateMintQuote with claim_pubkey = None MUST be rejected by followers!
+    let (lidx, fidx) = dist_leader_and_follower(&nodes, 0);
+    let hot1_addr = {
+        let mut g = nodes[lidx].inner.lock().unwrap();
+        g.vault_keys
+            .derive_address(VaultTier::HotPayoutPool, 1)
+            .unwrap()
+            .address
+    };
+    let no_pk_prop = nodes[lidx]
+        .build_proposal(
+            0,
+            ts,
+            BftAction::CreateMintQuote {
+                quote_id: "mq_no_pk_attack".into(),
+                deposit_index: 1,
+                amount_grains: 50_000,
+                created_unix: ts,
+                expiry_unix: ts + nodes[0].config().mint_quote_ttl_secs,
+                monitor_until_unix: ts
+                    + nodes[0].config().mint_quote_ttl_secs
+                    + nodes[0].config().l1_policy.late_deposit_monitor_secs,
+                is_hot_address: true,
+                address: hot1_addr.clone(),
+                claim_pubkey: None,
+            },
+        )
+        .unwrap();
+    assert!(
+        matches!(
+            nodes[fidx].handle_prepare(&no_pk_prop),
+            Err(FedError::InvalidRequest(_))
+        ),
+        "BFT follower MUST reject live CreateMintQuote with claim_pubkey=None"
+    );
+
+    // 2. Create legitimate owner-bound quote and fund it -> PAID.
+    let quote = dist_create_mint_quote(&nodes, &all, 0, ts, 60_000);
+    assert_eq!(quote.claim_pubkey, Some(test_claim_kp().0));
+    let _ = dist_fund_and_confirm_deposit(&nodes, &all, &rpc, 0, ts, &quote, 60_000, false);
+
+    // 3. Malicious leader proposing BftAction::Mint with missing/forged/tampered claim_sig MUST be rejected by followers!
+    let (lidx2, fidx2) = dist_leader_and_follower(&nodes, 0);
+    let attacker_out = MintOutputSpec {
+        amount: 60_000,
+        lock_hash: BEARER_LOCK_HASH,
+        note_id: compute_note_id(&[0xEE; 32]),
+        recovery_hint: None,
+    };
+    let unsigned_mint = MintRequest {
+        quote_id: quote.quote_id.clone(),
+        tree_id: 0,
+        outputs: vec![attacker_out.clone()],
+        claim_sig: None,
+    };
+    let prop_unsigned = nodes[lidx2]
+        .build_proposal(0, ts, BftAction::Mint { req: unsigned_mint })
+        .unwrap();
+    assert!(
+        matches!(
+            nodes[fidx2].handle_prepare(&prop_unsigned),
+            Err(FedError::MintAuthFailed(_))
+        ),
+        "BFT follower MUST reject leader-proposed Mint with missing claim_sig"
+    );
+
+    let (_evil_pk, evil_sk) = generate_keypair_from_seed([0xFA; 32]);
+    let forged_digest = compute_mint_claim_digest(
+        &fed_id,
+        &quote.quote_id,
+        0,
+        60_000,
+        std::slice::from_ref(&attacker_out),
+    );
+    let forged_mint = MintRequest {
+        quote_id: quote.quote_id.clone(),
+        tree_id: 0,
+        outputs: vec![attacker_out.clone()],
+        claim_sig: Some(sign_message(&evil_sk, &forged_digest).unwrap()),
+    };
+    let prop_forged = nodes[lidx2]
+        .build_proposal(0, ts, BftAction::Mint { req: forged_mint })
+        .unwrap();
+    assert!(
+        matches!(
+            nodes[fidx2].handle_prepare(&prop_forged),
+            Err(FedError::MintAuthFailed(_))
+        ),
+        "BFT follower MUST reject leader-proposed Mint with forged claim_sig"
+    );
+
+    // 4. Legitimate owner's signed Mint commits cleanly across all 4 guardians.
+    let (_note, owner_req, mint_resp) =
+        dist_mint_single_bearer(&nodes, &all, 0, ts, &quote.quote_id, 60_000, [0x42; 32]);
+    assert_eq!(mint_resp.leaf_indices, vec![0]);
+
+    // 5. Cached idempotent retry with fresh signature returns cached response; unauthenticated returns MintAuthFailed;
+    //    valid owner with altered outputs returns Conflict.
+    let fresh_retry = signed_mint_req(
+        &fed_id,
+        quote.quote_id.clone(),
+        0,
+        60_000,
+        owner_req.outputs.clone(),
+    );
+    assert_eq!(
+        nodes[0].cached_mint_response(&fresh_retry).unwrap(),
+        Some(mint_resp)
+    );
+    let mut unauth_retry = owner_req.clone();
+    unauth_retry.claim_sig = None;
+    assert!(matches!(
+        nodes[0].cached_mint_response(&unauth_retry),
+        Err(FedError::MintAuthFailed(_))
+    ));
+    let altered_retry = signed_mint_req(
+        &fed_id,
+        quote.quote_id.clone(),
+        0,
+        60_000,
+        vec![attacker_out],
+    );
+    assert!(matches!(
+        nodes[0].cached_mint_response(&altered_retry),
+        Err(FedError::Conflict(_))
+    ));
+
+    // 6. Legacy pre-patch quote (claim_pubkey == None) fails closed on live mint (`MintAuthFailed`)!
+    let legacy_quote = StoredDepositQuote {
+        quote_id: "mq_0000000000000099".into(),
+        tier: VaultTier::HotPayoutPool,
+        derivation_index: 99,
+        address: hot1_addr,
+        addr_hash: [0x99; 32],
+        requested_amount_grains: 10_000,
+        credited_grains: 10_000,
+        confirmations: 6,
+        required_confirmations: 6,
+        state: MintQuoteState::Paid,
+        created_unix: ts,
+        expiry_unix: ts + 3_600,
+        monitor_until_unix: ts + 86_400,
+        l1_txid: Some([0x77; 32]),
+        used_fast_confirmations: false,
+        fast_reorg_absorbed: false,
+        issued_request_hash: None,
+        issued_response: None,
+        claim_pubkey: None,
+        guardian_sigs: Vec::new(),
+        credited_l1_txids: vec![[0x77; 32]],
+        additional_quote_ids: Vec::new(),
+    };
+    let wtx = nodes[0].storage.begin_write().unwrap();
+    FedStorage::write_deposit_in_wtx(&wtx, &legacy_quote).unwrap();
+    wtx.commit().unwrap();
+    let legacy_req = MintRequest {
+        quote_id: legacy_quote.quote_id.clone(),
+        tree_id: 0,
+        outputs: vec![MintOutputSpec {
+            amount: 10_000,
+            lock_hash: BEARER_LOCK_HASH,
+            note_id: compute_note_id(&[0x33; 32]),
+            recovery_hint: None,
+        }],
+        claim_sig: None,
+    };
+    assert!(
+        matches!(
+            nodes[0].pre_validate_mint(&legacy_req),
+            Err(FedError::MintAuthFailed(_))
+        ),
+        "legacy quote with claim_pubkey=None MUST fail closed on live mint"
+    );
+    // Historical BFT replay (`allow_legacy_replay = true`) still validates cleanly for pre-patch epochs.
+    let st0 = nodes[0].load_state().unwrap();
+    assert!(nodes[0]
+        .validate_mint_request(
+            &st0,
+            &legacy_req,
+            super::ecash::hash_mint_request(&legacy_req),
+            true
+        )
+        .is_ok());
+
+    // Legacy ALREADY-ISSUED quote (`claim_pubkey = None`, `state = Issued`):
+    // exact matching `issued_request_hash` returns the cached MintResponse, while a probe with
+    // altered outputs fails closed with MintAuthFailed (401) rather than leaking Conflict.
+    let legacy_req_hash = super::ecash::hash_mint_request(&legacy_req);
+    let cached_legacy_resp = MintResponse {
+        quote_id: legacy_quote.quote_id.clone(),
+        tree_id: 0,
+        leaf_indices: vec![99],
+        new_root: [0xAB; 32],
+        epoch_id: 1,
+        epoch_timestamp: ts,
+        guardian_sigs: Vec::new(),
+    };
+    let mut legacy_issued = legacy_quote;
+    legacy_issued.state = MintQuoteState::Issued;
+    legacy_issued.issued_request_hash = Some(legacy_req_hash);
+    legacy_issued.issued_response = Some(cached_legacy_resp.clone());
+    let wtx = nodes[0].storage.begin_write().unwrap();
+    FedStorage::write_deposit_in_wtx(&wtx, &legacy_issued).unwrap();
+    wtx.commit().unwrap();
+
+    assert_eq!(
+        nodes[0].cached_mint_response(&legacy_req).unwrap(),
+        Some(cached_legacy_resp),
+        "exact-hash retry of an already-ISSUED legacy quote must recover cached MintResponse"
+    );
+    let mut probe_legacy = legacy_req;
+    probe_legacy.outputs[0].note_id = compute_note_id(&[0x44; 32]);
+    assert!(
+        matches!(
+            nodes[0].cached_mint_response(&probe_legacy),
+            Err(FedError::MintAuthFailed(_))
+        ),
+        "altered-output probe of an already-ISSUED legacy quote must return MintAuthFailed"
+    );
 }

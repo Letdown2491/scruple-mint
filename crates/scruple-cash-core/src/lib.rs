@@ -25,22 +25,25 @@ pub use codec::{Decoder, Encoder};
 pub use crypto::{
     blake3_domain, blake3_hash, compute_commitment, compute_context_secret, compute_federation_id,
     compute_hints_hash, compute_hints_hash_with_refund, compute_melt_bind_digest,
-    compute_melt_bind_digest_with_refund, compute_mint_quote_attestation_digest, compute_note_id,
-    compute_nullifier, compute_spend_digest, compute_swap_bind_digest, epoch_attestation_digest,
-    merkle_leaf_hash, merkle_node_hash, validate_and_compute_mint_commitments,
-    validate_guardian_descriptors, Hash32, HintTag, Note, BEARER_LOCK_HASH, BIND_CONTEXT_MELT,
+    compute_melt_bind_digest_with_refund, compute_mint_claim_digest,
+    compute_mint_quote_attestation_digest, compute_mint_quote_attestation_digest_for,
+    compute_note_id, compute_nullifier, compute_spend_digest, compute_swap_bind_digest,
+    epoch_attestation_digest, merkle_leaf_hash, merkle_node_hash,
+    validate_and_compute_mint_commitments, validate_guardian_descriptors,
+    verify_mint_claim_signature, Hash32, HintTag, Note, BEARER_LOCK_HASH, BIND_CONTEXT_MELT,
     BIND_CONTEXT_SWAP, DOMAIN_BIND, DOMAIN_COMMITMENT, DOMAIN_CONTEXT, DOMAIN_EPOCH_ATTEST,
     DOMAIN_FEDERATION, DOMAIN_HINT, DOMAIN_HTLC, DOMAIN_MERKLE_LEAF, DOMAIN_MERKLE_NODE,
-    DOMAIN_MINT_QUOTE, DOMAIN_NOTE_ID, DOMAIN_NULLIFIER, DOMAIN_P2PK, DOMAIN_SECRET, DOMAIN_SPEND,
-    DOMAIN_TOKEN, HASH_LEN, MLDSA65_BFT_CONTEXT, REFUND_HINT_SENTINEL,
+    DOMAIN_MINT_CLAIM, DOMAIN_MINT_CLAIM_HD, DOMAIN_MINT_QUOTE, DOMAIN_MINT_QUOTE_V2,
+    DOMAIN_NOTE_ID, DOMAIN_NULLIFIER, DOMAIN_P2PK, DOMAIN_SECRET, DOMAIN_SPEND, DOMAIN_TOKEN,
+    HASH_LEN, MLDSA65_BFT_CONTEXT, REFUND_HINT_SENTINEL,
 };
 pub use error::{CoreError, CoreResult};
 pub use hd::{
     decrypt_recovery_hint, derive_hint_key, derive_hint_nonce, derive_hint_nonce_for_payload,
-    derive_hint_tag, derive_note_secret, encrypt_recovery_hint, generate_mnemonic_24,
-    mnemonic_to_master_seed, parse_mnemonic_24, validate_recovery_hint_ciphertext,
-    MonotonicCounterTracker, RecoveryHintPlaintext, HINT_CIPHERTEXT_LEN,
-    HINT_LEGACY_CIPHERTEXT_LEN, HINT_NONCE_LEN, HINT_PLAINTEXT_LEN,
+    derive_hint_tag, derive_mint_claim_keypair, derive_note_secret, encrypt_recovery_hint,
+    generate_mnemonic_24, mnemonic_to_master_seed, parse_mnemonic_24,
+    validate_recovery_hint_ciphertext, MonotonicCounterTracker, RecoveryHintPlaintext,
+    HINT_CIPHERTEXT_LEN, HINT_LEGACY_CIPHERTEXT_LEN, HINT_NONCE_LEN, HINT_PLAINTEXT_LEN,
 };
 pub use locks::{
     compute_htlc_digest, verify_lock_spend, HtlcLock, HtlcWitness, LockAuthorization,

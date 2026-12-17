@@ -10,7 +10,8 @@ use tokio::net::TcpListener;
 use tokio::sync::watch;
 
 use common::{
-    build_test_melt_request, build_test_swap_request, fund_address_on_rpc, TestHttpClient,
+    build_test_melt_request, build_test_swap_request, fund_address_on_rpc, sign_test_mint_request,
+    test_claim_keypair, TestHttpClient,
 };
 use scruple_cash_core::{
     compute_commitment, compute_melt_bind_digest, compute_note_id, compute_nullifier,
@@ -162,6 +163,7 @@ async fn assert_quote_burst_2_ok_3rd_429(
             .headers(headers_for(i))
             .json(&MintQuoteRequest {
                 amount_grains: 50_000,
+                claim_pubkey: test_claim_keypair().0,
             })
             .send()
             .await
@@ -266,7 +268,7 @@ async fn all_sip0002_endpoints_errors_idempotency_and_offlock_caps() {
     let secret0: Hash32 = [0xA1; 32];
     let note_id0 = compute_note_id(&secret0);
     let hint0 = encrypt_recovery_hint(&secret0, 200_000, &BEARER_LOCK_HASH).unwrap();
-    let mint_req = MintRequest {
+    let mut mint_req = MintRequest {
         quote_id: quote.quote_id.clone(),
         tree_id: 0,
         outputs: vec![MintOutputSpec {
@@ -275,7 +277,14 @@ async fn all_sip0002_endpoints_errors_idempotency_and_offlock_caps() {
             note_id: note_id0,
             recovery_hint: Some(hint0.clone()),
         }],
+        claim_sig: None,
     };
+    sign_test_mint_request(
+        &info.federation_id,
+        200_000,
+        &mut mint_req,
+        &test_claim_keypair().1,
+    );
     let resp402 = client
         .post_raw(&format!("{}/v1/mint/xsl", srv.base_url), &mint_req)
         .await;
@@ -306,6 +315,12 @@ async fn all_sip0002_endpoints_errors_idempotency_and_offlock_caps() {
 
     let mut conflict_mint = mint_req.clone();
     conflict_mint.outputs[0].note_id = [0xFF; 32];
+    sign_test_mint_request(
+        &info.federation_id,
+        200_000,
+        &mut conflict_mint,
+        &test_claim_keypair().1,
+    );
     let resp409 = client
         .post_raw(&format!("{}/v1/mint/xsl", srv.base_url), &conflict_mint)
         .await;
@@ -447,6 +462,7 @@ async fn all_sip0002_endpoints_errors_idempotency_and_offlock_caps() {
             &format!("{}/v1/mint/quote/xsl", srv.base_url),
             &MintQuoteRequest {
                 amount_grains: 10_000,
+                claim_pubkey: test_claim_keypair().0,
             },
         )
         .await;
@@ -473,6 +489,7 @@ async fn per_ip_rate_limiting_returns_429_and_background_sync_marks_paid() {
             &format!("{}/v1/mint/quote/xsl", srv.base_url),
             &MintQuoteRequest {
                 amount_grains: 25_000,
+                claim_pubkey: test_claim_keypair().0,
             },
         )
         .await;
@@ -482,6 +499,7 @@ async fn per_ip_rate_limiting_returns_429_and_background_sync_marks_paid() {
             &format!("{}/v1/mint/quote/xsl", srv.base_url),
             &MintQuoteRequest {
                 amount_grains: 25_000,
+                claim_pubkey: test_claim_keypair().0,
             },
         )
         .await;
@@ -823,6 +841,7 @@ async fn wave2_m1_xff_rightmost_ip_rate_limit_prevents_leftmost_spoofing() {
         .header("x-forwarded-for", "10.0.0.99, 203.0.113.7")
         .json(&MintQuoteRequest {
             amount_grains: 50_000,
+            claim_pubkey: test_claim_keypair().0,
         })
         .send()
         .await
@@ -932,6 +951,7 @@ async fn pentest_quote_cap_per_ip_limits_and_melt_quote_cap() {
             .header("x-forwarded-for", "198.51.100.10")
             .json(&MintQuoteRequest {
                 amount_grains: 50_000,
+                claim_pubkey: test_claim_keypair().0,
             })
             .send()
             .await
@@ -946,6 +966,7 @@ async fn pentest_quote_cap_per_ip_limits_and_melt_quote_cap() {
         .header("x-forwarded-for", "198.51.100.10")
         .json(&MintQuoteRequest {
             amount_grains: 50_000,
+            claim_pubkey: test_claim_keypair().0,
         })
         .send()
         .await
@@ -962,6 +983,7 @@ async fn pentest_quote_cap_per_ip_limits_and_melt_quote_cap() {
         .header("x-forwarded-for", "198.51.100.20")
         .json(&MintQuoteRequest {
             amount_grains: 50_000,
+            claim_pubkey: test_claim_keypair().0,
         })
         .send()
         .await
@@ -983,6 +1005,7 @@ async fn pentest_quote_cap_per_ip_limits_and_melt_quote_cap() {
         .header("x-forwarded-for", "198.51.100.10")
         .json(&MintQuoteRequest {
             amount_grains: 50_000,
+            claim_pubkey: test_claim_keypair().0,
         })
         .send()
         .await
@@ -1038,6 +1061,7 @@ async fn concurrent_per_ip_quote_cap_toctou_is_strictly_enforced() {
     let mint_url = format!("{}/v1/mint/quote/xsl", srv.base_url);
     let mint_body = MintQuoteRequest {
         amount_grains: 50_000,
+        claim_pubkey: test_claim_keypair().0,
     };
     for _ in 0..7 {
         let r = client
@@ -1157,6 +1181,7 @@ async fn conflicting_nullifier_spend_returns_spent_or_pending_not_generic_confli
         .post(format!("{}/v1/mint/quote/xsl", srv.base_url))
         .json(&MintQuoteRequest {
             amount_grains: 200_000,
+            claim_pubkey: test_claim_keypair().0,
         })
         .send()
         .await
@@ -1174,26 +1199,29 @@ async fn conflicting_nullifier_spend_returns_spent_or_pending_not_generic_confli
     let secret_b = [0x22u8; 32];
     let note_id_a = compute_note_id(&secret_a);
     let note_id_b = compute_note_id(&secret_b);
+    let mut mint_req = MintRequest {
+        quote_id: quote.quote_id.clone(),
+        tree_id: 0,
+        outputs: vec![
+            MintOutputSpec {
+                amount: 100_000,
+                lock_hash: BEARER_LOCK_HASH,
+                note_id: note_id_a,
+                recovery_hint: None,
+            },
+            MintOutputSpec {
+                amount: 100_000,
+                lock_hash: BEARER_LOCK_HASH,
+                note_id: note_id_b,
+                recovery_hint: None,
+            },
+        ],
+        claim_sig: None,
+    };
+    sign_test_mint_request(&fed_id, 200_000, &mut mint_req, &test_claim_keypair().1);
     let mint_resp: MintResponse = client
         .post(format!("{}/v1/mint/xsl", srv.base_url))
-        .json(&MintRequest {
-            quote_id: quote.quote_id.clone(),
-            tree_id: 0,
-            outputs: vec![
-                MintOutputSpec {
-                    amount: 100_000,
-                    lock_hash: BEARER_LOCK_HASH,
-                    note_id: note_id_a,
-                    recovery_hint: None,
-                },
-                MintOutputSpec {
-                    amount: 100_000,
-                    lock_hash: BEARER_LOCK_HASH,
-                    note_id: note_id_b,
-                    recovery_hint: None,
-                },
-            ],
-        })
+        .json(&mint_req)
         .send()
         .await
         .unwrap()
@@ -1484,6 +1512,7 @@ async fn recovery_hint_ciphertext_length_enforced_across_mint_swap_and_melt() {
         .post(format!("{}/v1/mint/quote/xsl", srv.base_url))
         .json(&MintQuoteRequest {
             amount_grains: 100_000,
+            claim_pubkey: test_claim_keypair().0,
         })
         .send()
         .await
@@ -1507,18 +1536,21 @@ async fn recovery_hint_ciphertext_length_enforced_across_mint_swap_and_melt() {
         tag: [0xAB; 16],
         ciphertext: vec![0xCD; 200],
     };
+    let mut bad_mint_req = MintRequest {
+        quote_id: quote.quote_id.clone(),
+        tree_id: 0,
+        outputs: vec![MintOutputSpec {
+            amount: 100_000,
+            lock_hash: BEARER_LOCK_HASH,
+            note_id,
+            recovery_hint: Some(bad_hint.clone()),
+        }],
+        claim_sig: None,
+    };
+    sign_test_mint_request(&fed_id, 100_000, &mut bad_mint_req, &test_claim_keypair().1);
     let r_bad_mint = client
         .post(format!("{}/v1/mint/xsl", srv.base_url))
-        .json(&MintRequest {
-            quote_id: quote.quote_id.clone(),
-            tree_id: 0,
-            outputs: vec![MintOutputSpec {
-                amount: 100_000,
-                lock_hash: BEARER_LOCK_HASH,
-                note_id,
-                recovery_hint: Some(bad_hint.clone()),
-            }],
-        })
+        .json(&bad_mint_req)
         .send()
         .await
         .unwrap();
@@ -1527,18 +1559,21 @@ async fn recovery_hint_ciphertext_length_enforced_across_mint_swap_and_melt() {
     assert_eq!(err_mint.code, error_codes::INVALID_REQUEST);
 
     // Mint with valid 68 B v2 ciphertext succeeds.
+    let mut ok_mint_req = MintRequest {
+        quote_id: quote.quote_id.clone(),
+        tree_id: 0,
+        outputs: vec![MintOutputSpec {
+            amount: 100_000,
+            lock_hash: BEARER_LOCK_HASH,
+            note_id,
+            recovery_hint: Some(valid_v2_hint),
+        }],
+        claim_sig: None,
+    };
+    sign_test_mint_request(&fed_id, 100_000, &mut ok_mint_req, &test_claim_keypair().1);
     let r_ok_mint = client
         .post(format!("{}/v1/mint/xsl", srv.base_url))
-        .json(&MintRequest {
-            quote_id: quote.quote_id.clone(),
-            tree_id: 0,
-            outputs: vec![MintOutputSpec {
-                amount: 100_000,
-                lock_hash: BEARER_LOCK_HASH,
-                note_id,
-                recovery_hint: Some(valid_v2_hint),
-            }],
-        })
+        .json(&ok_mint_req)
         .send()
         .await
         .unwrap();
@@ -1632,6 +1667,152 @@ async fn recovery_hint_ciphertext_length_enforced_across_mint_swap_and_melt() {
     assert_eq!(r_bad_melt.status(), 400);
     let err_melt: ErrorBody = r_bad_melt.json().await.unwrap();
     assert_eq!(err_melt.code, error_codes::INVALID_REQUEST);
+
+    let _ = srv.shutdown_tx.send(true);
+}
+
+#[tokio::test]
+async fn ghsa_95wp_http_mint_requires_valid_owner_signature() {
+    let srv = spawn_test_server(ApiConfig {
+        rate_limit: RateLimitConfig::permissive(),
+        ..ApiConfig::default()
+    })
+    .await;
+    let client = TestHttpClient::new();
+    let fed_id = srv.engine.federation_id();
+
+    // 1. POST /v1/mint/quote/xsl rejects invalid SQIsign curve pubkey with 400.
+    let bad_pk_resp = client
+        .post_raw(
+            &format!("{}/v1/mint/quote/xsl", srv.base_url),
+            &MintQuoteRequest {
+                amount_grains: 50_000,
+                claim_pubkey: [0xFFu8; scruple_cash_core::PK_LEN],
+            },
+        )
+        .await;
+    assert_eq!(bad_pk_resp.status(), 400);
+
+    // 2. Valid quote uses unpredictable 128-bit random ID (mq_<32 hex>) and echoes bound claim_pubkey.
+    let (owner_pk, owner_sk) = test_claim_keypair();
+    let (_attacker_pk, attacker_sk) = scruple_cash_core::generate_keypair_from_seed([0xE1u8; 32]);
+    let q1 = client.create_mint_quote(&srv.base_url, 50_000).await;
+    let q2 = client.create_mint_quote(&srv.base_url, 50_000).await;
+    assert_eq!(q1.claim_pubkey, Some(*owner_pk));
+    assert!(
+        q1.quote_id.starts_with("mq_") && q1.quote_id.len() == 3 + 32,
+        "expected mq_<32 hex> random quote_id, got {}",
+        q1.quote_id
+    );
+    assert_ne!(q1.quote_id, q2.quote_id);
+    assert_ne!(q1.quote_id, "mq_0000000000000001");
+
+    // Fund q1 -> PAID.
+    fund_address_on_rpc(&srv.rpc, &q1.address, Network::Devnet, 50_000, 3);
+    srv.engine.tick_l1_sync().unwrap();
+    let paid = client.get_mint_quote(&srv.base_url, &q1.quote_id).await;
+    assert_eq!(paid.state, MintQuoteState::Paid);
+
+    let owner_out = MintOutputSpec {
+        amount: 50_000,
+        lock_hash: BEARER_LOCK_HASH,
+        note_id: compute_note_id(&[0x11u8; 32]),
+        recovery_hint: None,
+    };
+    let attacker_out = MintOutputSpec {
+        amount: 50_000,
+        lock_hash: BEARER_LOCK_HASH,
+        note_id: compute_note_id(&[0x99u8; 32]),
+        recovery_hint: None,
+    };
+
+    // 3a. Missing claim_sig -> 401 Unauthorized (MINT_AUTH_FAILED), no state mutation.
+    let unsigned_req = MintRequest {
+        quote_id: q1.quote_id.clone(),
+        tree_id: 0,
+        outputs: vec![attacker_out.clone()],
+        claim_sig: None,
+    };
+    let r_missing = client
+        .post_raw(&format!("{}/v1/mint/xsl", srv.base_url), &unsigned_req)
+        .await;
+    assert_eq!(r_missing.status(), 401);
+    assert_eq!(
+        r_missing.json::<ErrorBody>().await.unwrap().code,
+        error_codes::MINT_AUTH_FAILED
+    );
+
+    // 3b. Attacker-signed claim_sig -> 401 Unauthorized, no state mutation.
+    let mut attacker_req = unsigned_req.clone();
+    sign_test_mint_request(&fed_id, 50_000, &mut attacker_req, attacker_sk.as_ref());
+    let r_forged = client
+        .post_raw(&format!("{}/v1/mint/xsl", srv.base_url), &attacker_req)
+        .await;
+    assert_eq!(r_forged.status(), 401);
+    assert_eq!(
+        r_forged.json::<ErrorBody>().await.unwrap().code,
+        error_codes::MINT_AUTH_FAILED
+    );
+
+    // 3c. Owner's valid signature replayed over tampered outputs -> 401 Unauthorized.
+    let mut owner_req = MintRequest {
+        quote_id: q1.quote_id.clone(),
+        tree_id: 0,
+        outputs: vec![owner_out.clone()],
+        claim_sig: None,
+    };
+    sign_test_mint_request(&fed_id, 50_000, &mut owner_req, owner_sk);
+    let mut tampered_req = owner_req.clone();
+    tampered_req.outputs[0].note_id = attacker_out.note_id;
+    let r_tampered = client
+        .post_raw(&format!("{}/v1/mint/xsl", srv.base_url), &tampered_req)
+        .await;
+    assert_eq!(r_tampered.status(), 401);
+    assert_eq!(
+        r_tampered.json::<ErrorBody>().await.unwrap().code,
+        error_codes::MINT_AUTH_FAILED
+    );
+
+    // Verify tree and quote state remained completely untouched.
+    let still_paid = client.get_mint_quote(&srv.base_url, &q1.quote_id).await;
+    assert_eq!(still_paid.state, MintQuoteState::Paid);
+    let root_before: MerkleRootResponse = client
+        .get_json(&format!("{}/v1/merkle/root/0", srv.base_url))
+        .await;
+    assert_eq!(root_before.leaf_count, 0);
+
+    // 4. Legitimate owner mint succeeds -> 200 OK.
+    let mint_resp: MintResponse = client
+        .post_json(&format!("{}/v1/mint/xsl", srv.base_url), &owner_req)
+        .await;
+    assert_eq!(mint_resp.leaf_indices, vec![0]);
+
+    // 5. Legitimate owner idempotent retry with a FRESH randomized SQIsign signature returns cached 200 OK.
+    let mut fresh_retry = owner_req.clone();
+    sign_test_mint_request(&fed_id, 50_000, &mut fresh_retry, owner_sk);
+    let retry_resp: MintResponse = client
+        .post_json(&format!("{}/v1/mint/xsl", srv.base_url), &fresh_retry)
+        .await;
+    assert_eq!(retry_resp, mint_resp);
+
+    // 6. Unauthenticated probe against already-ISSUED quote returns 401 (does NOT leak cached response).
+    let r_unauth_issued = client
+        .post_raw(&format!("{}/v1/mint/xsl", srv.base_url), &unsigned_req)
+        .await;
+    assert_eq!(r_unauth_issued.status(), 401);
+
+    // 7. Legitimate owner retry with DIFFERENT outputs and valid signature returns 409 Conflict.
+    let mut altered_owner_req = owner_req.clone();
+    altered_owner_req.outputs[0].note_id = compute_note_id(&[0x22u8; 32]);
+    sign_test_mint_request(&fed_id, 50_000, &mut altered_owner_req, owner_sk);
+    let r_conflict = client
+        .post_raw(&format!("{}/v1/mint/xsl", srv.base_url), &altered_owner_req)
+        .await;
+    assert_eq!(r_conflict.status(), 409);
+    assert_eq!(
+        r_conflict.json::<ErrorBody>().await.unwrap().code,
+        error_codes::CONFLICT
+    );
 
     let _ = srv.shutdown_tx.send(true);
 }
