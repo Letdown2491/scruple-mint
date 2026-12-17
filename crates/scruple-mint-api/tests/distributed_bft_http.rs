@@ -1634,6 +1634,16 @@ async fn distributed_l1_sync_leader_does_not_starve_confirmations_or_deposits_be
         assert!(q.confirmations >= 2);
     }
 
+    // Pin consensus clock to current wall time so the fresh-idle check below does not depend on
+    // how long earlier test steps took on a loaded CI runner.
+    let leader_idx = current_leader_idx(&nodes).await;
+    let pinned_ts = nodes[leader_idx]
+        .driver
+        .tick_distributed_clock()
+        .await
+        .unwrap()
+        .unwrap_or(bootstrapped_ts);
+
     // Fresh idle tick (lag < DEFAULT_CLOCK_MAX_LAG_SECS) MUST NOT churn empty AdvanceClock epochs.
     let leader_idx = current_leader_idx(&nodes).await;
     let seq_before_fresh_idle = nodes[leader_idx]
@@ -1667,9 +1677,7 @@ async fn distributed_l1_sync_leader_does_not_starve_confirmations_or_deposits_be
         .tick_distributed_l1_sync_leader(1)
         .await;
     assert!(
-        idle_tick
-            .clock_advanced_to
-            .is_some_and(|ts| ts > bootstrapped_ts),
+        idle_tick.clock_advanced_to.is_some_and(|ts| ts > pinned_ts),
         "stale idle leader sync tick must advance consensus clock, got {idle_tick:?}"
     );
 

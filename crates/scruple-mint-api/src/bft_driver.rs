@@ -85,10 +85,11 @@ pub const DEFAULT_SUB_RPC_TIMEOUT: Duration = Duration::from_secs(2);
 pub const DEFAULT_DEPOSIT_OBS_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Default inactivity threshold after which followers initiate a watchdog view-change if no BFT
-/// epoch progress is observed from the current leader (H5). Set to 2x `DEFAULT_CLOCK_MAX_LAG_SECS`
-/// so quiet clusters pulsing idle `AdvanceClock` heartbeats every ~30-40s never trigger spurious
-/// view-changes, while client-forwarded requests still fail over immediately on peer timeouts.
-pub const DEFAULT_LEADER_INACTIVITY_TIMEOUT: Duration = Duration::from_secs(60);
+/// epoch progress is observed from the current leader (H5). Sized comfortably above the worst-case
+/// idle observation window (`DEFAULT_CLOCK_MAX_LAG_SECS` + leader `l1_sync` + follower `l1_sync`,
+/// ~50s at defaults) so quiet clusters pulsing idle `AdvanceClock` heartbeats never trigger
+/// spurious view-changes, while client-forwarded requests still fail over immediately on timeouts.
+pub const DEFAULT_LEADER_INACTIVITY_TIMEOUT: Duration = Duration::from_secs(90);
 
 /// Default maximum lag (seconds) between wall-clock time and BFT consensus `epoch_timestamp`
 /// before the distributed L1 sync loop interleaves `AdvanceClock` ahead of L1 state work.
