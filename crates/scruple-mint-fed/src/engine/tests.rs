@@ -7901,4 +7901,40 @@ fn ghsa_95wp_bft_followers_reject_unauth_mint_and_legacy_replay_still_works() {
             true
         )
         .is_ok());
+
+    // Legacy ALREADY-ISSUED quote (`claim_pubkey = None`, `state = Issued`):
+    // exact matching `issued_request_hash` returns the cached MintResponse, while a probe with
+    // altered outputs fails closed with MintAuthFailed (401) rather than leaking Conflict.
+    let legacy_req_hash = super::ecash::hash_mint_request(&legacy_req);
+    let cached_legacy_resp = MintResponse {
+        quote_id: legacy_quote.quote_id.clone(),
+        tree_id: 0,
+        leaf_indices: vec![99],
+        new_root: [0xAB; 32],
+        epoch_id: 1,
+        epoch_timestamp: ts,
+        guardian_sigs: Vec::new(),
+    };
+    let mut legacy_issued = legacy_quote;
+    legacy_issued.state = MintQuoteState::Issued;
+    legacy_issued.issued_request_hash = Some(legacy_req_hash);
+    legacy_issued.issued_response = Some(cached_legacy_resp.clone());
+    let wtx = nodes[0].storage.begin_write().unwrap();
+    FedStorage::write_deposit_in_wtx(&wtx, &legacy_issued).unwrap();
+    wtx.commit().unwrap();
+
+    assert_eq!(
+        nodes[0].cached_mint_response(&legacy_req).unwrap(),
+        Some(cached_legacy_resp),
+        "exact-hash retry of an already-ISSUED legacy quote must recover cached MintResponse"
+    );
+    let mut probe_legacy = legacy_req;
+    probe_legacy.outputs[0].note_id = compute_note_id(&[0x44; 32]);
+    assert!(
+        matches!(
+            nodes[0].cached_mint_response(&probe_legacy),
+            Err(FedError::MintAuthFailed(_))
+        ),
+        "altered-output probe of an already-ISSUED legacy quote must return MintAuthFailed"
+    );
 }

@@ -271,3 +271,16 @@ curl -s https://g1.example.com/v1/info | jq .bft_epoch_seq
   gov sign --nonce 2 --max-epoch-seq <BFT_EPOCH_SEQ + 300> --out ./mig-g1.json \
   enter-migrating --target-fed-id <NEW_FED_ID_64_HEX> --deadline-unix <UNIX_TS>
 ```
+
+### Upgrading a Live Multi-Server Federation (Protocol / BFT Action Changes)
+
+Whenever a release changes serialized `BftAction` variants, `MintQuote` / `MintRequest` fields, or consensus validation rules (such as owner-bound mint quotes and SQIsign `claim_sig` verification):
+
+1. **Do NOT run a mixed-version BFT fleet for live minting:** Old and new guardians compute different `action_digest` values or enforce different validation rules (an unpatched quorum could still accept unauthenticated mints while patched guardians reject them).
+2. **Drain & cutover procedure:**
+   - Pause public mint ingress (`POST /v1/mint/quote/xsl` and `POST /v1/mint/xsl`) at the reverse proxy across all guardians and confirm no unclaimed `PAID` pre-upgrade quotes remain open.
+   - Stop all $N$ guardians, deploy the upgraded `scruple-mint` binary on every guardian, and start all $N$ guardians together so the full quorum enforces the new consensus rules simultaneously.
+   - Ship updated `scruple-cash` CLI / wallet SDK releases alongside the guardian rollout (`POST /v1/mint/quote/xsl` requires `claim_pubkey` and v2 guardian attestations).
+3. **Legacy quote & historical log compatibility:**
+   - Existing `redb` deposit records and historical pre-upgrade BFT epoch logs deserialize and replay cleanly (`#[serde(default)]`).
+   - Already-`ISSUED` legacy quotes still serve their cached `MintResponse` on exact-hash idempotent retries, while any unissued `PAID` legacy quote (or future late L1 deposit arriving on a pre-upgrade `claim_pubkey: None` deposit address) fails closed with HTTP `401` (`1007 MINT_AUTH_FAILED`) to prevent unauthenticated theft and requires operator-assisted recovery.

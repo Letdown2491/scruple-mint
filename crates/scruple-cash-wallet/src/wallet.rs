@@ -70,6 +70,14 @@ pub const USER_LOCK_SQISIGN_ACCOUNT: u32 = 2;
 /// absurd fee-burn spikes even on single-host endpoints (H6).
 pub const MAX_REASONABLE_SWAP_FEE_GRAINS: u64 = 100_000;
 
+/// Default forward/backward scan radius around `mint_claim_counters` when resolving a quote's
+/// SQIsign `claim_pubkey` without a cached `claim_key_index` (e.g. after BIP-39 restore).
+pub const DEFAULT_MINT_CLAIM_SCAN_RADIUS: u32 = 64;
+
+/// Hard upper bound on fallback SQIsign key derivations during a single `resolve_mint_claim_secret`
+/// call so foreign quote IDs cannot trigger unbounded CPU work.
+pub const MAX_MINT_CLAIM_SCAN_BUDGET: u32 = 256;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ReceiveMode {
     Plain,
@@ -976,6 +984,7 @@ impl Wallet {
         &self,
         fed_id: &Hash32,
         quote: &MintQuote,
+        explicit_claim_key_index: Option<u32>,
     ) -> WalletResult<(Option<u32>, Zeroizing<Vec<u8>>)> {
         let expected_pk = quote.claim_pubkey.ok_or_else(|| {
             WalletError::InvalidResponse(format!(
@@ -983,14 +992,19 @@ impl Wallet {
                 quote.quote_id
             ))
         })?;
-        let mut candidates = Vec::with_capacity(3);
+        let mut candidates = Vec::with_capacity(4);
+        if let Some(idx) = explicit_claim_key_index {
+            candidates.push(idx);
+        }
         if let Some(idx) = self
             .data
             .pending_mint_quotes
             .get(&quote.quote_id)
             .and_then(|r| r.claim_key_index)
         {
-            candidates.push(idx);
+            if !candidates.contains(&idx) {
+                candidates.push(idx);
+            }
         }
         if let Some(parent_id) = quote.quote_id.split("_ext_").next() {
             if parent_id != quote.quote_id {
@@ -1039,11 +1053,45 @@ impl Wallet {
             .get(&fed_key)
             .copied()
             .unwrap_or(0);
-        let scan_limit = current.saturating_add(4).min(32);
-        for idx in 0..scan_limit {
-            if candidates.contains(&idx) {
-                continue;
+
+        // Scan outward from `current` (no artificial 32-index ceiling) so both high-counter
+        // wallets and BIP-39 restored wallets resolve indices near or below `current` cleanly,
+        // while keeping total SQIsign key derivations bounded by `MAX_MINT_CLAIM_SCAN_BUDGET`.
+        let mut scan_order: Vec<u32> = Vec::with_capacity(MAX_MINT_CLAIM_SCAN_BUDGET as usize);
+        let mut seen = BTreeSet::new();
+        for &c in &candidates {
+            seen.insert(c);
+        }
+        let mut push_idx = |idx: u32| -> bool {
+            if (scan_order.len() as u32) >= MAX_MINT_CLAIM_SCAN_BUDGET {
+                return false;
             }
+            if seen.insert(idx) {
+                scan_order.push(idx);
+            }
+            (scan_order.len() as u32) < MAX_MINT_CLAIM_SCAN_BUDGET
+        };
+        push_idx(current);
+        for offset in 1..=DEFAULT_MINT_CLAIM_SCAN_RADIUS {
+            if let Some(below) = current.checked_sub(offset) {
+                if !push_idx(below) {
+                    break;
+                }
+            }
+            if let Some(above) = current.checked_add(offset) {
+                if !push_idx(above) {
+                    break;
+                }
+            }
+        }
+        if current > DEFAULT_MINT_CLAIM_SCAN_RADIUS {
+            for below in (0..current - DEFAULT_MINT_CLAIM_SCAN_RADIUS).rev() {
+                if !push_idx(below) {
+                    break;
+                }
+            }
+        }
+        for idx in scan_order {
             let (pk, sk) = derive_mint_claim_keypair(&self.master_seed, fed_id, idx);
             if pk == expected_pk {
                 return Ok((Some(idx), sk));
@@ -1269,20 +1317,46 @@ impl Wallet {
         fed_id: &Hash32,
         quote_id: &str,
     ) -> WalletResult<(WalletNote, MintResponse)> {
+        self.mint_with_optional_claim_index(fed_id, quote_id, None)
+            .await
+    }
+
+    /// Mint eCash notes for a `PAID` deposit quote using an explicit SQIsign `claim_key_index`
+    /// hint (useful after BIP-39 restore if the quote's derivation index lies outside the default
+    /// automatic scan window).
+    pub async fn mint_with_claim_key_index(
+        &mut self,
+        fed_id: &Hash32,
+        quote_id: &str,
+        claim_key_index: u32,
+    ) -> WalletResult<(WalletNote, MintResponse)> {
+        self.mint_with_optional_claim_index(fed_id, quote_id, Some(claim_key_index))
+            .await
+    }
+
+    async fn mint_with_optional_claim_index(
+        &mut self,
+        fed_id: &Hash32,
+        quote_id: &str,
+        explicit_claim_key_index: Option<u32>,
+    ) -> WalletResult<(WalletNote, MintResponse)> {
         let quote = self.poll_mint_quote(fed_id, quote_id).await?;
         if quote.state == MintQuoteState::Issued && !self.has_allocated_mint_counter(quote_id) {
             if let Some(sup) = self
                 .find_mintable_supplemental_quote(fed_id, &quote.additional_quote_ids)
                 .await
             {
-                return self.mint_exact_with_quote(fed_id, sup).await;
+                return self
+                    .mint_exact_with_quote(fed_id, sup, explicit_claim_key_index)
+                    .await;
             }
             return Err(WalletError::InvalidArgument(format!(
                 "mint quote {quote_id} is already Issued and has no PAID supplemental quotes"
             )));
         }
 
-        self.mint_exact_with_quote(fed_id, quote).await
+        self.mint_exact_with_quote(fed_id, quote, explicit_claim_key_index)
+            .await
     }
 
     async fn find_mintable_supplemental_quote(
@@ -1364,6 +1438,7 @@ impl Wallet {
         &mut self,
         fed_id: &Hash32,
         quote: MintQuote,
+        explicit_claim_key_index: Option<u32>,
     ) -> WalletResult<(WalletNote, MintResponse)> {
         let quote_id = quote.quote_id.as_str();
         let has_allocated = self.has_allocated_mint_counter(quote_id);
@@ -1379,7 +1454,15 @@ impl Wallet {
             )));
         }
         let (resolved_claim_key_index, claim_sk) =
-            self.resolve_mint_claim_secret(fed_id, &quote)?;
+            self.resolve_mint_claim_secret(fed_id, &quote, explicit_claim_key_index)?;
+        if let Some(idx) = resolved_claim_key_index {
+            let fed_key = hex::encode(fed_id);
+            let entry = self.data.mint_claim_counters.entry(fed_key).or_insert(0);
+            let min_next = idx.saturating_add(1);
+            if *entry < min_next {
+                *entry = min_next;
+            }
+        }
         let credited = quote.credited_grains;
         if quote.state == MintQuoteState::Paid {
             self.enforce_soft_cap(fed_id, credited)?;
@@ -1507,16 +1590,16 @@ impl Wallet {
         loop {
             let q = self.poll_mint_quote(fed_id, quote_id).await?;
             match q.state {
-                MintQuoteState::Paid => return self.mint_exact_with_quote(fed_id, q).await,
+                MintQuoteState::Paid => return self.mint_exact_with_quote(fed_id, q, None).await,
                 MintQuoteState::Issued => {
                     if self.has_allocated_mint_counter(quote_id) {
-                        return self.mint_exact_with_quote(fed_id, q).await;
+                        return self.mint_exact_with_quote(fed_id, q, None).await;
                     }
                     if let Some(sup) = self
                         .find_mintable_supplemental_quote(fed_id, &q.additional_quote_ids)
                         .await
                     {
-                        return self.mint_exact_with_quote(fed_id, sup).await;
+                        return self.mint_exact_with_quote(fed_id, sup, None).await;
                     }
                     if start.elapsed() >= timeout {
                         return Err(WalletError::Timeout(format!(
@@ -3574,7 +3657,7 @@ impl Wallet {
             };
             if primary_quote.state == MintQuoteState::Paid {
                 match self
-                    .mint_exact_with_quote(&fed_id, primary_quote.clone())
+                    .mint_exact_with_quote(&fed_id, primary_quote.clone(), None)
                     .await
                 {
                     Ok((_note, _resp)) => summary.recovered_mints.push(primary_qid.clone()),
@@ -3598,7 +3681,7 @@ impl Wallet {
                     || (sup.state == MintQuoteState::Issued
                         && self.has_allocated_mint_counter(sup_id))
                 {
-                    match self.mint_exact_with_quote(&fed_id, sup).await {
+                    match self.mint_exact_with_quote(&fed_id, sup, None).await {
                         Ok((_note, _resp)) => summary.recovered_mints.push(sup_id.clone()),
                         Err(e) => summary.errors.push(format!("mint {sup_id}: {e}")),
                     }
@@ -4275,6 +4358,21 @@ impl Wallet {
                     unspent_notes_restored += 1;
                     restored_balance_grains = restored_balance_grains.saturating_add(amount);
                 }
+            }
+        }
+
+        // Advance `mint_claim_counters` past the restored note-counter floor so subsequent
+        // `mint_quote()` calls on a restored wallet never reset to index 0 and reuse/link
+        // pre-restore SQIsign `claim_pubkey`s.
+        let restored_claim_floor = next_counters
+            .values()
+            .copied()
+            .fold(0u32, u32::saturating_add);
+        if restored_claim_floor > 0 {
+            let fed_key = hex::encode(fed_id);
+            let entry = self.data.mint_claim_counters.entry(fed_key).or_insert(0);
+            if *entry < restored_claim_floor {
+                *entry = restored_claim_floor;
             }
         }
 
@@ -5875,5 +5973,52 @@ mod tests {
         assert_eq!(normalize_guardian_url("ftp://example.com"), None);
         assert_eq!(normalize_guardian_url("file:///etc/passwd"), None);
         assert_eq!(normalize_guardian_url("   "), None);
+    }
+
+    #[test]
+    fn resolve_mint_claim_secret_scans_beyond_32_and_supports_restored_and_explicit_indices() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut wallet, _mnemonic) =
+            Wallet::init(dir.path(), Network::Devnet, None, None).unwrap();
+        let fed_id = [0x42u8; 32];
+        let fed_key = hex::encode(fed_id);
+
+        let dummy_quote = |pk: [u8; PK_LEN]| MintQuote {
+            quote_id: "mq_restore_test".to_string(),
+            address: "dxsl1ztest".to_string(),
+            amount_grains: 10_000,
+            credited_grains: 10_000,
+            confirmations: 6,
+            required_confirmations: 6,
+            state: MintQuoteState::Paid,
+            expiry_unix: 1_800_003_600,
+            monitor_until_unix: 1_802_595_600,
+            l1_txid: None,
+            claim_pubkey: Some(pk),
+            guardian_sigs: Vec::new(),
+            additional_quote_ids: Vec::new(),
+        };
+
+        // 1. Restored wallet (counter == 0) resolves an uncached quote at index 10 (> old cap of 4).
+        let (pk10, _sk10) = derive_mint_claim_keypair(&wallet.master_seed, &fed_id, 10);
+        let (found10, _) = wallet
+            .resolve_mint_claim_secret(&fed_id, &dummy_quote(pk10), None)
+            .expect("restored wallet must resolve index 10 without cached quote metadata");
+        assert_eq!(found10, Some(10));
+
+        // 2. High-counter wallet (counter == 45 >= 32) resolves index 44 without being capped at 32.
+        wallet.data.mint_claim_counters.insert(fed_key, 45);
+        let (pk44, _sk44) = derive_mint_claim_keypair(&wallet.master_seed, &fed_id, 44);
+        let (found44, _) = wallet
+            .resolve_mint_claim_secret(&fed_id, &dummy_quote(pk44), None)
+            .expect("high-counter wallet must resolve index 44 above old 32 cap");
+        assert_eq!(found44, Some(44));
+
+        // 3. Explicit index hint resolves arbitrary indices far beyond the automatic scan window.
+        let (pk500, _sk500) = derive_mint_claim_keypair(&wallet.master_seed, &fed_id, 500);
+        let (found500, _) = wallet
+            .resolve_mint_claim_secret(&fed_id, &dummy_quote(pk500), Some(500))
+            .expect("explicit claim_key_index hint must resolve index 500 in O(1)");
+        assert_eq!(found500, Some(500));
     }
 }

@@ -135,8 +135,23 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
         if quote.state != MintQuoteState::Issued {
             return Ok(None);
         }
-        verify_mint_claim_auth(&self.federation_id, &quote, req, false)?;
         let req_hash = hash_mint_request(req);
+        if quote.claim_pubkey.is_none() {
+            // Pre-upgrade legacy quote that was ALREADY issued before owner-binding:
+            // only return the cached response if the caller supplies the exact 256-bit
+            // `note_id`/output preimage hash that originally issued it; otherwise fail closed
+            // with 401 so probes cannot enumerate outputs.
+            if quote.issued_request_hash == Some(req_hash) {
+                if let Some(resp) = quote.issued_response {
+                    return Ok(Some(resp));
+                }
+            }
+            return Err(FedError::MintAuthFailed(format!(
+                "mint quote {} is a pre-upgrade legacy quote without a bound claim_pubkey",
+                req.quote_id
+            )));
+        }
+        verify_mint_claim_auth(&self.federation_id, &quote, req, false)?;
         if quote.issued_request_hash == Some(req_hash) {
             if let Some(resp) = quote.issued_response {
                 return Ok(Some(resp));
@@ -559,9 +574,14 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
         if advance_counters {
             state.next_quote_seq = state.next_quote_seq.saturating_add(1);
         }
-        let mut quote_id_bytes = [0u8; 16];
-        OsRng.fill_bytes(&mut quote_id_bytes);
-        let quote_id = format!("mq_{}", hex::encode(quote_id_bytes));
+        let quote_id = loop {
+            let mut quote_id_bytes = [0u8; 16];
+            OsRng.fill_bytes(&mut quote_id_bytes);
+            let candidate = format!("mq_{}", hex::encode(quote_id_bytes));
+            if self.storage.load_deposit(&candidate)?.is_none() {
+                break candidate;
+            }
+        };
         let created_unix = state.epoch_timestamp;
         let expiry_unix = created_unix.saturating_add(self.config.mint_quote_ttl_secs);
         let monitor_until_unix =
@@ -670,10 +690,24 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
             .load_deposit(&req.quote_id)?
             .ok_or_else(|| FedError::NotFound(format!("mint quote {}", req.quote_id)))?;
         if quote.state == MintQuoteState::Issued {
-            verify_mint_claim_auth(&self.federation_id, &quote, req, allow_legacy_replay)?;
-            if quote.issued_request_hash == Some(req_hash) {
-                if let Some(resp) = quote.issued_response {
-                    return Ok(MintCheck::AlreadyIssued(resp));
+            if quote.claim_pubkey.is_none() {
+                if quote.issued_request_hash == Some(req_hash) {
+                    if let Some(resp) = quote.issued_response {
+                        return Ok(MintCheck::AlreadyIssued(resp));
+                    }
+                }
+                if !allow_legacy_replay {
+                    return Err(FedError::MintAuthFailed(format!(
+                        "mint quote {} is a pre-upgrade legacy quote without a bound claim_pubkey",
+                        req.quote_id
+                    )));
+                }
+            } else {
+                verify_mint_claim_auth(&self.federation_id, &quote, req, allow_legacy_replay)?;
+                if quote.issued_request_hash == Some(req_hash) {
+                    if let Some(resp) = quote.issued_response {
+                        return Ok(MintCheck::AlreadyIssued(resp));
+                    }
                 }
             }
             return Err(FedError::Conflict(format!(
@@ -1384,7 +1418,7 @@ pub(super) fn verify_mint_claim_auth(
             return Ok(());
         }
         return Err(FedError::MintAuthFailed(format!(
-            "mint quote {} has no bound claim_pubkey and cannot be minted",
+            "mint quote {} is a pre-upgrade legacy quote without a bound claim_pubkey and cannot be minted; contact federation operators for migration/recovery",
             req.quote_id
         )));
     };
