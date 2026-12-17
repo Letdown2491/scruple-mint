@@ -118,7 +118,7 @@ In your Android app's `settings.gradle.kts`, add `mavenLocal()`, then in `app/bu
 
 ```kotlin
 dependencies {
-    implementation("money.scruple:scruple-cash-android:0.1.0")
+    implementation("money.scruple:scruple-cash-android:0.2.0")
 }
 ```
 
