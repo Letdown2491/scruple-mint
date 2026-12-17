@@ -2,6 +2,7 @@
 
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 use axum::Router;
 use base64::engine::general_purpose::STANDARD as BASE64_STD;
@@ -12,13 +13,38 @@ use tokio::net::TcpListener;
 use tokio::sync::watch;
 
 use scruple_cash_core::{
-    compute_melt_bind_digest_with_refund, compute_swap_bind_digest, parse_bech32m_for_network,
-    Hash32, MeltQuote, MeltQuoteRequest, MeltRequest, MeltSpeed, MintOutputSpec, MintQuote,
+    compute_melt_bind_digest_with_refund, compute_mint_claim_digest, compute_swap_bind_digest,
+    generate_keypair_from_seed, parse_bech32m_for_network, sign_message, FederationInfo, Hash32,
+    MeltQuote, MeltQuoteRequest, MeltRequest, MeltSpeed, MintOutputSpec, MintQuote,
     MintQuoteRequest, MintRequest, MintResponse, Network, RecoveryHint, SwapRequest,
-    ADDR_VERSION_SQISIGN_L1, BEARER_LOCK_HASH,
+    ADDR_VERSION_SQISIGN_L1, BEARER_LOCK_HASH, PK_LEN,
 };
 use scruple_mint_api::serve_listener;
 use scruple_mint_fed::{MockScrupleL1Rpc, Output, SwapMeltStatement, TestDigestStarkVerifier};
+
+pub fn test_claim_keypair() -> &'static ([u8; PK_LEN], Vec<u8>) {
+    static KP: OnceLock<([u8; PK_LEN], Vec<u8>)> = OnceLock::new();
+    KP.get_or_init(|| {
+        let (pk, sk) = generate_keypair_from_seed([0x5Au8; 32]);
+        (pk, sk.to_vec())
+    })
+}
+
+pub fn sign_test_mint_request(
+    fed_id: &Hash32,
+    credited_grains: u64,
+    req: &mut MintRequest,
+    sk: &[u8],
+) {
+    let digest = compute_mint_claim_digest(
+        fed_id,
+        &req.quote_id,
+        req.tree_id,
+        credited_grains,
+        &req.outputs,
+    );
+    req.claim_sig = Some(sign_message(sk, &digest).unwrap());
+}
 
 pub struct TestHttpClient {
     pub inner: reqwest::Client,
@@ -60,7 +86,10 @@ impl TestHttpClient {
     pub async fn create_mint_quote(&self, base_url: &str, amount_grains: u64) -> MintQuote {
         self.post_json(
             &format!("{base_url}/v1/mint/quote/xsl"),
-            &MintQuoteRequest { amount_grains },
+            &MintQuoteRequest {
+                amount_grains,
+                claim_pubkey: test_claim_keypair().0,
+            },
         )
         .await
     }
@@ -100,20 +129,26 @@ impl TestHttpClient {
         note_id: Hash32,
         recovery_hint: Option<RecoveryHint>,
     ) -> MintResponse {
-        self.post_json(
-            &format!("{base_url}/v1/mint/xsl"),
-            &MintRequest {
-                quote_id: quote_id.to_string(),
-                tree_id: 0,
-                outputs: vec![MintOutputSpec {
-                    amount,
-                    lock_hash: BEARER_LOCK_HASH,
-                    note_id,
-                    recovery_hint,
-                }],
-            },
-        )
-        .await
+        let info: FederationInfo = self.get_json(&format!("{base_url}/v1/info")).await;
+        let mut req = MintRequest {
+            quote_id: quote_id.to_string(),
+            tree_id: 0,
+            outputs: vec![MintOutputSpec {
+                amount,
+                lock_hash: BEARER_LOCK_HASH,
+                note_id,
+                recovery_hint,
+            }],
+            claim_sig: None,
+        };
+        sign_test_mint_request(
+            &info.federation_id,
+            amount,
+            &mut req,
+            &test_claim_keypair().1,
+        );
+        self.post_json(&format!("{base_url}/v1/mint/xsl"), &req)
+            .await
     }
 }
 

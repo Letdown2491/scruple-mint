@@ -174,52 +174,77 @@ define_hex_arr_mod!(
     "expected 176-byte SQIsign signature hex"
 );
 
-pub mod opt_hex32 {
-    use super::*;
+macro_rules! define_opt_hex_arr_mod {
+    ($mod_name:ident, $inner_mod:ident, $n:expr, $hex_len:expr, $expected:expr) => {
+        pub mod $mod_name {
+            use super::*;
 
-    pub fn serialize<S: Serializer>(
-        bytes: &Option<[u8; 32]>,
-        serializer: S,
-    ) -> Result<S::Ok, S::Error> {
-        match bytes {
-            Some(b) => {
-                let mut buf = [0u8; 64];
-                hex::encode_to_slice(b, &mut buf).expect("64-byte hex buffer");
-                let s = std::str::from_utf8(&buf).expect("hex encoding is valid ASCII");
-                serializer.serialize_some(s)
+            pub fn serialize<S: Serializer>(
+                bytes: &Option<[u8; $n]>,
+                serializer: S,
+            ) -> Result<S::Ok, S::Error> {
+                match bytes {
+                    Some(b) => {
+                        const { assert!($hex_len == $n * 2) };
+                        let mut buf = [0u8; $hex_len];
+                        hex::encode_to_slice(b, &mut buf)
+                            .expect("stack hex buffer length matches 2 * N");
+                        let s = std::str::from_utf8(&buf).expect("hex encoding is valid ASCII");
+                        serializer.serialize_some(s)
+                    }
+                    None => serializer.serialize_none(),
+                }
             }
-            None => serializer.serialize_none(),
+
+            pub fn deserialize<'de, D: Deserializer<'de>>(
+                deserializer: D,
+            ) -> Result<Option<[u8; $n]>, D::Error> {
+                struct OptHexVisitor;
+
+                impl<'de> Visitor<'de> for OptHexVisitor {
+                    type Value = Option<[u8; $n]>;
+
+                    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                        f.write_str($expected)
+                    }
+
+                    fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
+                        Ok(None)
+                    }
+
+                    fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+                        Ok(None)
+                    }
+
+                    fn visit_some<D: Deserializer<'de>>(
+                        self,
+                        d: D,
+                    ) -> Result<Self::Value, D::Error> {
+                        $inner_mod::deserialize(d).map(Some)
+                    }
+                }
+
+                deserializer.deserialize_option(OptHexVisitor)
+            }
         }
-    }
-
-    pub fn deserialize<'de, D: Deserializer<'de>>(
-        deserializer: D,
-    ) -> Result<Option<[u8; 32]>, D::Error> {
-        struct OptHex32Visitor;
-
-        impl<'de> Visitor<'de> for OptHex32Visitor {
-            type Value = Option<[u8; 32]>;
-
-            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                f.write_str("optional 32-byte (64-hex) value")
-            }
-
-            fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
-                Ok(None)
-            }
-
-            fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
-                Ok(None)
-            }
-
-            fn visit_some<D: Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
-                hex32::deserialize(d).map(Some)
-            }
-        }
-
-        deserializer.deserialize_option(OptHex32Visitor)
-    }
+    };
 }
+
+define_opt_hex_arr_mod!(opt_hex32, hex32, 32, 64, "optional 32-byte (64-hex) value");
+define_opt_hex_arr_mod!(
+    opt_hex83,
+    hex83,
+    PK_LEN,
+    PK_LEN * 2,
+    "optional 83-byte SQIsign pubkey hex"
+);
+define_opt_hex_arr_mod!(
+    opt_hex176,
+    hex176,
+    SIG_LEN,
+    SIG_LEN * 2,
+    "optional 176-byte SQIsign signature hex"
+);
 
 pub mod hex_bytes {
     use super::*;

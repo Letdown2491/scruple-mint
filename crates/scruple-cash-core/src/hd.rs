@@ -8,10 +8,11 @@ use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
-use crate::crypto::{Hash32, HintTag, DOMAIN_HINT, DOMAIN_SECRET};
+use crate::crypto::{Hash32, HintTag, DOMAIN_HINT, DOMAIN_MINT_CLAIM_HD, DOMAIN_SECRET};
 use crate::error::{CoreError, CoreResult};
 use crate::params::validate_note_amount;
 use crate::protocol::RecoveryHintEnvelope;
+use crate::sqisign::{generate_keypair_from_seed, PK_LEN};
 
 /// Fixed plaintext byte size of a recovery hint (`u64_le(amount) || lock_hash_32` = 40 B).
 pub const HINT_PLAINTEXT_LEN: usize = 8 + 32;
@@ -94,6 +95,29 @@ fn derive_hint_subhash(subtag: u8, secret: &Hash32) -> blake3::Hash {
     hasher.update(&[subtag]);
     hasher.update(secret);
     hasher.finalize()
+}
+
+/// Deterministically derive a per-quote SQIsign Round-3 Level 1 keypair for mint quote ownership
+/// binding and `POST /v1/mint/xsl` claim authentication:
+///
+/// ```text
+/// seed_i = BLAKE3("scruple-ecash-mint-claim-hd-v1" || master_seed_64 || fed_id_32 || u32_le(index))
+/// ```
+///
+/// Each mint quote uses a distinct monotonic `index` so quotes cannot be linked across deposits
+/// while remaining deterministically recoverable from the BIP-39 master seed.
+pub fn derive_mint_claim_keypair(
+    master_seed: &[u8; 64],
+    fed_id: &Hash32,
+    index: u32,
+) -> ([u8; PK_LEN], Zeroizing<Vec<u8>>) {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(DOMAIN_MINT_CLAIM_HD);
+    hasher.update(master_seed);
+    hasher.update(fed_id);
+    hasher.update(&index.to_le_bytes());
+    let seed = Zeroizing::new(*hasher.finalize().as_bytes());
+    generate_keypair_from_seed(*seed)
 }
 
 /// Derive the 32-byte ChaCha20-Poly1305 recovery hint encryption key (kept strictly secret):

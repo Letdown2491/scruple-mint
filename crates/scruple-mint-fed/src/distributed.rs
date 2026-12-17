@@ -16,9 +16,10 @@ use serde::de::{self, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use scruple_cash_core::{
-    blake3_domain, compute_mint_quote_attestation_digest, serde_hex::hex32, GuardianSignature,
-    Hash32, MeltQuote, MeltQuoteRequest, MeltRequest, MeltResponse, MintQuote, MintRequest,
-    MintResponse, SwapRequest, SwapResponse, SIG_LEN,
+    blake3_domain, compute_mint_quote_attestation_digest_for,
+    serde_hex::{hex32, opt_hex83},
+    GuardianSignature, Hash32, MeltQuote, MeltQuoteRequest, MeltRequest, MeltResponse, MintQuote,
+    MintRequest, MintResponse, SwapRequest, SwapResponse, PK_LEN, SIG_LEN,
 };
 
 use crate::bft::{EpochAttestation, GuardianBftKeypair, GuardianQuorum};
@@ -795,6 +796,8 @@ pub enum BftAction {
         monitor_until_unix: u64,
         is_hot_address: bool,
         address: String,
+        #[serde(default, skip_serializing_if = "Option::is_none", with = "opt_hex83")]
+        claim_pubkey: Option<[u8; PK_LEN]>,
     },
     ConfirmDeposit {
         quote_id: String,
@@ -1482,6 +1485,7 @@ impl CommitQc {
 
     /// Verify `>= M` distinct valid ML-DSA-65 [`MintQuote`] attestation signatures carried in
     /// [`CommitVote::mint_quote_sig`] for a committed `BftAction::CreateMintQuote` (C7).
+    #[allow(clippy::too_many_arguments)]
     pub fn verify_and_extract_mint_quote_sigs(
         &self,
         quorum: &GuardianQuorum,
@@ -1490,13 +1494,15 @@ impl CommitQc {
         address: &str,
         amount_grains: u64,
         expiry_unix: u64,
+        claim_pubkey: Option<&[u8; PK_LEN]>,
     ) -> FedResult<Vec<GuardianSignature>> {
-        let mq_digest = compute_mint_quote_attestation_digest(
+        let mq_digest = compute_mint_quote_attestation_digest_for(
             expected_fed_id,
             quote_id,
             address,
             amount_grains,
             expiry_unix,
+            claim_pubkey,
         );
         self.verify_and_extract_mint_quote_sigs_with(
             quorum,
@@ -1509,6 +1515,7 @@ impl CommitQc {
 
     /// Verify and extract `>= threshold` ML-DSA-65 guardian signatures for an additional
     /// supplemental quote from [`CommitVote::extra_mint_quote_sigs`] (auto-split `ConfirmDeposit`).
+    #[allow(clippy::too_many_arguments)]
     pub fn verify_and_extract_extra_mint_quote_sigs(
         &self,
         quorum: &GuardianQuorum,
@@ -1517,13 +1524,15 @@ impl CommitQc {
         address: &str,
         amount_grains: u64,
         expiry_unix: u64,
+        claim_pubkey: Option<&[u8; PK_LEN]>,
     ) -> FedResult<Vec<GuardianSignature>> {
-        let mq_digest = compute_mint_quote_attestation_digest(
+        let mq_digest = compute_mint_quote_attestation_digest_for(
             expected_fed_id,
             quote_id,
             address,
             amount_grains,
             expiry_unix,
+            claim_pubkey,
         );
         let label = format!("extra MintQuote attestation ({quote_id})");
         self.verify_and_extract_mint_quote_sigs_with(

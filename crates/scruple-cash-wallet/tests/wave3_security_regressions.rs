@@ -20,10 +20,12 @@ use common::{
     spawn_multi_proxy_fed, spawn_single_proxy_fed, InterceptFn,
 };
 use scruple_cash_core::{
-    compute_htlc_digest, compute_mint_quote_attestation_digest, format_address_bech32m,
-    CheckStateResponse, CompactNote, FederationInfo, GuardianSignature, Hash32, MeltQuote,
-    MeltSpeed, MeltState, MintQuote, MintQuoteState, Network, NullifierState, RestoreResponse,
-    SwapResponse, TokenV1, ADDR_VERSION_MULTISIG_SQISIGN_L1, ADDR_VERSION_SQISIGN_L1,
+    compute_htlc_digest, compute_mint_quote_attestation_digest,
+    compute_mint_quote_attestation_digest_for, compute_note_id, format_address_bech32m,
+    generate_keypair_from_seed, CheckStateResponse, CompactNote, FederationInfo, GuardianSignature,
+    Hash32, MeltQuote, MeltSpeed, MeltState, MintOutputSpec, MintQuote, MintQuoteState,
+    MintRequest, Network, NullifierState, RestoreResponse, SwapResponse, TokenV1,
+    ADDR_VERSION_MULTISIG_SQISIGN_L1, ADDR_VERSION_SQISIGN_L1, BEARER_LOCK_HASH,
 };
 use scruple_cash_wallet::{
     epoch_attestation_digest, verify_mint_quote_sigs, verify_quorum_epoch_attestation,
@@ -87,12 +89,13 @@ async fn c7_mint_quote_rejects_v1_address_and_quorum_disagreement() {
                         );
                         let guard = spoof_ctx_g0.lock().unwrap();
                         if let Some((fid, ref keys)) = *guard {
-                            let digest = compute_mint_quote_attestation_digest(
+                            let digest = compute_mint_quote_attestation_digest_for(
                                 &fid,
                                 &q.quote_id,
                                 &q.address,
                                 q.amount_grains,
                                 q.expiry_unix,
+                                q.claim_pubkey.as_ref(),
                             );
                             q.guardian_sigs = keys
                                 .iter()
@@ -1170,6 +1173,7 @@ fn pr1_review_5_rejects_oversized_signature_vectors() {
         expiry_unix: 1_800_003_600,
         monitor_until_unix: 1_800_010_000,
         l1_txid: None,
+        claim_pubkey: None,
         guardian_sigs: valid_mq_sigs,
         additional_quote_ids: Vec::new(),
     };
@@ -1511,4 +1515,105 @@ async fn pr16_http_client_refuses_redirects() {
 
     redir_task.abort();
     target_task.abort();
+}
+
+// ---------------------------------------------------------------------------
+// GHSA-95wp-qp58-cmvp: Owner-bound mint quotes + SQIsign claim auth end-to-end
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn ghsa_95wp_attacker_wallet_cannot_steal_victim_paid_quote_and_tampered_claim_pk_rejected() {
+    let swap_claim_pk = Arc::new(Mutex::new(false));
+    let swap_flag = Arc::clone(&swap_claim_pk);
+    let (evil_pk, _evil_sk) = generate_keypair_from_seed([0xD1u8; 32]);
+
+    let g0_ic: InterceptFn = Arc::new(move |method, path, _req_body, resp_body| {
+        if method == "POST" && path == "/v1/mint/quote/xsl" && *swap_flag.lock().unwrap() {
+            if let Ok(mut q) = serde_json::from_slice::<MintQuote>(resp_body) {
+                q.claim_pubkey = Some(evil_pk);
+                return respond_json(200, &serde_json::to_string(&q).unwrap());
+            }
+        }
+        None
+    });
+
+    let fed = spawn_multi_proxy_fed(
+        Network::Devnet,
+        95,
+        [
+            g0_ic,
+            honest_interceptor(),
+            honest_interceptor(),
+            honest_interceptor(),
+        ],
+    )
+    .await;
+    let fed_id = fed.engine.federation_id();
+
+    let victim_dir = tempfile::tempdir().unwrap();
+    let (mut victim, _) = Wallet::init(victim_dir.path(), Network::Devnet, None, None).unwrap();
+    victim.join_federation(&fed.urls, None).await.unwrap();
+
+    let attacker_dir = tempfile::tempdir().unwrap();
+    let (mut attacker, _) = Wallet::init(attacker_dir.path(), Network::Devnet, None, None).unwrap();
+    attacker.join_federation(&fed.urls, None).await.unwrap();
+
+    // 1. Malicious guardian tampering with `claim_pubkey` in MintQuote response is rejected BEFORE deposit.
+    *swap_claim_pk.lock().unwrap() = true;
+    let tamper_err = victim.mint_quote(&fed_id, 50_000).await.unwrap_err();
+    assert!(
+        matches!(tamper_err, WalletError::InvalidResponse(_)),
+        "expected InvalidResponse when guardian substitutes claim_pubkey, got {tamper_err:?}"
+    );
+    *swap_claim_pk.lock().unwrap() = false;
+
+    // 2. Victim creates an honest quote and pays it on L1 -> PAID.
+    let quote = victim.mint_quote(&fed_id, 50_000).await.unwrap();
+    assert!(quote.claim_pubkey.is_some());
+    confirm_deposit(&fed.rpc, &fed.engine, &quote.address, 50_000);
+
+    // 3. Separate attacker wallet CANNOT steal the PAID quote via Wallet::mint().
+    let steal_err = attacker.mint(&fed_id, &quote.quote_id).await.unwrap_err();
+    assert!(
+        matches!(steal_err, WalletError::InvalidArgument(_)),
+        "attacker wallet must fail to claim victim's quote, got {steal_err:?}"
+    );
+
+    // 4. Raw unauthenticated HTTP POST /v1/mint/xsl from attacker also returns 401 Unauthorized.
+    let raw_http = reqwest::Client::new();
+    let unauth_resp = raw_http
+        .post(format!("{}/v1/mint/xsl", fed.urls[0]))
+        .json(&MintRequest {
+            quote_id: quote.quote_id.clone(),
+            tree_id: 0,
+            outputs: vec![MintOutputSpec {
+                amount: 50_000,
+                lock_hash: BEARER_LOCK_HASH,
+                note_id: compute_note_id(&[0xAA; 32]),
+                recovery_hint: None,
+            }],
+            claim_sig: None,
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unauth_resp.status(), 401);
+
+    // 5. Legitimate victim wallet mints the PAID quote cleanly.
+    let (note, _resp) = victim.mint(&fed_id, &quote.quote_id).await.unwrap();
+    assert_eq!(note.amount, 50_000);
+
+    // 6. Top-up L1 deposit to the same address creates a supplemental quote inheriting victim's claim_pubkey:
+    //    attacker STILL cannot claim it, while victim claims it via `mint(&fed_id, &quote.quote_id)`.
+    confirm_deposit(&fed.rpc, &fed.engine, &quote.address, 25_000);
+    let polled_parent = victim
+        .poll_mint_quote(&fed_id, &quote.quote_id)
+        .await
+        .unwrap();
+    assert_eq!(polled_parent.additional_quote_ids.len(), 1);
+    let sup_id = polled_parent.additional_quote_ids[0].clone();
+
+    assert!(attacker.mint(&fed_id, &sup_id).await.is_err());
+    let (sup_note, _sup_resp) = victim.mint(&fed_id, &quote.quote_id).await.unwrap();
+    assert_eq!(sup_note.amount, 25_000);
 }

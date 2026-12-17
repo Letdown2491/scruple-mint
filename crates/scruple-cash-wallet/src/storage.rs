@@ -158,6 +158,10 @@ pub struct PendingMintQuoteRecord {
     /// Allocated `(tree_id, hd_counter)` for idempotent retry of `POST /v1/mint/xsl`.
     #[serde(default)]
     pub allocated_counter: Option<(u32, u32)>,
+    /// Deterministic HD index passed to `derive_mint_claim_keypair(master_seed, fed_id, idx)`
+    /// for signing `POST /v1/mint/xsl` (and any supplemental quotes on the same deposit address).
+    #[serde(default)]
+    pub claim_key_index: Option<u32>,
 }
 
 /// Write-ahead persisted record for an in-flight `send` swap, written & `fsync`ed BEFORE proving
@@ -292,6 +296,10 @@ pub struct IssuedMintQuoteRef {
     #[serde(with = "hex32")]
     pub fed_id: Hash32,
     pub monitor_until_unix: u64,
+    /// Preserved HD claim key index so future supplemental quotes (`_ext_...`) on this address
+    /// can be signed in O(1).
+    #[serde(default)]
+    pub claim_key_index: Option<u32>,
 }
 
 /// Cached result of a completed plain bearer token receive keyed by
@@ -340,6 +348,9 @@ pub struct WalletData {
     /// Locally generated HTLC preimages keyed by lowercase hex `htlc_digest`.
     #[serde(default)]
     pub htlc_secrets: BTreeMap<String, HtlcSecretRecord>,
+    /// Monotonic per-federation counter for per-quote SQIsign mint claim key derivation.
+    #[serde(default)]
+    pub mint_claim_counters: BTreeMap<String, u32>,
     #[serde(default)]
     pub next_local_seq: u64,
 }
@@ -361,6 +372,7 @@ impl WalletData {
             pending_receives: BTreeMap::new(),
             completed_receives: BTreeMap::new(),
             htlc_secrets: BTreeMap::new(),
+            mint_claim_counters: BTreeMap::new(),
             next_local_seq: 1,
         }
     }

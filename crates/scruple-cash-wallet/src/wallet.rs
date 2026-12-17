@@ -17,8 +17,9 @@ use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
 use scruple_cash_core::{
-    compute_commitment, compute_htlc_digest, compute_melt_bind_digest_with_refund, compute_note_id,
-    compute_nullifier, compute_spend_digest, compute_swap_bind_digest, decrypt_recovery_hint,
+    compute_commitment, compute_htlc_digest, compute_melt_bind_digest_with_refund,
+    compute_mint_claim_digest, compute_note_id, compute_nullifier, compute_spend_digest,
+    compute_swap_bind_digest, decrypt_recovery_hint, derive_mint_claim_keypair,
     derive_multisig_keypair, derive_note_secret, encrypt_recovery_hint, generate_mnemonic_24,
     mnemonic_to_master_seed, parse_bech32m_for_network, parse_mnemonic_24, sign_message,
     CheckStateRequest, CompactNote, CustodyMode, FederationInfo, Hash32, HintTag, HtlcLock,
@@ -960,8 +961,103 @@ impl Wallet {
     // Minting (Scruple L1 -> eCash)
     // -----------------------------------------------------------------------
 
-    /// Request an L1 `xsl2:` deposit quote from `fed_id`, enforcing soft balance cap, network,
-    /// v2 multisig address version in federated mode, and `>= M` guardian quorum cross-check (C7).
+    fn allocate_mint_claim_key_index(&mut self, fed_id: &Hash32) -> WalletResult<u32> {
+        let fed_key = hex::encode(fed_id);
+        let entry = self.data.mint_claim_counters.entry(fed_key).or_insert(0);
+        let idx = *entry;
+        *entry = idx.checked_add(1).ok_or_else(|| {
+            WalletError::InvalidArgument("mint claim key derivation counter exhausted".into())
+        })?;
+        self.save()?;
+        Ok(idx)
+    }
+
+    fn resolve_mint_claim_secret(
+        &self,
+        fed_id: &Hash32,
+        quote: &MintQuote,
+    ) -> WalletResult<(Option<u32>, Zeroizing<Vec<u8>>)> {
+        let expected_pk = quote.claim_pubkey.ok_or_else(|| {
+            WalletError::InvalidResponse(format!(
+                "mint quote {} has no bound claim_pubkey and cannot be minted",
+                quote.quote_id
+            ))
+        })?;
+        let mut candidates = Vec::with_capacity(3);
+        if let Some(idx) = self
+            .data
+            .pending_mint_quotes
+            .get(&quote.quote_id)
+            .and_then(|r| r.claim_key_index)
+        {
+            candidates.push(idx);
+        }
+        if let Some(parent_id) = quote.quote_id.split("_ext_").next() {
+            if parent_id != quote.quote_id {
+                if let Some(idx) = self
+                    .data
+                    .pending_mint_quotes
+                    .get(parent_id)
+                    .and_then(|r| r.claim_key_index)
+                {
+                    if !candidates.contains(&idx) {
+                        candidates.push(idx);
+                    }
+                }
+                if let Some(idx) = self
+                    .data
+                    .recent_issued_mint_quotes
+                    .get(parent_id)
+                    .and_then(|r| r.claim_key_index)
+                {
+                    if !candidates.contains(&idx) {
+                        candidates.push(idx);
+                    }
+                }
+            }
+        }
+        if let Some(idx) = self
+            .data
+            .recent_issued_mint_quotes
+            .get(&quote.quote_id)
+            .and_then(|r| r.claim_key_index)
+        {
+            if !candidates.contains(&idx) {
+                candidates.push(idx);
+            }
+        }
+        for idx in &candidates {
+            let (pk, sk) = derive_mint_claim_keypair(&self.master_seed, fed_id, *idx);
+            if pk == expected_pk {
+                return Ok((Some(*idx), sk));
+            }
+        }
+        let fed_key = hex::encode(fed_id);
+        let current = self
+            .data
+            .mint_claim_counters
+            .get(&fed_key)
+            .copied()
+            .unwrap_or(0);
+        let scan_limit = current.saturating_add(4).min(32);
+        for idx in 0..scan_limit {
+            if candidates.contains(&idx) {
+                continue;
+            }
+            let (pk, sk) = derive_mint_claim_keypair(&self.master_seed, fed_id, idx);
+            if pk == expected_pk {
+                return Ok((Some(idx), sk));
+            }
+        }
+        Err(WalletError::InvalidArgument(format!(
+            "wallet does not own the SQIsign claim_pubkey bound to mint quote {}",
+            quote.quote_id
+        )))
+    }
+
+    /// Request an L1 `xsl2:` deposit quote from `fed_id`, binding a fresh per-quote SQIsign
+    /// `claim_pubkey`, enforcing soft balance cap, network, v2 multisig address version in
+    /// federated mode, and `>= M` guardian quorum cross-check (C7).
     pub async fn mint_quote(
         &mut self,
         fed_id: &Hash32,
@@ -975,8 +1071,14 @@ impl Wallet {
         self.enforce_soft_cap(fed_id, amount_grains)?;
         let rec_info = self.federation_info(fed_id)?;
         let client = self.client_for(fed_id)?;
+        let claim_key_index = self.allocate_mint_claim_key_index(fed_id)?;
+        let (claim_pubkey, _claim_sk) =
+            derive_mint_claim_keypair(&self.master_seed, fed_id, claim_key_index);
         let quote = client
-            .create_mint_quote(&MintQuoteRequest { amount_grains })
+            .create_mint_quote(&MintQuoteRequest {
+                amount_grains,
+                claim_pubkey,
+            })
             .await?;
 
         let (addr_ver, _addr_hash) = parse_bech32m_for_network(&quote.address, self.data.network)?;
@@ -993,9 +1095,14 @@ impl Wallet {
                 quote.amount_grains
             )));
         }
+        if quote.claim_pubkey != Some(claim_pubkey) {
+            return Err(WalletError::InvalidResponse(
+                "mint quote claim_pubkey does not match requested SQIsign claim_pubkey".into(),
+            ));
+        }
 
         // C7: Verify >= M distinct valid ML-DSA-65 guardian signatures over
-        // (fed_id, quote_id, address, amount_grains, expiry_unix) before accepting the deposit address.
+        // (fed_id, quote_id, address, amount_grains, expiry_unix, claim_pubkey) before accepting the deposit address.
         verify_mint_quote_sigs(&rec_info, &quote)?;
 
         if client.urls().len() > 1 {
@@ -1014,11 +1121,12 @@ impl Wallet {
                         && q_i.address == quote.address
                         && q_i.amount_grains == quote.amount_grains
                         && q_i.expiry_unix == quote.expiry_unix
+                        && q_i.claim_pubkey == quote.claim_pubkey
                         && (q_i.guardian_sigs == quote.guardian_sigs
                             || verify_mint_quote_sigs(&rec_info, q_i).is_ok())
                 },
                 format!(
-                    "mint quote {} failed >= M ({threshold}) distinct guardian cross-check on (quote_id, address, amount_grains, expiry_unix) with valid ML-DSA-65 signatures",
+                    "mint quote {} failed >= M ({threshold}) distinct guardian cross-check on (quote_id, address, amount_grains, expiry_unix, claim_pubkey) with valid ML-DSA-65 signatures",
                     quote.quote_id
                 ),
             )
@@ -1031,6 +1139,7 @@ impl Wallet {
                 fed_id: *fed_id,
                 quote: quote.clone(),
                 allocated_counter: None,
+                claim_key_index: Some(claim_key_index),
             },
         );
         self.save()?;
@@ -1080,6 +1189,7 @@ impl Wallet {
                                 && cur.address == q.address
                                 && cur.amount_grains == q.amount_grains
                                 && cur.expiry_unix == q.expiry_unix
+                                && cur.claim_pubkey == q.claim_pubkey
                                 && cur.guardian_sigs == q.guardian_sigs
                         });
                         if !already_verified {
@@ -1135,17 +1245,16 @@ impl Wallet {
         quote_id: &str,
     ) -> WalletResult<MintQuote> {
         let quote = self.fetch_mint_quote_quorum(fed_id, quote_id).await?;
-        let existing_counter = self
-            .data
-            .pending_mint_quotes
-            .get(&quote.quote_id)
-            .and_then(|r| r.allocated_counter);
+        let existing = self.data.pending_mint_quotes.get(&quote.quote_id);
+        let existing_counter = existing.and_then(|r| r.allocated_counter);
+        let existing_claim_key_index = existing.and_then(|r| r.claim_key_index);
         self.data.pending_mint_quotes.insert(
             quote.quote_id.clone(),
             PendingMintQuoteRecord {
                 fed_id: *fed_id,
                 quote: quote.clone(),
                 allocated_counter: existing_counter,
+                claim_key_index: existing_claim_key_index,
             },
         );
         self.save()?;
@@ -1201,6 +1310,7 @@ impl Wallet {
         fed_id: &Hash32,
         quote: &MintQuote,
         tree_id: u32,
+        claim_key_index: Option<u32>,
     ) -> WalletResult<u32> {
         let counter = self.data.counters.allocate_next(fed_id, tree_id)?;
         self.data
@@ -1209,11 +1319,15 @@ impl Wallet {
             .and_modify(|pq| {
                 pq.quote = quote.clone();
                 pq.allocated_counter = Some((tree_id, counter));
+                if pq.claim_key_index.is_none() {
+                    pq.claim_key_index = claim_key_index;
+                }
             })
             .or_insert_with(|| PendingMintQuoteRecord {
                 fed_id: *fed_id,
                 quote: quote.clone(),
                 allocated_counter: Some((tree_id, counter)),
+                claim_key_index,
             });
         self.save()?;
         Ok(counter)
@@ -1226,17 +1340,22 @@ impl Wallet {
         tree_id: u32,
         counter: u32,
         credited: u64,
+        claim_sk: &[u8],
     ) -> WalletResult<(MintRequest, DerivedHdOutput)> {
         let derived = self.derive_hd_output(fed_id, tree_id, counter, credited)?;
+        let outputs = vec![MintOutputSpec {
+            amount: credited,
+            lock_hash: BEARER_LOCK_HASH,
+            note_id: derived.note_id,
+            recovery_hint: Some(derived.recovery_hint.clone()),
+        }];
+        let digest = compute_mint_claim_digest(fed_id, quote_id, tree_id, credited, &outputs);
+        let claim_sig = sign_message(claim_sk, &digest)?;
         let req = MintRequest {
             quote_id: quote_id.to_string(),
             tree_id,
-            outputs: vec![MintOutputSpec {
-                amount: credited,
-                lock_hash: BEARER_LOCK_HASH,
-                note_id: derived.note_id,
-                recovery_hint: Some(derived.recovery_hint.clone()),
-            }],
+            outputs,
+            claim_sig: Some(claim_sig),
         };
         Ok((req, derived))
     }
@@ -1259,6 +1378,8 @@ impl Wallet {
                 quote.state
             )));
         }
+        let (resolved_claim_key_index, claim_sk) =
+            self.resolve_mint_claim_secret(fed_id, &quote)?;
         let credited = quote.credited_grains;
         if quote.state == MintQuoteState::Paid {
             self.enforce_soft_cap(fed_id, credited)?;
@@ -1278,13 +1399,24 @@ impl Wallet {
             Some(prev) => prev,
             None => {
                 let tid = info.trees.active_tree_id;
-                let c = self.allocate_and_persist_mint_counter(fed_id, &quote, tid)?;
+                let c = self.allocate_and_persist_mint_counter(
+                    fed_id,
+                    &quote,
+                    tid,
+                    resolved_claim_key_index,
+                )?;
                 (tid, c)
             }
         };
 
-        let (req, mut derived) =
-            self.build_mint_request(fed_id, quote_id, tree_id, counter, credited)?;
+        let (req, mut derived) = self.build_mint_request(
+            fed_id,
+            quote_id,
+            tree_id,
+            counter,
+            credited,
+            claim_sk.as_ref(),
+        )?;
 
         let (resp, mint_guardian) = match client.mint_with_guardian(&req).await {
             Ok(r) => r,
@@ -1294,9 +1426,20 @@ impl Wallet {
                 // H6: Original attempt never committed before tree rotation — re-allocate on new
                 // `active_tree_id`, persist, and retry cleanly!
                 tree_id = info.trees.active_tree_id;
-                counter = self.allocate_and_persist_mint_counter(fed_id, &quote, tree_id)?;
-                let (retry_req, retry_derived) =
-                    self.build_mint_request(fed_id, quote_id, tree_id, counter, credited)?;
+                counter = self.allocate_and_persist_mint_counter(
+                    fed_id,
+                    &quote,
+                    tree_id,
+                    resolved_claim_key_index,
+                )?;
+                let (retry_req, retry_derived) = self.build_mint_request(
+                    fed_id,
+                    quote_id,
+                    tree_id,
+                    counter,
+                    credited,
+                    claim_sk.as_ref(),
+                )?;
                 derived = retry_derived;
                 client.mint_with_guardian(&retry_req).await?
             }
@@ -1338,6 +1481,7 @@ impl Wallet {
                 IssuedMintQuoteRef {
                     fed_id: *fed_id,
                     monitor_until_unix: quote.monitor_until_unix,
+                    claim_key_index: resolved_claim_key_index,
                 },
             );
             evict_oldest_if_over(

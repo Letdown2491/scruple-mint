@@ -5,9 +5,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use scruple_cash_core::{
-    compute_mint_quote_attestation_digest, parse_bech32m_for_network, FederationStatus,
-    GuardianSignature, Hash32, MeltQuoteRequest, MeltState, MintQuoteRequest, MintQuoteState,
-    ADDR_VERSION_MULTISIG_SQISIGN_L1, DUST_FLOOR,
+    compute_mint_quote_attestation_digest_for, parse_bech32m_for_network,
+    validate_public_key_curve, FederationStatus, GuardianSignature, Hash32, MeltQuoteRequest,
+    MeltState, MintQuoteRequest, MintQuoteState, ADDR_VERSION_MULTISIG_SQISIGN_L1, DUST_FLOOR,
+    PK_LEN,
 };
 
 use crate::bft::{ConsensusClock, EpochAttestation, StarkVerifier};
@@ -92,6 +93,7 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
     /// Construct a deterministic `BftAction::CreateMintQuote` for BFT proposal WITHOUT mutating
     /// local storage (intended for the round leader before calling [`Self::build_proposal`]).
     pub fn build_create_mint_quote_action(&self, req: &MintQuoteRequest) -> FedResult<BftAction> {
+        validate_public_key_curve(&req.claim_pubkey)?;
         let mut guard = self.inner.lock().unwrap();
         let mut state = self.load_state()?;
         let slot =
@@ -105,6 +107,7 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
             monitor_until_unix: slot.monitor_until_unix,
             is_hot_address: slot.tier == VaultTier::HotPayoutPool,
             address: slot.address,
+            claim_pubkey: Some(req.claim_pubkey),
         })
     }
 
@@ -1029,14 +1032,16 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
                 address,
                 amount_grains,
                 expiry_unix,
+                claim_pubkey,
                 ..
             } => {
-                let mq_digest = compute_mint_quote_attestation_digest(
+                let mq_digest = compute_mint_quote_attestation_digest_for(
                     &self.federation_id,
                     quote_id,
                     address,
                     *amount_grains,
                     *expiry_unix,
+                    claim_pubkey.as_ref(),
                 );
                 Ok(vec![(
                     quote_id.clone(),
@@ -1060,12 +1065,13 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
                 };
                 let mut targets = Vec::with_capacity(sups.len());
                 for sup in sups {
-                    let mq_digest = compute_mint_quote_attestation_digest(
+                    let mq_digest = compute_mint_quote_attestation_digest_for(
                         &self.federation_id,
                         &sup.quote_id,
                         &sup.address,
                         sup.requested_amount_grains,
                         sup.expiry_unix,
+                        sup.claim_pubkey.as_ref(),
                     );
                     targets.push((sup.quote_id, self.quorum.sign_local_digest(&mq_digest)?));
                 }
@@ -1087,6 +1093,7 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
                 address,
                 amount_grains,
                 expiry_unix,
+                claim_pubkey,
                 ..
             } => Ok(vec![(
                 quote_id.clone(),
@@ -1097,6 +1104,7 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
                     address,
                     *amount_grains,
                     *expiry_unix,
+                    claim_pubkey.as_ref(),
                 )?,
             )]),
             BftAction::ConfirmDeposit {
@@ -1105,7 +1113,14 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
                 credited_outpoints,
                 ..
             } if commit_qc.votes.iter().any(|v| v.mint_quote_sig.is_some()) => {
-                let targets: Vec<(String, String, u64, u64)> = if plan_from_parent {
+                struct SupplementalAttestTarget {
+                    quote_id: String,
+                    address: String,
+                    amount_grains: u64,
+                    expiry_unix: u64,
+                    claim_pubkey: Option<[u8; PK_LEN]>,
+                }
+                let targets: Vec<SupplementalAttestTarget> = if plan_from_parent {
                     let parent = self
                         .storage
                         .load_deposit(quote_id)?
@@ -1121,52 +1136,50 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
                     );
                     supplementals
                         .into_iter()
-                        .map(|(sup_id, chunk_grains)| {
-                            (
-                                sup_id,
-                                parent.address.clone(),
-                                chunk_grains,
-                                parent.expiry_unix,
-                            )
+                        .map(|(sup_id, chunk_grains)| SupplementalAttestTarget {
+                            quote_id: sup_id,
+                            address: parent.address.clone(),
+                            amount_grains: chunk_grains,
+                            expiry_unix: parent.expiry_unix,
+                            claim_pubkey: parent.claim_pubkey,
                         })
                         .collect()
                 } else {
                     self.load_confirm_deposit_supplementals(quote_id, credited_outpoints)?
                         .into_iter()
-                        .map(|s| {
-                            (
-                                s.quote_id,
-                                s.address,
-                                s.requested_amount_grains,
-                                s.expiry_unix,
-                            )
+                        .map(|s| SupplementalAttestTarget {
+                            quote_id: s.quote_id,
+                            address: s.address,
+                            amount_grains: s.requested_amount_grains,
+                            expiry_unix: s.expiry_unix,
+                            claim_pubkey: s.claim_pubkey,
                         })
                         .collect()
                 };
                 let mut extracted = Vec::with_capacity(targets.len());
-                for (idx, (sup_id, address, chunk_grains, expiry_unix)) in
-                    targets.into_iter().enumerate()
-                {
+                for (idx, target) in targets.into_iter().enumerate() {
                     let sigs = if idx == 0 {
                         commit_qc.verify_and_extract_mint_quote_sigs(
                             &self.quorum,
                             &self.federation_id,
-                            &sup_id,
-                            &address,
-                            chunk_grains,
-                            expiry_unix,
+                            &target.quote_id,
+                            &target.address,
+                            target.amount_grains,
+                            target.expiry_unix,
+                            target.claim_pubkey.as_ref(),
                         )?
                     } else {
                         commit_qc.verify_and_extract_extra_mint_quote_sigs(
                             &self.quorum,
                             &self.federation_id,
-                            &sup_id,
-                            &address,
-                            chunk_grains,
-                            expiry_unix,
+                            &target.quote_id,
+                            &target.address,
+                            target.amount_grains,
+                            target.expiry_unix,
+                            target.claim_pubkey.as_ref(),
                         )?
                     };
-                    extracted.push((sup_id, sigs));
+                    extracted.push((target.quote_id, sigs));
                 }
                 Ok(extracted)
             }
@@ -1479,9 +1492,25 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
                 monitor_until_unix,
                 is_hot_address,
                 address,
+                claim_pubkey,
             } => {
-                if quote_id.trim().is_empty() {
-                    return Err(FedError::InvalidRequest("empty quote_id".into()));
+                if quote_id.trim().is_empty()
+                    || quote_id.len() > 128
+                    || !quote_id
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+                    || is_supplemental_quote_id(quote_id)
+                {
+                    return Err(FedError::InvalidRequest("invalid quote_id".into()));
+                }
+                match claim_pubkey {
+                    Some(pk) => validate_public_key_curve(pk)?,
+                    None if !is_replay => {
+                        return Err(FedError::InvalidRequest(
+                            "CreateMintQuote requires a valid SQIsign claim_pubkey".into(),
+                        ));
+                    }
+                    None => {}
                 }
                 if self.storage.load_deposit(quote_id)?.is_some() {
                     return Err(FedError::Conflict(format!(
@@ -1718,7 +1747,7 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
                 Ok(empty)
             }
             BftAction::Mint { req } => {
-                match self.validate_mint_request(state, req, hash_mint_request(req))? {
+                match self.validate_mint_request(state, req, hash_mint_request(req), is_replay)? {
                     MintCheck::AlreadyIssued(_) => Ok(empty),
                     MintCheck::Ready(commitments) => Ok(ValidatedActionData {
                         mint_commitments: Some(commitments),
@@ -2390,6 +2419,7 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
                 expiry_unix,
                 monitor_until_unix,
                 is_hot_address,
+                claim_pubkey,
                 ..
             } => {
                 let tier = if *is_hot_address {
@@ -2425,6 +2455,7 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
                     *created_unix,
                     *expiry_unix,
                     *monitor_until_unix,
+                    *claim_pubkey,
                     Vec::new(),
                 );
                 FedStorage::write_deposit_in_wtx(wtx, &stored)?;

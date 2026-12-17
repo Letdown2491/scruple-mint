@@ -11,7 +11,7 @@ mod common;
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::sync::{Arc, Barrier, Mutex};
+use std::sync::{Arc, Barrier, Mutex, OnceLock};
 use std::thread;
 use std::time::Duration;
 
@@ -28,15 +28,16 @@ use tokio::net::TcpListener;
 use tokio::sync::watch;
 
 use scruple_cash_core::{
-    compute_commitment, compute_htlc_digest, compute_note_id, compute_nullifier,
-    compute_spend_digest, compute_swap_bind_digest, compute_token_checksum, format_address_bech32m,
-    generate_keypair_from_seed, parse_bech32m_for_network, sign_message, CheckStateRequest,
-    CompactNote, Encoder, FederationStatus, Hash32, HtlcLock, HtlcWitness, LockAuthorization,
-    LockDescriptor, LockWitness, MeltQuoteRequest, MeltSpeed, MeltState, MintOutputSpec,
-    MintQuoteRequest, MintQuoteState, MintRequest, MonotonicCounterTracker, Network,
-    NullifierState, P2pkLock, P2pkWitness, RestoreRequest, SwapRequest, TokenV1,
+    compute_commitment, compute_htlc_digest, compute_mint_claim_digest, compute_note_id,
+    compute_nullifier, compute_spend_digest, compute_swap_bind_digest, compute_token_checksum,
+    format_address_bech32m, generate_keypair_from_seed, parse_bech32m_for_network, sign_message,
+    CheckStateRequest, CompactNote, Encoder, FederationStatus, Hash32, HtlcLock, HtlcWitness,
+    LockAuthorization, LockDescriptor, LockWitness, MeltQuoteRequest, MeltSpeed, MeltState,
+    MintOutputSpec, MintQuoteRequest, MintQuoteState, MintRequest, MonotonicCounterTracker,
+    Network, NullifierState, P2pkLock, P2pkWitness, RestoreRequest, SwapRequest, TokenV1,
     ADDR_VERSION_SQISIGN_L1, BEARER_LOCK_HASH, MAX_CHECKSTATE_BATCH, MAX_NOTE_AMOUNT_EXCLUSIVE,
-    MAX_RESTORE_BATCH, MAX_TREE_LEAVES, SUITE_PQ_STARK_BLAKE3, TOKEN_PREFIX, TOKEN_VERSION_V1,
+    MAX_RESTORE_BATCH, MAX_TREE_LEAVES, PK_LEN, SUITE_PQ_STARK_BLAKE3, TOKEN_PREFIX,
+    TOKEN_VERSION_V1,
 };
 use scruple_cash_wallet::{PendingReceiveRecord, Wallet, WalletError};
 use scruple_mint_api::{
@@ -67,6 +68,31 @@ struct MintedNote {
     nf: Hash32,
 }
 
+fn test_claim_kp() -> &'static ([u8; PK_LEN], Vec<u8>) {
+    static KP: OnceLock<([u8; PK_LEN], Vec<u8>)> = OnceLock::new();
+    KP.get_or_init(|| {
+        let (pk, sk) = generate_keypair_from_seed([0x6Du8; 32]);
+        (pk, sk.to_vec())
+    })
+}
+
+fn signed_mint_req(
+    fed_id: &Hash32,
+    quote_id: String,
+    tree_id: u32,
+    credited_grains: u64,
+    outputs: Vec<MintOutputSpec>,
+) -> MintRequest {
+    let digest = compute_mint_claim_digest(fed_id, &quote_id, tree_id, credited_grains, &outputs);
+    let sig = sign_message(&test_claim_kp().1, &digest).unwrap();
+    MintRequest {
+        quote_id,
+        tree_id,
+        outputs,
+        claim_sig: Some(sig),
+    }
+}
+
 fn mint_note<V: StarkVerifier>(
     fix: &EngineFixture<V>,
     amount: u64,
@@ -77,6 +103,7 @@ fn mint_note<V: StarkVerifier>(
         .engine
         .create_mint_quote(MintQuoteRequest {
             amount_grains: amount,
+            claim_pubkey: test_claim_kp().0,
         })
         .unwrap();
     let (_ver, dep_hash) = parse_bech32m_for_network(&q.address, fix.engine.network()).unwrap();
@@ -93,16 +120,18 @@ fn mint_note<V: StarkVerifier>(
     let nf = compute_nullifier(&fix.fed_id, tree_id, &cm, &secret);
 
     fix.engine
-        .mint(MintRequest {
-            quote_id: q.quote_id,
+        .mint(signed_mint_req(
+            &fix.fed_id,
+            q.quote_id,
             tree_id,
-            outputs: vec![MintOutputSpec {
+            amount,
+            vec![MintOutputSpec {
                 amount,
                 lock_hash,
                 note_id,
                 recovery_hint: None,
             }],
-        })
+        ))
         .unwrap();
 
     MintedNote {
@@ -527,6 +556,7 @@ fn expired_melt_quote_failed_swap_and_paid_quote_after_expiry_never_strand_funds
         .engine
         .create_mint_quote(MintQuoteRequest {
             amount_grains: 25_000,
+            claim_pubkey: test_claim_kp().0,
         })
         .unwrap();
     let (_v, dep_hash) = parse_bech32m_for_network(&q_paid.address, Network::Devnet).unwrap();
@@ -545,16 +575,18 @@ fn expired_melt_quote_failed_swap_and_paid_quote_after_expiry_never_strand_funds
     fix.engine.tick_l1_sync().unwrap();
     let mint_ok = fix
         .engine
-        .mint(MintRequest {
-            quote_id: q_paid.quote_id,
-            tree_id: 0,
-            outputs: vec![MintOutputSpec {
+        .mint(signed_mint_req(
+            &fix.fed_id,
+            q_paid.quote_id,
+            0,
+            25_000,
+            vec![MintOutputSpec {
                 amount: 25_000,
                 lock_hash: BEARER_LOCK_HASH,
                 note_id: compute_note_id(&[0xE2; 32]),
                 recovery_hint: None,
             }],
-        })
+        ))
         .expect("PAID quote must remain mintable after expiry_unix");
     assert_eq!(mint_ok.leaf_indices.len(), 1);
 
@@ -564,6 +596,7 @@ fn expired_melt_quote_failed_swap_and_paid_quote_after_expiry_never_strand_funds
         .engine
         .create_mint_quote(MintQuoteRequest {
             amount_grains: 20_000,
+            claim_pubkey: test_claim_kp().0,
         })
         .unwrap();
     let (_v, under_hash) = parse_bech32m_for_network(&q_under.address, Network::Devnet).unwrap();
@@ -580,6 +613,7 @@ fn expired_melt_quote_failed_swap_and_paid_quote_after_expiry_never_strand_funds
         .engine
         .create_mint_quote(MintQuoteRequest {
             amount_grains: 20_000,
+            claim_pubkey: test_claim_kp().0,
         })
         .unwrap();
     let (_v, over_hash) = parse_bech32m_for_network(&q_over.address, Network::Devnet).unwrap();
@@ -593,29 +627,33 @@ fn expired_melt_quote_failed_swap_and_paid_quote_after_expiry_never_strand_funds
     // Minting only 20,000 (requested) instead of 30,000 (credited) MUST be rejected!
     assert!(fix
         .engine
-        .mint(MintRequest {
-            quote_id: q_over.quote_id.clone(),
-            tree_id: 0,
-            outputs: vec![MintOutputSpec {
+        .mint(signed_mint_req(
+            &fix.fed_id,
+            q_over.quote_id.clone(),
+            0,
+            30_000,
+            vec![MintOutputSpec {
                 amount: 20_000,
                 lock_hash: BEARER_LOCK_HASH,
                 note_id: compute_note_id(&[0xE3; 32]),
                 recovery_hint: None,
             }],
-        })
+        ))
         .is_err());
     // Minting exact credited_grains (30,000) succeeds!
     fix.engine
-        .mint(MintRequest {
-            quote_id: q_over.quote_id,
-            tree_id: 0,
-            outputs: vec![MintOutputSpec {
+        .mint(signed_mint_req(
+            &fix.fed_id,
+            q_over.quote_id,
+            0,
+            30_000,
+            vec![MintOutputSpec {
                 amount: 30_000,
                 lock_hash: BEARER_LOCK_HASH,
                 note_id: compute_note_id(&[0xE4; 32]),
                 recovery_hint: None,
             }],
-        })
+        ))
         .unwrap();
 
     // 2e. MIGRATING mode disables new mint quotes while keeping swap/checkstate/restore working!
@@ -631,6 +669,7 @@ fn expired_melt_quote_failed_swap_and_paid_quote_after_expiry_never_strand_funds
     assert!(matches!(
         fix.engine.create_mint_quote(MintQuoteRequest {
             amount_grains: 10_000,
+            claim_pubkey: test_claim_kp().0,
         }),
         Err(FedError::FederationMigrating)
     ));
@@ -894,6 +933,7 @@ fn model_bounds_duplicates_and_scasha_adversarial_fuzzing() {
         .engine
         .create_mint_quote(MintQuoteRequest {
             amount_grains: 10_000,
+            claim_pubkey: test_claim_kp().0,
         })
         .unwrap();
     let (_v, dep_hash) = parse_bech32m_for_network(&q.address, Network::Devnet).unwrap();
@@ -904,10 +944,12 @@ fn model_bounds_duplicates_and_scasha_adversarial_fuzzing() {
     let dup_nid = compute_note_id(&[0xF1; 32]);
     assert!(fix
         .engine
-        .mint(MintRequest {
-            quote_id: q.quote_id,
-            tree_id: 0,
-            outputs: vec![
+        .mint(signed_mint_req(
+            &fix.fed_id,
+            q.quote_id,
+            0,
+            10_000,
+            vec![
                 MintOutputSpec {
                     amount: 5_000,
                     lock_hash: BEARER_LOCK_HASH,
@@ -921,7 +963,7 @@ fn model_bounds_duplicates_and_scasha_adversarial_fuzzing() {
                     recovery_hint: None,
                 },
             ],
-        })
+        ))
         .is_err());
 
     // 4b. Duplicate nullifiers & duplicate out_commitments in /v1/swap rejected

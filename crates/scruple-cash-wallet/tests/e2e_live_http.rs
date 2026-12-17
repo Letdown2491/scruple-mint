@@ -486,6 +486,7 @@ async fn adversarial_wal_issued_mint_path_b_refund_restore_and_checked_leaves() 
             fed_id,
             quote: issued_quote,
             allocated_counter: Some((minted_tree_id, allocated_counter)),
+            claim_key_index: None,
         },
     );
     assert_eq!(alice.balance_for_federation(&fed_id), 0);

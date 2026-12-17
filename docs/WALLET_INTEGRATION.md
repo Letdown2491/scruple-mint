@@ -279,11 +279,15 @@ println!("Minted {} grains at tree {} leaf {}", note.amount, note.tree_id, note.
 #### Direct HTTP/JSON (`POST /v1/mint/quote/xsl`, `GET /v1/mint/quote/xsl/{quote_id}`, `POST /v1/mint/xsl`)
 ```json
 // 1. POST /v1/mint/quote/xsl
-{ "amount_grains": 200000 }
+// Derive a fresh per-quote 83-byte SQIsign Level-1 `claim_pubkey` (e.g. via `derive_mint_claim_keypair`).
+{
+  "amount_grains": 200000,
+  "claim_pubkey": "<166-hex SQIsign Round-3 Level-1 pubkey>"
+}
 
 // Response (200 OK)
 {
-  "quote_id": "mq_0000000000000001",
+  "quote_id": "mq_9f3c2a1b4d5e6f708192a3b4c5d6e7f8",
   "address": "txsl1z...",
   "amount_grains": 200000,
   "credited_grains": 0,
@@ -292,16 +296,20 @@ println!("Minted {} grains at tree {} leaf {}", note.amount, note.tree_id, note.
   "state": "UNPAID",
   "expiry_unix": 1800003600,
   "monitor_until_unix": 1802595600,
-  "l1_txid": null
+  "l1_txid": null,
+  "claim_pubkey": "<166-hex>",
+  "guardian_sigs": [ /* >= M ML-DSA-65 sigs over v2 attestation binding claim_pubkey */ ]
 }
 ```
-Poll **`GET /v1/mint/quote/xsl/{quote_id}`** until `"state": "PAID"` (states: `UNPAID`, `SEEN_MEMPOOL`, `PAID`, `ISSUED`, `EXPIRED`, `DOUBLE_SPEND_DETECTED`). Note that expired quotes continue to be monitored on L1 for `late_deposit_monitor_secs` (30 days) and automatically reopen `EXPIRED -> PAID` if a valid in-bounds deposit confirms.
+Before sending L1 funds to `address`, verify that `quote.claim_pubkey` matches the public key you sent, verify `>= M` ML-DSA-65 `guardian_sigs` over `compute_mint_quote_attestation_digest_for`, and cross-check across `>= M` guardians.
 
-Once `PAID`, allocate a fresh monotonic HD `secret`, compute `note_id = BLAKE3("scruple-ecash-noteid-v1" || secret)` and encrypted ChaCha20-Poly1305 `recovery_hint`, and submit **`POST /v1/mint/xsl`** (no STARK proof needed; strictly distinct `note_id`s; `sum(outputs.amount) == credited_grains`; `1 <= amount < 2^62`; idempotent on identical retry):
+Poll **`GET /v1/mint/quote/xsl/{quote_id}`** until `"state": "PAID"` (states: `UNPAID`, `SEEN_MEMPOOL`, `PAID`, `ISSUED`, `EXPIRED`, `DOUBLE_SPEND_DETECTED`). Note that expired quotes continue to be monitored on L1 for `late_deposit_monitor_secs` (30 days) and automatically reopen `EXPIRED -> PAID` if a valid in-bounds deposit confirms. Any supplemental quotes surfaced in `additional_quote_ids` automatically inherit the parent quote's `claim_pubkey`.
+
+Once `PAID`, allocate a fresh monotonic HD `secret`, compute `note_id = BLAKE3("scruple-ecash-noteid-v1" || secret)` and encrypted ChaCha20-Poly1305 `recovery_hint`, sign `compute_mint_claim_digest(fed_id, quote_id, tree_id, credited_grains, outputs)` with the quote's SQIsign `claim_sk`, and submit **`POST /v1/mint/xsl`** (no STARK proof needed; authenticated by SQIsign `claim_sig` verified independently by every BFT guardian; strictly distinct `note_id`s; `sum(outputs.amount) == credited_grains`; `1 <= amount < 2^62`; idempotent on identical owner retry):
 ```json
 // 2. POST /v1/mint/xsl
 {
-  "quote_id": "mq_0000000000000001",
+  "quote_id": "mq_9f3c2a1b4d5e6f708192a3b4c5d6e7f8",
   "tree_id": 0,
   "outputs": [
     {
@@ -310,15 +318,16 @@ Once `PAID`, allocate a fresh monotonic HD `secret`, compute `note_id = BLAKE3("
       "note_id": "<64-hex>",
       "recovery_hint": {
         "tag": "<32-hex>",
-        "ciphertext": "<112-hex>"
+        "ciphertext": "<136-hex>"
       }
     }
-  ]
+  ],
+  "claim_sig": "<352-hex SQIsign Round-3 Level-1 signature>"
 }
 
 // Response (200 OK)
 {
-  "quote_id": "mq_0000000000000001",
+  "quote_id": "mq_9f3c2a1b4d5e6f708192a3b4c5d6e7f8",
   "tree_id": 0,
   "leaf_indices": [0],
   "new_root": "<64-hex>",
@@ -589,9 +598,9 @@ let migrated_count = wallet.migrate_retired_notes(&fed_id).await?;
 | `GET /v1/merkle/root/{tree_id}` | None | — | `MerkleRootResponse` | Attested by `>= M` ML-DSA-65 sigs; `410` if pruned |
 | `GET /v1/merkle/subtree/{tree_id}/{bucket_index}` | None | — | `MerkleSubtreeResponse` | **Normative privacy sync:** 1,024-leaf bucket + 18 upper siblings + sigs |
 | `GET /v1/merkle/path/{tree_id}/{leaf_index}` | None | — | `MerklePathResponse` | 28-node path fallback only (avoid before swap from same IP) |
-| `POST /v1/mint/quote/xsl` | `Quote` | `MintQuoteRequest` | `MintQuote` | Returns `xsl2:` Bech32m deposit address; `503` if `MIGRATING` |
+| `POST /v1/mint/quote/xsl` | `Quote` | `MintQuoteRequest` | `MintQuote` | Binds SQIsign `claim_pubkey`; returns random `mq_<32 hex>` + `xsl2:` deposit address; `503` if `MIGRATING` |
 | `GET /v1/mint/quote/xsl/{quote_id}` | None | — | `MintQuote` | Poll until `state == "PAID"` |
-| `POST /v1/mint/xsl` | `Quote` | `MintRequest` | `MintResponse` | Zero STARK; idempotent on identical retry; `402` if not `PAID` |
+| `POST /v1/mint/xsl` | `Quote` | `MintRequest` | `MintResponse` | Requires SQIsign `claim_sig`; idempotent on identical owner retry; `401` on missing/invalid sig; `402` if not `PAID` |
 | `POST /v1/swap` | `SwapOrMelt` | `SwapRequest` | `SwapResponse` | Off-lock STARK pre-verify + `<= 64 KB` cap; idempotent by `request_id`/`nullifiers[0]` |
 | `POST /v1/melt/quote/xsl` | `Quote` | `MeltQuoteRequest` | `MeltQuote` | Validates Bech32m HRP + checksum + `amount_grains >= 5,000` |
 | `GET /v1/melt/quote/xsl/{quote_id}` | None | — | `MeltQuote` | Poll `PENDING` / `AWAITING_REFILL` / `BROADCAST` / `CONFIRMED` / `REFUNDED` |
@@ -616,6 +625,7 @@ Every error response (including malformed JSON and body-limit rejections) return
 | `400 Bad Request` | `1004` | `LOCK_VERIFICATION_FAILED` | Missing/invalid P2PK or HTLC SQIsign signature, wrong preimage, or locktime mismatch against consensus `epoch_timestamp`. |
 | `400 Bad Request` | `1005` | `QUOTE_EXPIRED` | Melt quote passed `expiry_unix`. Request a fresh melt quote. |
 | `400 Bad Request` | `1006` | `INVALID_ANCHOR_ROOT` | `anchor_root` fell outside the 4,096-root rolling window. Refresh subtree & re-prove. |
+| `401 Unauthorized` | `1007` | `MINT_AUTH_FAILED` | Missing or invalid SQIsign `claim_sig` on `POST /v1/mint/xsl` (or legacy quote without a bound `claim_pubkey`). Sign `compute_mint_claim_digest` with the quote's owner key. |
 | `402 Payment Required` | `2001` | `PAYMENT_REQUIRED` | `POST /v1/mint/xsl` called while deposit quote is not yet `PAID`. Wait for L1 confirmations and retry. |
 | `404 Not Found` | `3001` | `NOT_FOUND` | Unknown route, `quote_id`, `tree_id`, or `leaf_index`. |
 | `405 Method Not Allowed` | `1000` | `INVALID_REQUEST` | Unsupported HTTP method for a known route. |
@@ -629,7 +639,7 @@ Every error response (including malformed JSON and body-limit rejections) return
 | `503 Service Unavailable` | `5001`–`5004` | `SERVICE_UNAVAILABLE`, `FEDERATION_MIGRATING`, `INSUFFICIENT_HOT_LIQUIDITY`, `CIRCUIT_BREAKER_TRIPPED` | Federation migrating (stop new mints, migrate notes), hot pool awaiting Cold->Hot refill, or signer circuit breaker tripped. |
 
 ### Idempotent Retry Rules
-- **`POST /v1/mint/xsl`:** Retrying the exact same `(quote_id, tree_id, outputs)` after `ISSUED` returns `200 OK` with the cached `MintResponse`. Any altered output returns `409 Conflict`.
+- **`POST /v1/mint/xsl`:** Retrying the exact same `(quote_id, tree_id, outputs)` with a valid SQIsign `claim_sig` after `ISSUED` returns `200 OK` with the cached `MintResponse` (randomized fresh signatures from the bound `claim_pubkey` are accepted). Any altered output with a valid owner signature returns `409 Conflict`; missing/invalid signatures return `401 Unauthorized`.
 - **`POST /v1/swap`:** Retrying the exact same `(request_id, in_tree_id, out_tree_id, nullifiers, out_commitments, fee, bind_digest)` returns `200 OK` with the cached `SwapResponse`. Reusing `request_id` with different parameters returns `409 Conflict` (`4001 CONFLICT`); submitting a different `request_id` against an already-spent or pending nullifier returns `409 Conflict` (`4002 NULLIFIER_ALREADY_SPENT` or `4003 NULLIFIER_PENDING`).
 - **`POST /v1/melt/xsl`:** Retrying the exact same `MeltRequest` returns `200 OK` with the current `MeltResponse` (`PENDING` / `AWAITING_REFILL` / `BROADCAST` / `CONFIRMED` / `REFUNDED`). Reusing `request_id` with different parameters returns `409` (`4001 CONFLICT`); submitting a different `request_id` against a pending or spent nullifier returns `409` (`4003 NULLIFIER_PENDING` or `4002 NULLIFIER_ALREADY_SPENT`). If a timed-out melt recovers via **Path A (Clean Un-spend)**, the note's nullifier is released back to `UNSPENT` and can be re-melted under a fresh `quote_id` + `request_id` while retries of the old `request_id` still return `REFUNDED`.
 - **Proxy headers:** Clients and upstream proxies **must not** manually set `CF-Connecting-IP` when talking to Cloudflare-fronted guardians (Cloudflare rejects client-supplied `CF-Connecting-IP` with `403` to prevent rate-limit spoofing). Use `X-Forwarded-For` if an intermediate proxy needs to record client IP.
@@ -642,7 +652,7 @@ Before shipping any wallet integration, verify every item below:
 
 - [ ] **Mandatory Swap-on-Receipt:** Immediately swap every incoming `scashA...` bearer note into a receiver-HD-derived note with an encrypted recovery hint; visibly warn users if any offline token is still un-swapped.
 - [ ] **Persist Before Broadcast (Idempotency & Nonce Safety):** Durably persist monotonic HD counter allocations and `(request_id, hd_counter)` retry records **before** sending `/v1/mint/xsl`, `/v1/swap`, or `/v1/melt/xsl`. Never reset HD counters to `0` after restore (`next = max + 1 + 16`).
-- [ ] **Strict BFT Quorum & Attestation Verification:** Reject any federation violating `3M > 2N` (unless explicit `1-of-1` `single_node_dev`), verify `compute_federation_id`, verify `info.network == active_network`, and verify `>= M` distinct ML-DSA-65 guardian signatures on every root, mint, and swap response.
+- [ ] **Strict BFT Quorum & Attestation Verification:** Reject any federation violating `3M > 2N` (unless explicit `1-of-1` `single_node_dev`), verify `compute_federation_id`, verify `info.network == active_network`, verify `quote.claim_pubkey` matches the per-quote SQIsign key you submitted on `POST /v1/mint/quote/xsl`, and verify `>= M` distinct ML-DSA-65 guardian signatures on every mint quote, root, mint, and swap response.
 - [ ] **1,024-Leaf Privacy Subtree Sync:** Cache note Merkle paths at mint/swap time and refresh via `GET /v1/merkle/subtree/{tree_id}/{leaf_index / 1024}` (confirming the subtree's `anchor_root` matches an ML-DSA-65 attested root). Never query `/v1/merkle/path/{tree_id}/{leaf_index}` immediately before spending from the same guardian/IP.
 - [ ] **Padded, Shuffled, Split Privacy Queries:** Pad every `/v1/checkstate` batch with random 32-byte decoys to min `32` and multiples of `32`; pad every `/v1/restore` batch with random 16-byte decoys to multiples of `64`; uniformly shuffle and distribute batches across all $N$ guardians (and/or distinct Tor circuits).
 - [ ] **Per-Federation Pocket-Change Caps & Failover:** Enforce configurable per-federation soft balance caps (`soft_balance_cap_grains`), store all $N$ guardian URLs for automatic failover, and monitor `status == "MIGRATING"` and `retired_trees[].sunset_unix` for timely user exit/migration.

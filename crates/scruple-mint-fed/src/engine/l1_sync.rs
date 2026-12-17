@@ -4,7 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use scruple_cash_core::{
-    blake3_domain, compute_mint_quote_attestation_digest, GuardianSignature, Hash32,
+    blake3_domain, compute_mint_quote_attestation_digest_for, GuardianSignature, Hash32,
     MintQuoteState, TreeState, DUST_FLOOR,
 };
 
@@ -542,12 +542,13 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
     ) -> FedResult<Vec<StoredDepositQuote>> {
         let mut created = Vec::with_capacity(supplementals.len());
         for (sup_id, chunk_grains) in supplementals {
-            let mq_digest = compute_mint_quote_attestation_digest(
+            let mq_digest = compute_mint_quote_attestation_digest_for(
                 &self.federation_id,
                 &sup_id,
                 &parent.address,
                 chunk_grains,
                 parent.expiry_unix,
+                parent.claim_pubkey.as_ref(),
             );
             let guardian_sigs = self.sign_quorum_or_local(&mq_digest)?;
             let sup = self.build_supplemental_deposit_quote(
@@ -599,6 +600,7 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
             fast_reorg_absorbed: false,
             issued_request_hash: None,
             issued_response: None,
+            claim_pubkey: parent.claim_pubkey,
             guardian_sigs,
             credited_l1_txids,
             additional_quote_ids: Vec::new(),

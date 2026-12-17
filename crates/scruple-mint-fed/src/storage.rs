@@ -16,12 +16,12 @@ use redb::{
 use serde::de::{DeserializeOwned, IgnoredAny};
 use serde::{Deserialize, Serialize};
 
-use scruple_cash_core::serde_hex::hex32;
+use scruple_cash_core::serde_hex::{hex32, opt_hex83};
 use scruple_cash_core::{
     empty_roots, merkle_leaf_hash, merkle_node_hash, FederationStatus, GuardianSignature, Hash32,
     HintTag, MeltSpeed, MeltState, MintQuote, MintQuoteState, MintResponse, NullifierState,
     RecoveryHintEnvelope, RestoreHintEntry, RetiredTreeInfo, SwapResponse, TreeState,
-    MAX_TREE_LEAVES, ROLLING_ROOT_WINDOW, TREE_DEPTH,
+    MAX_TREE_LEAVES, PK_LEN, ROLLING_ROOT_WINDOW, TREE_DEPTH,
 };
 
 use crate::distributed::{b64_bytes, BftLogEntry, BftReplicaState};
@@ -360,7 +360,11 @@ pub struct StoredDepositQuote {
     pub issued_request_hash: Option<Hash32>,
     /// Cached `MintResponse` returned on identical retries after `ISSUED`.
     pub issued_response: Option<MintResponse>,
-    /// ML-DSA-65 quorum signatures attesting `(fed_id, quote_id, address, amount_grains, expiry_unix)` (C7).
+    /// Owner's 83-byte SQIsign Round-3 Level 1 claim public key required to sign `POST /v1/mint/xsl`
+    /// (`None` only for legacy pre-owner-binding quotes loaded from historical DBs).
+    #[serde(default, with = "opt_hex83")]
+    pub claim_pubkey: Option<[u8; PK_LEN]>,
+    /// ML-DSA-65 quorum signatures attesting `(fed_id, quote_id, address, amount_grains, expiry_unix[, claim_pubkey])` (C7).
     #[serde(default)]
     pub guardian_sigs: Vec<GuardianSignature>,
     /// All L1 transaction IDs whose outputs were credited toward this deposit quote (H3 reorg safety).
@@ -385,6 +389,7 @@ impl StoredDepositQuote {
             expiry_unix: self.expiry_unix,
             monitor_until_unix: self.monitor_until_unix,
             l1_txid: self.l1_txid,
+            claim_pubkey: self.claim_pubkey,
             guardian_sigs: self.guardian_sigs.clone(),
             additional_quote_ids: self.additional_quote_ids.clone(),
         }
@@ -2475,6 +2480,7 @@ mod tests {
             fast_reorg_absorbed: false,
             issued_request_hash: None,
             issued_response: None,
+            claim_pubkey: None,
             guardian_sigs: Vec::new(),
             credited_l1_txids: Vec::new(),
             additional_quote_ids: Vec::new(),

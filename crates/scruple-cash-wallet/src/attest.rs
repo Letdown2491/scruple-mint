@@ -10,7 +10,7 @@ pub use scruple_cash_core::crypto::{
     epoch_attestation_digest, DOMAIN_EPOCH_ATTEST, MLDSA65_BFT_CONTEXT,
 };
 use scruple_cash_core::{
-    compute_federation_id, compute_mint_quote_attestation_digest, merkle_leaf_hash,
+    compute_federation_id, compute_mint_quote_attestation_digest_for, merkle_leaf_hash,
     merkle_node_hash, validate_bft_quorum_numbers, validate_federation_quorum,
     validate_guardian_descriptors, FederationInfo, GuardianSignature, Hash32, MerklePath,
     MerkleRootResponse, MerkleSubtreeResponse, MintQuote, MintResponse, SwapResponse, TreeState,
@@ -184,14 +184,15 @@ pub fn verify_quorum_epoch_attestation(
 }
 
 /// Verify that a `MintQuote` carries at least `threshold` distinct valid NIST FIPS-204 ML-DSA-65
-/// guardian signatures over [`compute_mint_quote_attestation_digest`] (C7).
+/// guardian signatures over [`compute_mint_quote_attestation_digest_for`] (C7).
 pub fn verify_mint_quote_sigs(info: &FederationInfo, quote: &MintQuote) -> WalletResult<()> {
-    let digest = compute_mint_quote_attestation_digest(
+    let digest = compute_mint_quote_attestation_digest_for(
         &info.federation_id,
         &quote.quote_id,
         &quote.address,
         quote.amount_grains,
         quote.expiry_unix,
+        quote.claim_pubkey.as_ref(),
     );
     verify_quorum_digest_sigs(
         info,
