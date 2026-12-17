@@ -73,6 +73,74 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
         }))
     }
 
+    /// Returns `true` when the current distributed BFT leader has actionable melt-batch work ready
+    /// to run right now without spinning on unfillable queues:
+    /// - Any active `Broadcasting | Broadcast` melt batch has exceeded `melt_timeout_secs` and
+    ///   needs Phase-C anti-zombie timeout recovery; OR
+    /// - No batch is currently `Broadcasting`, at least one queued `Pending | AwaitingRefill` melt
+    ///   is due (`MeltSpeed::Immediate`, or `epoch_timestamp - created_epoch_ts >= melt_batch_interval_secs`),
+    ///   AND unreserved mature Hot Payout Pool UTXOs can cover the batch (`select_melt_batch_inputs`
+    ///   succeeds).
+    ///
+    /// Returns `Ok(false)` before genesis clock bootstrap (`epoch_timestamp == 0`) so `AdvanceClock`
+    /// always bootstraps first.
+    pub fn has_due_melt_work(&self, melt_batch_interval_secs: u64) -> FedResult<bool> {
+        let _guard = self.inner.lock().unwrap();
+        let state = self.load_state()?;
+        let now_ts = state.epoch_timestamp;
+        if now_ts == 0 {
+            return Ok(false);
+        }
+
+        let active = self.list_active_melt_batches()?;
+        let timeout_secs = self.config.l1_policy.melt_timeout_secs;
+        if active.iter().any(|b| {
+            matches!(
+                b.state,
+                MeltBatchState::Broadcasting | MeltBatchState::Broadcast
+            ) && now_ts.saturating_sub(b.broadcast_epoch_ts) >= timeout_secs
+        }) {
+            return Ok(true);
+        }
+        if active
+            .iter()
+            .any(|b| b.state == MeltBatchState::Broadcasting)
+        {
+            return Ok(false);
+        }
+
+        let mut queued: Vec<StoredMeltRecord> = self
+            .storage
+            .list_all_melts()?
+            .into_iter()
+            .filter(|m| {
+                matches!(m.state, MeltState::Pending | MeltState::AwaitingRefill)
+                    && m.batch_id.is_none()
+            })
+            .collect();
+        if queued.is_empty() {
+            return Ok(false);
+        }
+
+        let any_due = queued.iter().any(|m| {
+            (m.state == MeltState::Pending && m.speed == MeltSpeed::Immediate)
+                || now_ts.saturating_sub(m.created_epoch_ts) >= melt_batch_interval_secs
+        });
+        if !any_due {
+            return Ok(false);
+        }
+
+        queued.sort_by(|a, b| a.quote_id.cmp(&b.quote_id));
+        let all_utxos = self.storage.list_vault_utxos()?;
+        let active_res = self.active_utxo_reservations()?;
+        let deposit_addrs = self.storage.deposit_addr_hashes()?;
+        let avail_hot_utxos =
+            self.list_spendable_hot_utxos(&all_utxos, &active_res, &deposit_addrs, None)?;
+        Ok(self
+            .select_melt_batch_inputs(queued, &avail_hot_utxos)?
+            .is_ok())
+    }
+
     /// Returns `true` if any melt included in `batch_id` requested `MeltSpeed::Immediate`.
     pub fn batch_has_immediate_melt(&self, batch_id: &str) -> FedResult<bool> {
         let Some(batch) = self.storage.load_melt_batch(batch_id)? else {
