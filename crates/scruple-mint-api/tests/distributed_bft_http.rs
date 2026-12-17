@@ -2424,3 +2424,282 @@ async fn mainnet_pilot_governance_policy_cap_and_cold_refill_end_to_end() {
         let _ = tx.send(true);
     }
 }
+
+#[tokio::test]
+async fn distributed_l1_sync_dispatches_immediate_and_due_batched_melts() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_paths = make_db_paths(dir.path(), "", 4);
+    let rpc = MockScrupleL1Rpc::new(Network::Devnet);
+    let (nodes, _bundles, _secrets, _peer_url_map) =
+        spawn_four_server_cluster_with_initial_ts(rpc.clone(), &db_paths, 0).await;
+    let client = TestHttpClient::new();
+    let fed_id = nodes[0].engine.federation_id();
+
+    // Bootstrap genesis consensus clock.
+    let leader_idx = current_leader_idx(&nodes).await;
+    let boot_tick = nodes[leader_idx]
+        .driver
+        .tick_distributed_l1_sync_leader_with_melts(DEFAULT_CLOCK_MAX_LAG_SECS, Some(120))
+        .await;
+    assert!(boot_tick.clock_advanced_to.is_some_and(|ts| ts > 0));
+
+    // Fund and confirm a 400k-grain deposit into the Hot Payout Pool.
+    let mq = client
+        .create_mint_quote(&nodes[0].public_url, 400_000)
+        .await;
+    fund_address_on_rpc(&rpc, &mq.address, Network::Devnet, 400_000, 2);
+    for n in &nodes {
+        let _ = n.engine.sync_vault_utxos_from_l1();
+    }
+    let leader_idx = current_leader_idx(&nodes).await;
+    let dep_tick = nodes[leader_idx]
+        .driver
+        .tick_distributed_l1_sync_leader_with_melts(DEFAULT_CLOCK_MAX_LAG_SECS, Some(120))
+        .await;
+    assert_eq!(dep_tick.deposits_confirmed, 1);
+
+    // Mint 400k eCash note.
+    let secret0: Hash32 = [0xA1; 32];
+    let note_id0 = compute_note_id(&secret0);
+    let mint_resp = client
+        .mint_single_note(&nodes[1].public_url, &mq.quote_id, 400_000, note_id0, None)
+        .await;
+    let cm0 = compute_commitment(&fed_id, 0, 400_000, &BEARER_LOCK_HASH, &note_id0).unwrap();
+    let nf0 = compute_nullifier(&fed_id, 0, &cm0, &secret0);
+
+    // 1. Submit a BATCHED melt (100k payout + 5k fee + 295k change).
+    let rx_hash1: Hash32 = [0x61; 32];
+    let rx_addr1 = format_address_bech32m(Network::Devnet, ADDR_VERSION_SQISIGN_L1, &rx_hash1);
+    let batched_quote = client
+        .create_melt_quote(&nodes[2].public_url, rx_addr1, 100_000)
+        .await;
+    let secret_chg1: Hash32 = [0xA2; 32];
+    let note_id_chg1 = compute_note_id(&secret_chg1);
+    let cm_chg1 =
+        compute_commitment(&fed_id, 0, 295_000, &BEARER_LOCK_HASH, &note_id_chg1).unwrap();
+    let batched_req = build_test_melt_request(
+        fed_id,
+        "req_batched_dispatch_1",
+        &batched_quote.quote_id,
+        rx_hash1,
+        100_000,
+        5_000,
+        mint_resp.new_root,
+        nf0,
+        Some(cm_chg1),
+    );
+    let batched_resp: MeltResponse = client
+        .post_json(
+            &format!("{}/v1/melt/xsl", nodes[3].public_url),
+            &batched_req,
+        )
+        .await;
+    assert_eq!(batched_resp.state, MeltState::Pending);
+
+    // While age < melt_batch_interval_secs (120s), the leader MUST NOT prematurely propose it.
+    let leader_idx = current_leader_idx(&nodes).await;
+    assert!(!nodes[leader_idx].engine.has_due_melt_work(120).unwrap());
+    let early_tick = nodes[leader_idx]
+        .driver
+        .tick_distributed_l1_sync_leader_with_melts(DEFAULT_CLOCK_MAX_LAG_SECS, Some(120))
+        .await;
+    assert_eq!(early_tick.melts_proposed, 0);
+
+    // Advance wall clock by 2s and tick clock so `epoch_timestamp - created_epoch_ts >= 2`.
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let leader_idx = current_leader_idx(&nodes).await;
+    let _ = nodes[leader_idx]
+        .driver
+        .tick_distributed_clock()
+        .await
+        .unwrap();
+
+    // Once age >= melt_batch_interval_secs (2s), the CURRENT leader dispatches it directly inside
+    // `tick_distributed_l1_sync_leader_with_melts` without relying on a separate timer race!
+    let leader_idx = current_leader_idx(&nodes).await;
+    assert!(nodes[leader_idx].engine.has_due_melt_work(2).unwrap());
+    let prop_tick = nodes[leader_idx]
+        .driver
+        .tick_distributed_l1_sync_leader_with_melts(DEFAULT_CLOCK_MAX_LAG_SECS, Some(2))
+        .await;
+    assert_eq!(prop_tick.melts_proposed, 1);
+    assert!(
+        prop_tick.clock_advanced_to.is_none(),
+        "due batched melt must not be starved by idle AdvanceClock"
+    );
+
+    // Next leader broadcasts the proposed batch, then confirms after mining.
+    let leader_idx = current_leader_idx(&nodes).await;
+    let bcast_tick = nodes[leader_idx]
+        .driver
+        .tick_distributed_l1_sync_leader_with_melts(DEFAULT_CLOCK_MAX_LAG_SECS, Some(120))
+        .await;
+    assert_eq!(bcast_tick.melts_broadcast, 1);
+
+    rpc.mine_mempool_block();
+    rpc.mine_empty_blocks(2);
+    for n in &nodes {
+        let _ = n.engine.sync_vault_utxos_from_l1();
+    }
+
+    let leader_idx = current_leader_idx(&nodes).await;
+    let conf_tick = nodes[leader_idx]
+        .driver
+        .tick_distributed_l1_sync_leader_with_melts(DEFAULT_CLOCK_MAX_LAG_SECS, Some(120))
+        .await;
+    assert_eq!(conf_tick.melts_confirmed, 1);
+
+    let q_batched = client
+        .get_melt_quote(&nodes[0].public_url, &batched_quote.quote_id)
+        .await;
+    assert_eq!(q_batched.state, MeltState::Confirmed);
+    let root_after_batched = nodes[0].engine.merkle_root(0).unwrap().anchor_root;
+
+    // 2. Submit an IMMEDIATE melt (100k payout + 5k fee + 190k change) and verify the VERY NEXT
+    //    leader `l1_sync` tick proposes it immediately even with a huge 3600s batch interval
+    //    (proving idle `AdvanceClock` no longer rotates leadership away before Immediate melts run).
+    let rx_hash2: Hash32 = [0x62; 32];
+    let rx_addr2 = format_address_bech32m(Network::Devnet, ADDR_VERSION_SQISIGN_L1, &rx_hash2);
+    let imm_quote: MeltQuote = client
+        .post_json(
+            &format!("{}/v1/melt/quote/xsl", nodes[1].public_url),
+            &scruple_cash_core::MeltQuoteRequest {
+                address: rx_addr2,
+                amount_grains: 100_000,
+                speed: scruple_cash_core::MeltSpeed::Immediate,
+            },
+        )
+        .await;
+    let nf_chg1 = compute_nullifier(&fed_id, 0, &cm_chg1, &secret_chg1);
+    let imm_fee = imm_quote.fee_reserve_grains;
+    let imm_change_amt = 295_000 - 100_000 - imm_fee;
+    let cm_chg2 = compute_commitment(
+        &fed_id,
+        0,
+        imm_change_amt,
+        &BEARER_LOCK_HASH,
+        &compute_note_id(&[0xA3; 32]),
+    )
+    .unwrap();
+    let imm_req = build_test_melt_request(
+        fed_id,
+        "req_imm_dispatch_2",
+        &imm_quote.quote_id,
+        rx_hash2,
+        100_000,
+        imm_fee,
+        root_after_batched,
+        nf_chg1,
+        Some(cm_chg2),
+    );
+    let imm_resp: MeltResponse = client
+        .post_json(&format!("{}/v1/melt/xsl", nodes[2].public_url), &imm_req)
+        .await;
+    assert_eq!(imm_resp.state, MeltState::Pending);
+
+    let leader_idx = current_leader_idx(&nodes).await;
+    assert!(nodes[leader_idx].engine.has_due_melt_work(3600).unwrap());
+    let imm_prop = nodes[leader_idx]
+        .driver
+        .tick_distributed_l1_sync_leader_with_melts(DEFAULT_CLOCK_MAX_LAG_SECS, Some(3600))
+        .await;
+    assert_eq!(imm_prop.melts_proposed, 1);
+    assert!(
+        imm_prop.clock_advanced_to.is_none(),
+        "immediate melt must be proposed before idle AdvanceClock"
+    );
+
+    // 3. Anti-zombie recovery solely through `tick_distributed_l1_sync_leader_with_melts`:
+    //    Broadcast the Immediate batch, evict it from L1 mempool, advance past `melt_timeout_secs`,
+    //    verify timeout -> `Invalidating`, evict the sweep tx to simulate a transient broadcast
+    //    failure with no other melts queued, verify `has_due_melt_work` re-triggers sweep
+    //    submission and then clears once on L1, and confirm `RefundMeltBatch`.
+    let leader_idx = current_leader_idx(&nodes).await;
+    let imm_bcast = nodes[leader_idx]
+        .driver
+        .tick_distributed_l1_sync_leader_with_melts(DEFAULT_CLOCK_MAX_LAG_SECS, Some(3600))
+        .await;
+    assert_eq!(imm_bcast.melts_broadcast, 1);
+
+    let active_batches = nodes[0].engine.list_active_melt_batches().unwrap();
+    assert_eq!(active_batches.len(), 1);
+    assert!(rpc.evict_from_mempool(&active_batches[0].l1_txid));
+
+    let future_ts = nodes[0].engine.info().unwrap().epoch_timestamp + 90_000;
+    for node in &nodes {
+        node.engine
+            .set_consensus_timestamp_for_test(future_ts)
+            .unwrap();
+    }
+
+    let leader_idx = current_leader_idx(&nodes).await;
+    assert!(
+        nodes[leader_idx].engine.has_due_melt_work(3600).unwrap(),
+        "timed-out Broadcast batch must trigger has_due_melt_work"
+    );
+    let _ = nodes[leader_idx]
+        .driver
+        .tick_distributed_l1_sync_leader_with_melts(DEFAULT_CLOCK_MAX_LAG_SECS, Some(3600))
+        .await;
+
+    for n in &nodes {
+        let _ = n.driver.sync_from_peers().await;
+    }
+    let inv_batches = nodes[0].engine.list_active_melt_batches().unwrap();
+    assert_eq!(inv_batches.len(), 1);
+    assert_eq!(
+        inv_batches[0].state,
+        scruple_mint_fed::MeltBatchState::Invalidating
+    );
+    let inv_txid = inv_batches[0]
+        .invalidation_txid
+        .expect("Invalidating batch must record invalidation_txid");
+    assert!(
+        rpc.get_tx(&inv_txid).unwrap().is_some(),
+        "anti-zombie sweep tx must be submitted to L1 mempool"
+    );
+    // Once the sweep tx is already on L1, `has_due_melt_work` must NOT spin on it.
+    let leader_idx = current_leader_idx(&nodes).await;
+    assert!(
+        !nodes[leader_idx].engine.has_due_melt_work(3600).unwrap(),
+        "already-broadcast Invalidating sweep must not keep triggering tick_distributed_melts"
+    );
+
+    // Simulate a missed/dropped sweep submission: evict sweep tx from L1 with ZERO other melts queued.
+    assert!(rpc.evict_from_mempool(&inv_txid));
+    assert!(rpc.get_tx(&inv_txid).unwrap().is_none());
+    let leader_idx = current_leader_idx(&nodes).await;
+    assert!(
+        nodes[leader_idx].engine.has_due_melt_work(3600).unwrap(),
+        "Invalidating batch whose sweep tx is missing from L1 must trigger has_due_melt_work"
+    );
+    let _ = nodes[leader_idx]
+        .driver
+        .tick_distributed_l1_sync_leader_with_melts(DEFAULT_CLOCK_MAX_LAG_SECS, Some(3600))
+        .await;
+    assert!(
+        rpc.get_tx(&inv_txid).unwrap().is_some(),
+        "leader l1_sync pass must re-submit missing Invalidating anti-zombie sweep tx"
+    );
+
+    // Mine the sweep tx and verify `RefundMeltBatch` commits through `l1_sync`.
+    rpc.mine_mempool_block();
+    rpc.mine_empty_blocks(2);
+    for n in &nodes {
+        let _ = n.engine.sync_vault_utxos_from_l1();
+    }
+    let leader_idx = current_leader_idx(&nodes).await;
+    let _ = nodes[leader_idx]
+        .driver
+        .tick_distributed_l1_sync_leader_with_melts(DEFAULT_CLOCK_MAX_LAG_SECS, Some(3600))
+        .await;
+    for n in &nodes {
+        let _ = n.driver.sync_from_peers().await;
+    }
+    let q_imm_after = client
+        .get_melt_quote(&nodes[0].public_url, &imm_quote.quote_id)
+        .await;
+    assert_eq!(q_imm_after.state, MeltState::Refunded);
+
+    shutdown_cluster(&nodes);
+}

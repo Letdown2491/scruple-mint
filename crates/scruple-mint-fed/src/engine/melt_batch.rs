@@ -73,6 +73,106 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
         }))
     }
 
+    /// Shared queued-melt + Hot Pool UTXO selection used by both `has_due_melt_work` and
+    /// `build_melt_batch_proposal_action` so readiness gating and proposal assembly never drift.
+    fn select_queued_melt_batch(&self) -> FedResult<Option<SelectedMeltBatch>> {
+        let mut queued: Vec<StoredMeltRecord> = self
+            .storage
+            .list_all_melts()?
+            .into_iter()
+            .filter(|m| {
+                matches!(m.state, MeltState::Pending | MeltState::AwaitingRefill)
+                    && m.batch_id.is_none()
+            })
+            .collect();
+        if queued.is_empty() {
+            return Ok(None);
+        }
+        queued.sort_by(|a, b| a.quote_id.cmp(&b.quote_id));
+
+        let all_utxos = self.storage.list_vault_utxos()?;
+        let active_res = self.active_utxo_reservations()?;
+        let deposit_addrs = self.storage.deposit_addr_hashes()?;
+        let avail_hot_utxos =
+            self.list_spendable_hot_utxos(&all_utxos, &active_res, &deposit_addrs, None)?;
+
+        match self.select_melt_batch_inputs(queued, &avail_hot_utxos)? {
+            Ok(sel) => Ok(Some(sel)),
+            Err(_) => Ok(None),
+        }
+    }
+
+    /// Returns `true` when the current distributed BFT leader has actionable melt-batch work ready
+    /// to run right now without spinning on unfillable queues or already-broadcast sweeps:
+    /// - Any active `Broadcasting | Broadcast` melt batch has exceeded `melt_timeout_secs` and
+    ///   needs Phase-C anti-zombie timeout recovery; OR
+    /// - Any active `Invalidating` melt batch has an `invalidation_txid` that is not yet observed
+    ///   on the local L1 node (checked off `self.inner.lock()`) and needs anti-zombie sweep
+    ///   signing/submission; OR
+    /// - No batch is currently `Broadcasting`, `select_queued_melt_batch()` succeeds with
+    ///   coverable Hot Pool UTXOs, and at least one selected melt is due (`MeltSpeed::Immediate`,
+    ///   including previously `AwaitingRefill` immediate melts once liquidity returns, or
+    ///   `epoch_timestamp - created_epoch_ts >= melt_batch_interval_secs`).
+    ///
+    /// Returns `Ok(false)` before genesis clock bootstrap (`epoch_timestamp == 0`) so `AdvanceClock`
+    /// always bootstraps first.
+    pub fn has_due_melt_work(&self, melt_batch_interval_secs: u64) -> FedResult<bool> {
+        let (has_due_local, invalidating_txids) = {
+            let _guard = self.inner.lock().unwrap();
+            let state = self.load_state()?;
+            let now_ts = state.epoch_timestamp;
+            if now_ts == 0 {
+                return Ok(false);
+            }
+
+            let active = self.list_active_melt_batches()?;
+            let timeout_secs = self.config.l1_policy.melt_timeout_secs;
+            if active.iter().any(|b| {
+                matches!(
+                    b.state,
+                    MeltBatchState::Broadcasting | MeltBatchState::Broadcast
+                ) && now_ts.saturating_sub(b.broadcast_epoch_ts) >= timeout_secs
+            }) {
+                return Ok(true);
+            }
+
+            let invalidating_txids: Vec<Hash32> = active
+                .iter()
+                .filter(|b| b.state == MeltBatchState::Invalidating)
+                .filter_map(|b| b.invalidation_txid)
+                .collect();
+
+            let has_broadcasting = active
+                .iter()
+                .any(|b| b.state == MeltBatchState::Broadcasting);
+            let has_due_batch = if has_broadcasting {
+                false
+            } else {
+                self.select_queued_melt_batch()?.is_some_and(|sel| {
+                    sel.batch_melts.iter().any(|m| {
+                        m.speed == MeltSpeed::Immediate
+                            || now_ts.saturating_sub(m.created_epoch_ts) >= melt_batch_interval_secs
+                    })
+                })
+            };
+
+            (has_due_batch, invalidating_txids)
+        };
+
+        if has_due_local {
+            return Ok(true);
+        }
+
+        // Check off-lock whether any `Invalidating` anti-zombie sweep tx still needs L1 submission.
+        for inv_txid in invalidating_txids {
+            match self.rpc.get_tx(&inv_txid) {
+                Ok(Some(_)) => {}
+                Ok(None) | Err(_) => return Ok(true),
+            }
+        }
+        Ok(false)
+    }
+
     /// Returns `true` if any melt included in `batch_id` requested `MeltSpeed::Immediate`.
     pub fn batch_has_immediate_melt(&self, batch_id: &str) -> FedResult<bool> {
         let Some(batch) = self.storage.load_melt_batch(batch_id)? else {
@@ -365,27 +465,7 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
         let mut guard = self.inner.lock().unwrap();
         let state = self.load_state()?;
 
-        let all_utxos = self.storage.list_vault_utxos()?;
-        let active_res = self.active_utxo_reservations()?;
-        let deposit_addrs = self.storage.deposit_addr_hashes()?;
-        let avail_hot_utxos =
-            self.list_spendable_hot_utxos(&all_utxos, &active_res, &deposit_addrs, None)?;
-
-        let mut queued: Vec<StoredMeltRecord> = self
-            .storage
-            .list_all_melts()?
-            .into_iter()
-            .filter(|m| {
-                matches!(m.state, MeltState::Pending | MeltState::AwaitingRefill)
-                    && m.batch_id.is_none()
-            })
-            .collect();
-        queued.sort_by(|a, b| a.quote_id.cmp(&b.quote_id));
-        if queued.is_empty() {
-            return Ok(None);
-        }
-
-        let Ok(sel) = self.select_melt_batch_inputs(queued, &avail_hot_utxos)? else {
+        let Some(sel) = self.select_queued_melt_batch()? else {
             return Ok(None);
         };
 

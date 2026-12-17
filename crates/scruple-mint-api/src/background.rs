@@ -178,16 +178,17 @@ where
 
 /// Spawn periodic background tasks for a v0.2 distributed single-key guardian:
 /// - `l1_sync`: runs `sync_from_peers()` on every guardian, refreshes local vault UTXOs, and on
-///   the current expected leader drives starvation-free L1 sync (`tick_distributed_l1_sync_leader`:
-///   L1 melt confirmations/refunds, deposit observation consensus, `Broadcasting` melt submission,
-///   and bounded-staleness / idle-heartbeat `AdvanceClock`);
-/// - `melt_batch`: runs `sync_from_peers()` and on the current expected leader drives distributed
-///   melt batch proposal, single-key SQIsign partial signature collection/assembly/broadcast, and
-///   confirmation (`tick_distributed_melts`).
+///   the current expected leader drives starvation-free L1 sync + melt batch dispatch
+///   (`tick_distributed_l1_sync_leader_with_melts`: L1 melt confirmations/refunds, deposit
+///   observation consensus, `Broadcasting` melt submission, due `Immediate` and `Batched` melt
+///   proposals / timeout recovery, and bounded-staleness / idle-heartbeat `AdvanceClock`).
+/// - `melt_batch`: retained in `BackgroundTaskHandles` for shutdown lifecycle parity (in
+///   distributed mode, due melts are dispatched directly on the leader's `l1_sync` pass so
+///   separate timers never miss narrow round-robin leader windows).
 pub fn spawn_distributed_background_tasks<R, V>(
     driver: Arc<DistributedBftDriver<R, V>>,
     config: BackgroundTaskConfig,
-    shutdown: watch::Receiver<bool>,
+    mut shutdown: watch::Receiver<bool>,
 ) -> BackgroundTaskHandles
 where
     R: ScrupleL1Rpc + 'static,
@@ -195,6 +196,7 @@ where
 {
     let sync_driver = Arc::clone(&driver);
     let mut last_prune = Instant::now();
+    let melt_batch_interval_secs = config.melt_batch_interval.as_secs();
     let l1_sync = spawn_periodic_task(config.l1_sync_interval, shutdown.clone(), move || {
         let drv = Arc::clone(&sync_driver);
         let run_prune = last_prune.elapsed() >= config.storage_prune_interval;
@@ -217,38 +219,21 @@ where
 
             if drv.is_current_leader().await {
                 let _ = drv
-                    .tick_distributed_l1_sync_leader(DEFAULT_CLOCK_MAX_LAG_SECS)
+                    .tick_distributed_l1_sync_leader_with_melts(
+                        DEFAULT_CLOCK_MAX_LAG_SECS,
+                        Some(melt_batch_interval_secs),
+                    )
                     .await;
-                // Dispatch Immediate melts on the fast l1_sync cadence instead of waiting
-                // for the full `melt_batch_interval` (e.g. 120s).
-                if drv.is_current_leader().await {
-                    let eng_imm = Arc::clone(drv.engine());
-                    let has_imm =
-                        tokio::task::spawn_blocking(move || eng_imm.has_pending_immediate_melt())
-                            .await
-                            .ok()
-                            .and_then(Result::ok)
-                            .unwrap_or(false);
-                    if has_imm {
-                        if let Err(e) = drv.tick_distributed_melts().await {
-                            eprintln!("[scruple-mint] distributed immediate melt batch error: {e}");
-                        }
-                    }
-                }
             } else if let Err(e) = drv.check_leader_watchdog().await {
                 eprintln!("[scruple-mint] distributed leader watchdog error: {e}");
             }
         }
     });
 
-    let melt_batch = spawn_periodic_task(config.melt_batch_interval, shutdown, move || {
-        let drv = Arc::clone(&driver);
-        async move {
-            let _ = drv.sync_from_peers().await;
-            if drv.is_current_leader().await {
-                if let Err(e) = drv.tick_distributed_melts().await {
-                    eprintln!("[scruple-mint] distributed melt batch error: {e}");
-                }
+    let melt_batch = tokio::spawn(async move {
+        loop {
+            if *shutdown.borrow() || shutdown.changed().await.is_err() {
+                break;
             }
         }
     });

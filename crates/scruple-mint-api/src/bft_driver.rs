@@ -499,6 +499,7 @@ pub struct DistributedMeltReport {
 pub struct DistributedSyncTickReport {
     pub clock_advanced_to: Option<u64>,
     pub deposits_confirmed: usize,
+    pub melts_proposed: usize,
     pub melts_broadcast: usize,
     pub melts_confirmed: usize,
 }
@@ -3307,6 +3308,24 @@ where
         &self,
         clock_max_lag_secs: u64,
     ) -> DistributedSyncTickReport {
+        self.tick_distributed_l1_sync_leader_with_melts(clock_max_lag_secs, None)
+            .await
+    }
+
+    /// Starvation-free distributed leader sync pass:
+    /// - Bootstraps genesis `epoch_timestamp == 0` and interleaves `AdvanceClock` on even epochs
+    ///   when the consensus clock lags wall time by `>= clock_max_lag_secs`;
+    /// - Rotates priority across L1 melt confirmations, deposit observation consensus,
+    ///   `Broadcasting` melt submission, and (when `melt_batch_interval_secs` is `Some`) due
+    ///   `Immediate` / `Batched` melt batch proposals & timeout recovery so neither `AdvanceClock`
+    ///   nor round-robin leader rotation can starve pending melts;
+    /// - Falls back to `AdvanceClock` as an idle heartbeat only if this guardian is still leader
+    ///   after checking all work slots.
+    pub async fn tick_distributed_l1_sync_leader_with_melts(
+        &self,
+        clock_max_lag_secs: u64,
+        melt_batch_interval_secs: Option<u64>,
+    ) -> DistributedSyncTickReport {
         let mut report = DistributedSyncTickReport::default();
         if !self.is_current_leader().await {
             return report;
@@ -3342,13 +3361,19 @@ where
             }
         }
 
-        // Rotate L1 work priority across epochs using global `next_seq % 3`.
-        let start = (next_seq % 3) as usize;
-        for offset in 0..3 {
+        // Rotate L1 work priority across epochs using global `next_seq % slots` so no single work
+        // class (confirmations, deposits, broadcasts, or due melt batches) can starve another.
+        let slots: usize = if melt_batch_interval_secs.is_some() {
+            4
+        } else {
+            3
+        };
+        let start = (next_seq as usize) % slots;
+        for offset in 0..slots {
             if !self.is_current_leader().await {
                 break;
             }
-            match (start + offset) % 3 {
+            match (start + offset) % slots {
                 0 => match self.tick_distributed_l1_confirmations().await {
                     Ok(n) => report.melts_confirmed = n,
                     Err(e) => {
@@ -3369,6 +3394,32 @@ where
                         eprintln!("[scruple-mint] distributed melt broadcast error: {e}");
                     }
                 },
+                3 => {
+                    let Some(interval_secs) = melt_batch_interval_secs else {
+                        continue;
+                    };
+                    let has_due = match self
+                        .run_blocking(move |eng| eng.has_due_melt_work(interval_secs))
+                        .await
+                    {
+                        Ok(due) => due,
+                        Err(e) => {
+                            eprintln!("[scruple-mint] distributed melt readiness check error: {e}");
+                            false
+                        }
+                    };
+                    if has_due {
+                        match self.tick_distributed_melts().await {
+                            Ok(rep) => {
+                                report.melts_proposed += rep.batches_proposed;
+                                report.melts_broadcast += rep.batches_broadcast;
+                            }
+                            Err(e) => {
+                                eprintln!("[scruple-mint] distributed melt batch error: {e}");
+                            }
+                        }
+                    }
+                }
                 _ => unreachable!(),
             }
         }
