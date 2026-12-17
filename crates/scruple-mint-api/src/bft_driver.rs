@@ -85,8 +85,11 @@ pub const DEFAULT_SUB_RPC_TIMEOUT: Duration = Duration::from_secs(2);
 pub const DEFAULT_DEPOSIT_OBS_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Default inactivity threshold after which followers initiate a watchdog view-change if no BFT
-/// epoch progress is observed from the current leader (H5).
-pub const DEFAULT_LEADER_INACTIVITY_TIMEOUT: Duration = Duration::from_secs(15);
+/// epoch progress is observed from the current leader (H5). Sized comfortably above the worst-case
+/// idle observation window (`DEFAULT_CLOCK_MAX_LAG_SECS` + leader `l1_sync` + follower `l1_sync`,
+/// ~50s at defaults) so quiet clusters pulsing idle `AdvanceClock` heartbeats never trigger
+/// spurious view-changes, while client-forwarded requests still fail over immediately on timeouts.
+pub const DEFAULT_LEADER_INACTIVITY_TIMEOUT: Duration = Duration::from_secs(90);
 
 /// Default maximum lag (seconds) between wall-clock time and BFT consensus `epoch_timestamp`
 /// before the distributed L1 sync loop interleaves `AdvanceClock` ahead of L1 state work.
@@ -3424,7 +3427,7 @@ where
             }
         }
 
-        if !clock_attempted && self.is_current_leader().await {
+        if !clock_attempted && clock_is_stale && self.is_current_leader().await {
             match self.tick_distributed_clock().await {
                 Ok(ts) => report.clock_advanced_to = ts,
                 Err(e) => eprintln!("[scruple-mint] distributed clock sync error: {e}"),
