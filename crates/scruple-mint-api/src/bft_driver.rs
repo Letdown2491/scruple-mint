@@ -154,15 +154,17 @@ fn encode_json_bytes<T: Serialize>(val: &T) -> Bytes {
     Bytes::from(serde_json::to_vec(val).expect("peer JSON serialization is infallible"))
 }
 
-async fn post_peer_json_bytes<T: DeserializeOwned>(
+async fn post_peer_authed_json_bytes<T: DeserializeOwned>(
     client: &reqwest::Client,
     endpoint: &str,
+    headers: HeaderMap,
     body: Bytes,
     timeout: Duration,
 ) -> Option<T> {
     let resp = client
         .post(endpoint)
         .timeout(timeout)
+        .headers(headers)
         .header(CONTENT_TYPE, "application/json")
         .body(body)
         .send()
@@ -176,16 +178,31 @@ async fn post_peer_json_bytes<T: DeserializeOwned>(
         .ok()
 }
 
-async fn post_peer_json_with_404_fallback<T: DeserializeOwned>(
+struct FallbackAuthContext<R: ScrupleL1Rpc, V: StarkVerifier> {
+    engine: Arc<FederationEngine<R, V>>,
+    local_id: u8,
+    target_gid: u8,
+    path: &'static str,
+    body: Bytes,
+}
+
+async fn post_peer_authed_json_with_404_fallback<T, R, V>(
     client: &reqwest::Client,
     endpoint: &str,
+    primary_headers: HeaderMap,
     primary: Bytes,
-    fallback: Option<Bytes>,
+    fallback: Option<FallbackAuthContext<R, V>>,
     timeout: Duration,
-) -> Option<T> {
+) -> Option<T>
+where
+    T: DeserializeOwned,
+    R: ScrupleL1Rpc + 'static,
+    V: StarkVerifier + 'static,
+{
     let mut resp = client
         .post(endpoint)
         .timeout(timeout)
+        .headers(primary_headers)
         .header(CONTENT_TYPE, "application/json")
         .body(primary)
         .send()
@@ -193,11 +210,27 @@ async fn post_peer_json_with_404_fallback<T: DeserializeOwned>(
         .ok()?;
     if let Some(fb) = fallback {
         if resp.status() == reqwest::StatusCode::NOT_FOUND {
+            let fb_body = fb.body.clone();
+            let fb_headers = tokio::task::spawn_blocking(move || {
+                build_signed_peer_auth_headers(
+                    &fb.engine.federation_id(),
+                    fb.local_id,
+                    fb.target_gid,
+                    "POST",
+                    fb.path,
+                    &fb_body,
+                    |digest| fb.engine.quorum().sign_local_digest(digest),
+                )
+            })
+            .await
+            .ok()?
+            .ok()?;
             resp = client
                 .post(endpoint)
                 .timeout(timeout)
+                .headers(fb_headers)
                 .header(CONTENT_TYPE, "application/json")
-                .body(fb)
+                .body(fb.body)
                 .send()
                 .await
                 .ok()?;
@@ -265,19 +298,115 @@ fn required_header_str<'a>(headers: &'a HeaderMap, name: &str) -> FedResult<&'a 
         .ok_or_else(|| FedError::Quorum(format!("missing {name} header")))
 }
 
-/// Compute canonical ML-DSA-65 digest for authenticated peer GET headers (`x-bft-*`, C4).
+/// Compute the canonical BLAKE3 digest of a peer HTTP request body (empty slice for GET).
+pub fn peer_body_hash(body: &[u8]) -> Hash32 {
+    *blake3::hash(body).as_bytes()
+}
+
+/// Compute canonical ML-DSA-65 digest for authenticated peer HTTP headers (`x-bft-*`, C4).
+///
+/// Binds `federation_id`, sender `guardian_id`, recipient `target_guardian_id` (preventing
+/// cross-peer replay), `timestamp_unix`, 16-byte `nonce`, HTTP `method`, `path_and_query`, and
+/// `body_hash` (`blake3(body)`) so every peer GET and POST request is sender-authenticated,
+/// body-integrity-protected, target-bound, and replay-protected.
+#[allow(clippy::too_many_arguments)]
 pub fn peer_auth_header_digest(
     federation_id: &Hash32,
     guardian_id: u8,
+    target_guardian_id: u8,
     timestamp_unix: u64,
     nonce: &[u8; 16],
+    method: &str,
     path_and_query: &str,
+    body_hash: &Hash32,
 ) -> Hash32 {
-    let mut buf = Vec::with_capacity(32 + 1 + 8 + 16 + 4 + path_and_query.len());
-    write_peer_header_prefix(&mut buf, federation_id, guardian_id, timestamp_unix, nonce);
+    let mut buf =
+        Vec::with_capacity(32 + 1 + 1 + 8 + 16 + 4 + method.len() + 4 + path_and_query.len() + 32);
+    buf.extend_from_slice(federation_id);
+    buf.push(guardian_id);
+    buf.push(target_guardian_id);
+    buf.extend_from_slice(&timestamp_unix.to_le_bytes());
+    buf.extend_from_slice(nonce);
+    buf.extend_from_slice(&(method.len() as u32).to_le_bytes());
+    buf.extend_from_slice(method.as_bytes());
     buf.extend_from_slice(&(path_and_query.len() as u32).to_le_bytes());
     buf.extend_from_slice(path_and_query.as_bytes());
+    buf.extend_from_slice(body_hash);
     bft_msg_digest(PEER_TAG_AUTH_HEADER, &buf)
+}
+
+/// Build ML-DSA-65 signed `x-bft-*` authentication headers for a peer HTTP request from a
+/// precomputed `body_hash`.
+#[allow(clippy::too_many_arguments)]
+pub fn build_signed_peer_auth_headers_from_hash<F>(
+    federation_id: &Hash32,
+    local_id: u8,
+    target_guardian_id: u8,
+    method: &str,
+    path_and_query: &str,
+    body_hash: &Hash32,
+    sign_digest: F,
+) -> FedResult<HeaderMap>
+where
+    F: FnOnce(&Hash32) -> FedResult<GuardianSignature>,
+{
+    let ts = unix_now_secs();
+    let nonce = random_nonce16();
+    let digest = peer_auth_header_digest(
+        federation_id,
+        local_id,
+        target_guardian_id,
+        ts,
+        &nonce,
+        method,
+        path_and_query,
+        body_hash,
+    );
+    let sig_hex = hex::encode(sign_digest(&digest)?.signature);
+    let mut headers = HeaderMap::with_capacity(4);
+    headers.insert(
+        HeaderName::from_static(HEADER_BFT_GUARDIAN_ID),
+        HeaderValue::from(u16::from(local_id)),
+    );
+    headers.insert(
+        HeaderName::from_static(HEADER_BFT_TIMESTAMP),
+        HeaderValue::from(ts),
+    );
+    headers.insert(
+        HeaderName::from_static(HEADER_BFT_NONCE),
+        HeaderValue::from_str(&hex::encode(nonce))
+            .map_err(|e| FedError::InvalidRequest(e.to_string()))?,
+    );
+    headers.insert(
+        HeaderName::from_static(HEADER_BFT_SIG),
+        HeaderValue::from_str(&sig_hex).map_err(|e| FedError::InvalidRequest(e.to_string()))?,
+    );
+    Ok(headers)
+}
+
+/// Build ML-DSA-65 signed `x-bft-*` authentication headers for a peer HTTP request.
+pub fn build_signed_peer_auth_headers<F>(
+    federation_id: &Hash32,
+    local_id: u8,
+    target_guardian_id: u8,
+    method: &str,
+    path_and_query: &str,
+    body: &[u8],
+    sign_digest: F,
+) -> FedResult<HeaderMap>
+where
+    F: FnOnce(&Hash32) -> FedResult<GuardianSignature>,
+{
+    let body_hash = peer_body_hash(body);
+    build_signed_peer_auth_headers_from_hash(
+        federation_id,
+        local_id,
+        target_guardian_id,
+        method,
+        path_and_query,
+        &body_hash,
+        sign_digest,
+    )
 }
 
 /// Bounded in-memory replay cache rejecting duplicate `(guardian_id, nonce)` pairs within
@@ -288,10 +417,11 @@ pub struct ReplayCache {
 }
 
 impl ReplayCache {
-    /// Validate timestamp freshness (`|now - ts| <= PEER_REPLAY_WINDOW_SECS`) and ensure
-    /// `(guardian_id, nonce)` has not already been seen; records the nonce on success.
-    pub fn check_and_record(
-        &mut self,
+    /// Read-only timestamp-window and duplicate-nonce pre-check executed BEFORE ML-DSA-65
+    /// verification. Never mutates `seen`, so forged unauthenticated nonces cannot poison the
+    /// cache while stale or already-replayed requests are rejected with zero crypto work.
+    pub fn precheck(
+        &self,
         guardian_id: u8,
         timestamp_unix: u64,
         nonce: [u8; 16],
@@ -303,6 +433,24 @@ impl ReplayCache {
                 "peer request timestamp {timestamp_unix} outside ±{PEER_REPLAY_WINDOW_SECS}s replay window (now={now_unix})"
             )));
         }
+        if self.seen.contains_key(&(guardian_id, nonce)) {
+            return Err(FedError::Quorum(format!(
+                "replayed peer request nonce from guardian {guardian_id}"
+            )));
+        }
+        Ok(())
+    }
+
+    /// Validate timestamp freshness (`|now - ts| <= PEER_REPLAY_WINDOW_SECS`) and ensure
+    /// `(guardian_id, nonce)` has not already been seen; records the nonce on success.
+    pub fn check_and_record(
+        &mut self,
+        guardian_id: u8,
+        timestamp_unix: u64,
+        nonce: [u8; 16],
+        now_unix: u64,
+    ) -> FedResult<()> {
+        self.precheck(guardian_id, timestamp_unix, nonce, now_unix)?;
 
         let expiry_cutoff = now_unix.saturating_sub(PEER_REPLAY_WINDOW_SECS.saturating_mul(2));
         if self.seen.len() >= MAX_REPLAY_CACHE_ENTRIES {
@@ -317,11 +465,6 @@ impl ReplayCache {
         }
 
         let key = (guardian_id, nonce);
-        if self.seen.contains_key(&key) {
-            return Err(FedError::Quorum(format!(
-                "replayed peer request nonce from guardian {guardian_id}"
-            )));
-        }
         self.seen.insert(key, timestamp_unix);
         Ok(())
     }
@@ -571,6 +714,15 @@ impl ProposalCache {
     }
 }
 
+/// Pre-parsed `x-bft-*` request header fields returned by
+/// [`DistributedBftDriver::parse_and_precheck_peer_auth_headers`].
+pub(crate) struct ParsedPeerAuthHeaders {
+    pub guardian_id: u8,
+    pub timestamp_unix: u64,
+    pub nonce: [u8; 16],
+    pub sig_bytes: Vec<u8>,
+}
+
 /// v0.2 Distributed Multi-Server BFT Peer Coordinator & HTTP Driver.
 pub struct DistributedBftDriver<R: ScrupleL1Rpc, V: StarkVerifier> {
     engine: Arc<FederationEngine<R, V>>,
@@ -798,73 +950,90 @@ where
     fn build_auth_headers_sync(
         eng: &FederationEngine<R, V>,
         local_id: u8,
+        target_guardian_id: u8,
+        method: &str,
         path_and_query: &str,
+        body: &[u8],
     ) -> FedResult<HeaderMap> {
-        let ts = unix_now_secs();
-        let nonce = random_nonce16();
-        let digest =
-            peer_auth_header_digest(&eng.federation_id(), local_id, ts, &nonce, path_and_query);
-        let sig_hex = hex::encode(eng.quorum().sign_local_digest(&digest)?.signature);
-        let mut headers = HeaderMap::with_capacity(4);
-        headers.insert(
-            HeaderName::from_static(HEADER_BFT_GUARDIAN_ID),
-            HeaderValue::from(u16::from(local_id)),
-        );
-        headers.insert(
-            HeaderName::from_static(HEADER_BFT_TIMESTAMP),
-            HeaderValue::from(ts),
-        );
-        headers.insert(
-            HeaderName::from_static(HEADER_BFT_NONCE),
-            HeaderValue::from_str(&hex::encode(nonce))
-                .map_err(|e| FedError::InvalidRequest(e.to_string()))?,
-        );
-        headers.insert(
-            HeaderName::from_static(HEADER_BFT_SIG),
-            HeaderValue::from_str(&sig_hex).map_err(|e| FedError::InvalidRequest(e.to_string()))?,
-        );
-        Ok(headers)
+        build_signed_peer_auth_headers(
+            &eng.federation_id(),
+            local_id,
+            target_guardian_id,
+            method,
+            path_and_query,
+            body,
+            |digest| eng.quorum().sign_local_digest(digest),
+        )
     }
 
-    /// Build ML-DSA-65 signed `x-bft-*` authentication headers for a peer GET request (offloaded
-    /// to `spawn_blocking`, C4 + M1).
-    pub async fn build_peer_auth_headers(&self, path_and_query: &str) -> FedResult<HeaderMap> {
+    /// Build ML-DSA-65 signed `x-bft-*` authentication headers for a peer HTTP request targeting
+    /// `target_guardian_id` (offloaded to `spawn_blocking`, C4 + M1).
+    pub async fn build_peer_auth_headers(
+        &self,
+        target_guardian_id: u8,
+        method: &str,
+        path_and_query: &str,
+        body: &[u8],
+    ) -> FedResult<HeaderMap> {
         let local_id = self.local_guardian_id()?;
+        let method = method.to_string();
         let pq = path_and_query.to_string();
-        self.run_blocking(move |eng| Self::build_auth_headers_sync(eng, local_id, &pq))
-            .await
+        let body_vec = body.to_vec();
+        self.run_blocking(move |eng| {
+            Self::build_auth_headers_sync(
+                eng,
+                local_id,
+                target_guardian_id,
+                &method,
+                &pq,
+                &body_vec,
+            )
+        })
+        .await
     }
 
-    /// Batch-sign `count` independent `x-bft-*` header sets (each with its own unique random
-    /// 16-byte nonce!) inside a single `spawn_blocking` call to avoid `N-1` sequential pool hops.
+    /// Batch-sign independent `x-bft-*` header sets for each target peer in `targets` (each bound
+    /// to its recipient `target_guardian_id` and its own unique random 16-byte nonce!) inside a
+    /// single `spawn_blocking` call to avoid `N-1` sequential pool hops.
     async fn build_peer_auth_headers_batch(
         &self,
+        targets: &[u8],
+        method: &str,
         path_and_query: &str,
-        count: usize,
+        body: &[u8],
     ) -> FedResult<Vec<HeaderMap>> {
         let local_id = self.local_guardian_id()?;
+        let targets = targets.to_vec();
+        let method = method.to_string();
         let pq = path_and_query.to_string();
+        let body_vec = body.to_vec();
         self.run_blocking(move |eng| {
-            let mut out = Vec::with_capacity(count);
-            for _ in 0..count {
-                out.push(Self::build_auth_headers_sync(eng, local_id, &pq)?);
+            let mut out = Vec::with_capacity(targets.len());
+            for target_gid in targets {
+                out.push(Self::build_auth_headers_sync(
+                    eng, local_id, target_gid, &method, &pq, &body_vec,
+                )?);
             }
             Ok(out)
         })
         .await
     }
 
-    /// Verify ML-DSA-65 `x-bft-*` authentication headers and replay nonce on an incoming peer GET
-    /// request (C4 + M1).
-    pub async fn verify_peer_auth_headers(
+    /// Parse `x-bft-*` headers and perform a zero-crypto read-only timestamp-window + replay-cache
+    /// pre-check BEFORE reading a potentially large HTTP request body or running ML-DSA-65.
+    pub(crate) fn parse_and_precheck_peer_auth_headers(
         &self,
         headers: &HeaderMap,
-        path_and_query: &str,
-    ) -> FedResult<u8> {
+    ) -> FedResult<ParsedPeerAuthHeaders> {
         let guardian_id: u8 = required_header_str(headers, HEADER_BFT_GUARDIAN_ID)?
             .trim()
             .parse()
             .map_err(|_| FedError::Quorum("invalid guardian id header".into()))?;
+        if !self.engine.quorum().guardians.contains_key(&guardian_id) {
+            return Err(FedError::Quorum(format!(
+                "unknown guardian id {guardian_id} in peer auth header"
+            )));
+        }
         let timestamp_unix: u64 = required_header_str(headers, HEADER_BFT_TIMESTAMP)?
             .trim()
             .parse()
@@ -877,15 +1046,44 @@ where
         let sig_bytes = hex::decode(required_header_str(headers, HEADER_BFT_SIG)?.trim())
             .map_err(|_| FedError::Quorum("invalid signature hex header".into()))?;
 
-        // Verify signature FIRST so an attacker cannot poison the replay cache with forged nonces!
+        self.precheck_peer_replay_nonce_sync(guardian_id, timestamp_unix, nonce)?;
+        Ok(ParsedPeerAuthHeaders {
+            guardian_id,
+            timestamp_unix,
+            nonce,
+            sig_bytes,
+        })
+    }
+
+    /// Finish verifying pre-parsed `x-bft-*` headers against `(method, path_and_query, body_hash)`
+    /// bound to this guardian's `local_guardian_id`, then atomically record `(guardian_id, nonce)`.
+    pub(crate) async fn verify_parsed_peer_auth_headers(
+        &self,
+        parsed: ParsedPeerAuthHeaders,
+        method: &str,
+        path_and_query: &str,
+        body_hash: Hash32,
+    ) -> FedResult<u8> {
+        let ParsedPeerAuthHeaders {
+            guardian_id,
+            timestamp_unix,
+            nonce,
+            sig_bytes,
+        } = parsed;
+        let local_id = self.local_guardian_id()?;
+        let method = method.to_string();
         let pq = path_and_query.to_string();
+        // Verify signature BEFORE inserting into the replay cache so forged nonces cannot poison it.
         self.run_blocking(move |eng| {
             let digest = peer_auth_header_digest(
                 &eng.federation_id(),
                 guardian_id,
+                local_id,
                 timestamp_unix,
                 &nonce,
+                &method,
                 &pq,
+                &body_hash,
             );
             eng.quorum()
                 .verify_single_sig(guardian_id, &digest, &sig_bytes)
@@ -894,6 +1092,36 @@ where
 
         self.record_peer_replay_nonce_sync(guardian_id, timestamp_unix, nonce)?;
         Ok(guardian_id)
+    }
+
+    /// Verify ML-DSA-65 `x-bft-*` authentication headers and replay nonce on an incoming peer HTTP
+    /// request (GET or POST, C4 + M1).
+    pub async fn verify_peer_auth_headers(
+        &self,
+        headers: &HeaderMap,
+        method: &str,
+        path_and_query: &str,
+        body: &[u8],
+    ) -> FedResult<u8> {
+        let parsed = self.parse_and_precheck_peer_auth_headers(headers)?;
+        let body_hash = peer_body_hash(body);
+        self.verify_parsed_peer_auth_headers(parsed, method, path_and_query, body_hash)
+            .await
+    }
+
+    /// Read-only timestamp-window + replay-cache pre-check (does not mutate the cache).
+    pub(crate) fn precheck_peer_replay_nonce_sync(
+        &self,
+        guardian_id: u8,
+        timestamp_unix: u64,
+        nonce: [u8; 16],
+    ) -> FedResult<()> {
+        self.replay_cache.lock().unwrap().precheck(
+            guardian_id,
+            timestamp_unix,
+            nonce,
+            unix_now_secs(),
+        )
     }
 
     /// Check timestamp window & record `(guardian_id, nonce)` in the bounded replay cache (C4).
@@ -980,7 +1208,10 @@ where
             return false;
         };
         let path_and_query = "/internal/v1/bft/clock-sample?epoch_seq=0";
-        let Ok(headers) = self.build_peer_auth_headers(path_and_query).await else {
+        let Ok(headers) = self
+            .build_peer_auth_headers(leader_id, "GET", path_and_query, &[])
+            .await
+        else {
             return false;
         };
         let endpoint = format!("{url}{path_and_query}");
@@ -1154,14 +1385,26 @@ where
         }
 
         let body = encode_json_bytes(&vc_msg);
+        let vc_path = "/internal/v1/bft/view-change";
+        let peers = self.remote_peers(local_id);
+        let target_gids: Vec<u8> = peers.iter().map(|(gid, _)| *gid).collect();
+        let header_batch = self
+            .build_peer_auth_headers_batch(&target_gids, "POST", vc_path, &body)
+            .await?;
         let mut set = JoinSet::new();
-        for (_gid, url) in self.remote_peers(local_id) {
+        for ((_gid, url), headers) in peers.into_iter().zip(header_batch) {
             let client = self.http.clone();
             let body_c = body.clone();
-            let endpoint = format!("{url}/internal/v1/bft/view-change");
+            let endpoint = format!("{url}{vc_path}");
             set.spawn(async move {
-                post_peer_json_bytes::<ViewChangeResponse>(&client, &endpoint, body_c, sub_timeout)
-                    .await
+                post_peer_authed_json_bytes::<ViewChangeResponse>(
+                    &client,
+                    &endpoint,
+                    headers,
+                    body_c,
+                    sub_timeout,
+                )
+                .await
             });
         }
 
@@ -1275,6 +1518,9 @@ where
                 req.view_change_msgs.len()
             )));
         }
+
+        // Pre-check replay window/nonce BEFORE running ML-DSA-65 verification.
+        self.precheck_peer_replay_nonce_sync(req.from_guardian_id, req.timestamp_unix, req.nonce)?;
 
         let req_ver = req.clone();
         self.run_blocking(move |eng| {
@@ -1604,7 +1850,8 @@ where
         };
         let action_clone = action.clone();
         let vc_clone = view_change_msgs.to_vec();
-        let req = match self
+        let forward_path = "/internal/v1/bft/forward";
+        let (body, headers) = match self
             .run_blocking(move |eng| {
                 let mut req = ForwardActionRequest {
                     federation_id: eng.federation_id(),
@@ -1618,20 +1865,31 @@ where
                 };
                 let digest = req.digest();
                 req.sig = eng.quorum().sign_local_digest(&digest)?.signature;
-                Ok(req)
+                let body = encode_json_bytes(&req);
+                let headers = Self::build_auth_headers_sync(
+                    eng,
+                    local_id,
+                    leader_id,
+                    "POST",
+                    forward_path,
+                    &body,
+                )?;
+                Ok((body, headers))
             })
             .await
         {
-            Ok(r) => r,
+            Ok(pair) => pair,
             Err(e) => return ForwardResult::RemoteRejected(e),
         };
 
-        let endpoint = format!("{leader_url}/internal/v1/bft/forward");
+        let endpoint = format!("{leader_url}{forward_path}");
         let resp = match self
             .http
             .post(endpoint)
             .timeout(self.forward_timeout)
-            .json(&req)
+            .headers(headers)
+            .header(CONTENT_TYPE, "application/json")
+            .body(body)
             .send()
             .await
         {
@@ -1726,13 +1984,25 @@ where
         }
 
         let body = encode_json_bytes(proposal);
+        let prepare_path = "/internal/v1/bft/prepare";
+        let target_gids: Vec<u8> = peers.iter().map(|(gid, _)| *gid).collect();
+        let header_batch = self
+            .build_peer_auth_headers_batch(&target_gids, "POST", prepare_path, &body)
+            .await?;
         let mut set = JoinSet::new();
-        for (_gid, url) in peers {
+        for ((_gid, url), headers) in peers.iter().zip(header_batch) {
             let client = self.http.clone();
             let body_c = body.clone();
-            let endpoint = format!("{url}/internal/v1/bft/prepare");
+            let endpoint = format!("{url}{prepare_path}");
             set.spawn(async move {
-                post_peer_json_bytes::<PrepareVote>(&client, &endpoint, body_c, sub_timeout).await
+                post_peer_authed_json_bytes::<PrepareVote>(
+                    &client,
+                    &endpoint,
+                    headers,
+                    body_c,
+                    sub_timeout,
+                )
+                .await
             });
         }
 
@@ -1801,6 +2071,8 @@ where
             votes.push(local_pc);
         }
 
+        let local_id = self.local_guardian_id()?;
+        let pre_commit_path = "/internal/v1/bft/pre-commit";
         let compact_body = encode_json_bytes(&PreCommitRequest {
             proposal: None,
             prepare_qc: prepare_qc.clone(),
@@ -1810,19 +2082,60 @@ where
             prepare_qc: prepare_qc.clone(),
         });
 
+        let compact_hash = peer_body_hash(&compact_body);
+        let full_hash = peer_body_hash(&full_body);
+        let peer_specs: Vec<(u8, bool)> = peers
+            .iter()
+            .map(|(gid, _)| (*gid, seen_prep_voters.contains(gid)))
+            .collect();
+        let header_batch = self
+            .run_blocking(move |eng| {
+                let fed_id = eng.federation_id();
+                peer_specs
+                    .into_iter()
+                    .map(|(target_gid, is_compact)| {
+                        let body_hash = if is_compact {
+                            &compact_hash
+                        } else {
+                            &full_hash
+                        };
+                        build_signed_peer_auth_headers_from_hash(
+                            &fed_id,
+                            local_id,
+                            target_gid,
+                            "POST",
+                            pre_commit_path,
+                            body_hash,
+                            |digest| eng.quorum().sign_local_digest(digest),
+                        )
+                    })
+                    .collect::<FedResult<Vec<_>>>()
+            })
+            .await?;
+
         let mut set = JoinSet::new();
-        for (gid, url) in peers {
+        for ((gid, url), primary_headers) in peers.iter().zip(header_batch) {
             let client = self.http.clone();
             let (primary, fallback) = if seen_prep_voters.contains(gid) {
-                (compact_body.clone(), Some(full_body.clone()))
+                (
+                    compact_body.clone(),
+                    Some(FallbackAuthContext {
+                        engine: Arc::clone(&self.engine),
+                        local_id,
+                        target_gid: *gid,
+                        path: pre_commit_path,
+                        body: full_body.clone(),
+                    }),
+                )
             } else {
                 (full_body.clone(), None)
             };
-            let endpoint = format!("{url}/internal/v1/bft/pre-commit");
+            let endpoint = format!("{url}{pre_commit_path}");
             set.spawn(async move {
-                post_peer_json_with_404_fallback::<PreCommitVote>(
+                post_peer_authed_json_with_404_fallback::<PreCommitVote, R, V>(
                     &client,
                     &endpoint,
+                    primary_headers,
                     primary,
                     fallback,
                     sub_timeout,
@@ -1889,6 +2202,8 @@ where
         let local_commit_handle =
             tokio::task::spawn_blocking(move || eng_commit.handle_commit(&prop_c, &pqc_c, &pcqc_c));
 
+        let local_id = self.local_guardian_id()?;
+        let commit_path = "/internal/v1/bft/commit";
         let compact_body = encode_json_bytes(&CommitRequest {
             proposal: None,
             prepare_qc: prepare_qc.clone(),
@@ -1900,22 +2215,63 @@ where
             pre_commit_qc: pre_commit_qc.clone(),
         });
 
+        let compact_hash = peer_body_hash(&compact_body);
+        let full_hash = peer_body_hash(&full_body);
+        let peer_specs: Vec<(u8, bool)> = peers
+            .iter()
+            .map(|(gid, _)| (*gid, peers_with_proposal.contains(gid)))
+            .collect();
+        let header_batch = self
+            .run_blocking(move |eng| {
+                let fed_id = eng.federation_id();
+                peer_specs
+                    .into_iter()
+                    .map(|(target_gid, is_compact)| {
+                        let body_hash = if is_compact {
+                            &compact_hash
+                        } else {
+                            &full_hash
+                        };
+                        build_signed_peer_auth_headers_from_hash(
+                            &fed_id,
+                            local_id,
+                            target_gid,
+                            "POST",
+                            commit_path,
+                            body_hash,
+                            |digest| eng.quorum().sign_local_digest(digest),
+                        )
+                    })
+                    .collect::<FedResult<Vec<_>>>()
+            })
+            .await?;
+
         // Fan out first Phase-3 round concurrently with local commit, omitting the 60 KB STARK
         // proposal body for peers that already voted in Phase 1 or Phase 2 (with automatic 404
         // fallback to the full proposal if a peer restarted or evicted its cache).
         let mut commit_set = JoinSet::new();
-        for (gid, url) in peers {
+        for ((gid, url), primary_headers) in peers.iter().zip(header_batch) {
             let client = self.http.clone();
             let (primary, fallback) = if peers_with_proposal.contains(gid) {
-                (compact_body.clone(), Some(full_body.clone()))
+                (
+                    compact_body.clone(),
+                    Some(FallbackAuthContext {
+                        engine: Arc::clone(&self.engine),
+                        local_id,
+                        target_gid: *gid,
+                        path: commit_path,
+                        body: full_body.clone(),
+                    }),
+                )
             } else {
                 (full_body.clone(), None)
             };
-            let endpoint = format!("{url}/internal/v1/bft/commit");
+            let endpoint = format!("{url}{commit_path}");
             commit_set.spawn(async move {
-                post_peer_json_with_404_fallback::<CommitVote>(
+                post_peer_authed_json_with_404_fallback::<CommitVote, R, V>(
                     &client,
                     &endpoint,
+                    primary_headers,
                     primary,
                     fallback,
                     sub_timeout,
@@ -1966,16 +2322,31 @@ where
             // H5: Local replica already committed `epoch_seq` under a valid `PreCommitQc` — retry
             // remaining peers rather than view-changing and double-proposing!
             tokio::time::sleep(Duration::from_millis(50 * (retry as u64 + 1))).await;
-            for (gid, url) in peers {
-                if seen_commit_voters.contains(gid) {
-                    continue;
-                }
+            let retry_peers: Vec<(u8, String)> = peers
+                .iter()
+                .filter(|(gid, _)| !seen_commit_voters.contains(gid))
+                .cloned()
+                .collect();
+            let retry_gids: Vec<u8> = retry_peers.iter().map(|(gid, _)| *gid).collect();
+            let Ok(retry_headers) = self
+                .build_peer_auth_headers_batch(&retry_gids, "POST", commit_path, &full_body)
+                .await
+            else {
+                continue;
+            };
+            for ((_gid, url), headers) in retry_peers.into_iter().zip(retry_headers) {
                 let client = self.http.clone();
                 let body_c = full_body.clone();
-                let endpoint = format!("{url}/internal/v1/bft/commit");
+                let endpoint = format!("{url}{commit_path}");
                 commit_set.spawn(async move {
-                    post_peer_json_bytes::<CommitVote>(&client, &endpoint, body_c, sub_timeout)
-                        .await
+                    post_peer_authed_json_bytes::<CommitVote>(
+                        &client,
+                        &endpoint,
+                        headers,
+                        body_c,
+                        sub_timeout,
+                    )
+                    .await
                 });
             }
         }
@@ -2023,17 +2394,18 @@ where
             return;
         }
         let commit_qc_path = "/internal/v1/bft/commit-qc";
-        let Ok(header_batch) = self
-            .build_peer_auth_headers_batch(commit_qc_path, peers.len())
-            .await
-        else {
-            return;
-        };
         let body = encode_json_bytes(&FinalizeCommitQcRequest {
             federation_id: self.engine.federation_id(),
             epoch_seq,
             commit_qc,
         });
+        let target_gids: Vec<u8> = peers.iter().map(|(gid, _)| *gid).collect();
+        let Ok(header_batch) = self
+            .build_peer_auth_headers_batch(&target_gids, "POST", commit_qc_path, &body)
+            .await
+        else {
+            return;
+        };
         let sub_timeout = self.sub_rpc_timeout;
         let (ack_tx, mut ack_rx) = tokio::sync::mpsc::channel::<()>(peers.len());
         for ((_gid, url), headers) in peers.iter().zip(header_batch) {
@@ -2179,8 +2551,9 @@ where
             let path_and_query =
                 format!("/internal/v1/bft/log?from_seq={from_seq}&limit={DEFAULT_LOG_SYNC_BATCH}");
 
+            let target_gids: Vec<u8> = peers.iter().map(|(gid, _)| *gid).collect();
             let Ok(header_batch) = self
-                .build_peer_auth_headers_batch(&path_and_query, peers.len())
+                .build_peer_auth_headers_batch(&target_gids, "GET", &path_and_query, &[])
                 .await
             else {
                 break;
@@ -2319,8 +2692,9 @@ where
         log_label: Option<&'static str>,
     ) -> Vec<(u8, Vec<T>)> {
         let peers = self.remote_peers(local_id);
+        let target_gids: Vec<u8> = peers.iter().map(|(gid, _)| *gid).collect();
         let Ok(header_batch) = self
-            .build_peer_auth_headers_batch(path_and_query, peers.len())
+            .build_peer_auth_headers_batch(&target_gids, "GET", path_and_query, &[])
             .await
         else {
             return Vec::new();
@@ -2667,12 +3041,13 @@ where
         }
 
         let peers = self.remote_peers(local_id);
-        let peer_count = peers.len();
+        let target_gids: Vec<u8> = peers.iter().map(|(gid, _)| *gid).collect();
         let bid_batch = batch_id.to_string();
+        let melt_sig_path = "/internal/v1/bft/melt-sig";
         let signed_reqs = self
             .run_blocking(move |eng| {
-                let mut out = Vec::with_capacity(peer_count);
-                for _ in 0..peer_count {
+                let mut out = Vec::with_capacity(target_gids.len());
+                for target_gid in target_gids {
                     let mut req = MeltSigRequest {
                         federation_id: fed_id,
                         from_guardian_id: local_id,
@@ -2683,7 +3058,16 @@ where
                         sig: Vec::new(),
                     };
                     req.sig = eng.quorum().sign_local_digest(&req.digest())?.signature;
-                    out.push(encode_json_bytes(&req));
+                    let body = encode_json_bytes(&req);
+                    let headers = Self::build_auth_headers_sync(
+                        eng,
+                        local_id,
+                        target_gid,
+                        "POST",
+                        melt_sig_path,
+                        &body,
+                    )?;
+                    out.push((headers, body));
                 }
                 Ok(out)
             })
@@ -2691,11 +3075,18 @@ where
             .unwrap_or_default();
 
         let mut set = JoinSet::new();
-        for ((_gid, url), body) in peers.iter().zip(signed_reqs) {
+        for ((_gid, url), (headers, body)) in peers.iter().zip(signed_reqs) {
             let client = self.http.clone();
-            let endpoint = format!("{url}/internal/v1/bft/melt-sig");
+            let endpoint = format!("{url}{melt_sig_path}");
             set.spawn(async move {
-                post_peer_json_bytes::<MeltPartialSig>(&client, &endpoint, body, sig_timeout).await
+                post_peer_authed_json_bytes::<MeltPartialSig>(
+                    &client,
+                    &endpoint,
+                    headers,
+                    body,
+                    sig_timeout,
+                )
+                .await
             });
         }
 
@@ -2746,12 +3137,13 @@ where
             .await?;
 
         let peers = self.remote_peers(local_id);
-        let peer_count = peers.len();
+        let target_gids: Vec<u8> = peers.iter().map(|(gid, _)| *gid).collect();
         let txids_batch = txids.to_vec();
+        let tx_obs_path = "/internal/v1/bft/tx-obs";
         let signed_reqs = self
             .run_blocking(move |eng| {
-                let mut out = Vec::with_capacity(peer_count);
-                for _ in 0..peer_count {
+                let mut out = Vec::with_capacity(target_gids.len());
+                for target_gid in target_gids {
                     let mut req = TxObsRequest {
                         federation_id: fed_id,
                         from_guardian_id: local_id,
@@ -2761,7 +3153,16 @@ where
                         sig: Vec::new(),
                     };
                     req.sig = eng.quorum().sign_local_digest(&req.digest())?.signature;
-                    out.push(encode_json_bytes(&req));
+                    let body = encode_json_bytes(&req);
+                    let headers = Self::build_auth_headers_sync(
+                        eng,
+                        local_id,
+                        target_gid,
+                        "POST",
+                        tx_obs_path,
+                        &body,
+                    )?;
+                    out.push((headers, body));
                 }
                 Ok(out)
             })
@@ -2770,13 +3171,14 @@ where
 
         let max_tx_obs = txids.len().max(1);
         let mut set = JoinSet::new();
-        for ((_gid, url), body) in peers.iter().zip(signed_reqs) {
+        for ((_gid, url), (headers, body)) in peers.iter().zip(signed_reqs) {
             let client = self.http.clone();
-            let endpoint = format!("{url}/internal/v1/bft/tx-obs");
+            let endpoint = format!("{url}{tx_obs_path}");
             set.spawn(async move {
-                let list = post_peer_json_bytes::<Vec<TxConfirmObservation>>(
+                let list = post_peer_authed_json_bytes::<Vec<TxConfirmObservation>>(
                     &client,
                     &endpoint,
+                    headers,
                     body,
                     sub_timeout,
                 )
@@ -3236,8 +3638,9 @@ where
 
         let path_and_query = format!("/internal/v1/bft/clock-sample?epoch_seq={next_seq}");
         let peers = self.remote_peers(local_id);
+        let target_gids: Vec<u8> = peers.iter().map(|(gid, _)| *gid).collect();
         let header_batch = self
-            .build_peer_auth_headers_batch(&path_and_query, peers.len())
+            .build_peer_auth_headers_batch(&target_gids, "GET", &path_and_query, &[])
             .await
             .unwrap_or_default();
         let mut set = JoinSet::new();

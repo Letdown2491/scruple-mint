@@ -401,12 +401,160 @@ fn panic_payload_message(payload: Box<dyn std::any::Any + Send>) -> String {
     }
 }
 
+/// Maximum grinding factor accepted by `winter-air 0.13.1`'s `ProofOptions::new` without panicking.
+const WINTERFELL_MAX_GRINDING_FACTOR: u8 = 32;
+
+/// Minimum wire bytes for `TraceInfo` (`6`) + `num_modulus_bytes` (`1`) + `ProofOptions` (`10`)
+/// (excluding variable-length `trace_meta` and `field_modulus_bytes`).
+const RAW_PROOF_MIN_HEADER_LEN: usize = 6 + 1 + 10;
+
+/// Pre-validate every `assert!`-guarded invariant in `winter-air 0.13.1`'s `TraceInfo::read_from`,
+/// `Context::read_from`, and `ProofOptions::read_from` BEFORE invoking `Proof::from_bytes`.
+///
+/// In `winter-air 0.13.1`:
+/// - `TraceInfo::read_from` computes `2_usize.pow(log2 as u32)` without bounding `log2 < usize::BITS`
+///   (wrapping to `0` in release builds for `log2 >= 64` and panicking in `assert!(trace_length >= 8)`),
+///   and allows `aux_segment_width == 0 && num_aux_segment_rands != 0` to reach `new_multi_segment`'s
+///   `assert!`;
+/// - `ProofOptions::read_from` passes untrusted bytes directly into `assert!`-guarded constructors
+///   (`ProofOptions::new` and `PartitionOptions::new`).
+///
+/// Rejecting these invalid wire encodings up front returns `ZkError::InvalidProofEncoding` cleanly
+/// with zero panic/unwind overhead and zero stderr/journal panic spam, while allowing valid
+/// Winterfell headers to flow into `validate_proof_header` for protocol-policy checks.
+fn prevalidate_raw_proof_prefix(bytes: &[u8]) -> Result<(), ZkError> {
+    if bytes.len() < RAW_PROOF_MIN_HEADER_LEN {
+        return Err(ZkError::InvalidProofEncoding(format!(
+            "STARK proof truncated ({} bytes < {RAW_PROOF_MIN_HEADER_LEN}-byte minimum header)",
+            bytes.len()
+        )));
+    }
+
+    // 1. TraceInfo wire layout: [main_width, aux_width, aux_rands, log2(trace_len), meta_len_le16, meta...]
+    let main_width = bytes[0] as usize;
+    let aux_width = bytes[1] as usize;
+    let aux_rands = bytes[2] as usize;
+    if main_width == 0 {
+        return Err(ZkError::InvalidProofEncoding(
+            "main trace segment width must be greater than zero".into(),
+        ));
+    }
+    if main_width + aux_width >= TraceInfo::MAX_TRACE_WIDTH {
+        return Err(ZkError::InvalidProofEncoding(format!(
+            "full trace width {} exceeds maximum {}",
+            main_width + aux_width,
+            TraceInfo::MAX_TRACE_WIDTH - 1
+        )));
+    }
+    if aux_width == 0 && aux_rands != 0 {
+        return Err(ZkError::InvalidProofEncoding(
+            "auxiliary random elements must be zero when auxiliary trace width is zero".into(),
+        ));
+    }
+    if aux_width != 0 && aux_rands == 0 {
+        return Err(ZkError::InvalidProofEncoding(
+            "non-empty auxiliary trace segment must require at least one random element".into(),
+        ));
+    }
+
+    let trace_len_log2 = bytes[3] as u32;
+    let min_log2 = TraceInfo::MIN_TRACE_LENGTH.ilog2();
+    if trace_len_log2 < min_log2 || trace_len_log2 >= usize::BITS {
+        return Err(ZkError::InvalidProofEncoding(format!(
+            "invalid trace length exponent 2^{trace_len_log2}: expected {min_log2}..{}",
+            usize::BITS
+        )));
+    }
+
+    let meta_len = u16::from_le_bytes([bytes[4], bytes[5]]) as usize;
+    let modulus_pos = 6 + meta_len;
+    if modulus_pos >= bytes.len() {
+        return Err(ZkError::InvalidProofEncoding(
+            "STARK proof truncated inside trace metadata".into(),
+        ));
+    }
+
+    // 2. Field modulus wire layout: [modulus_len, modulus_le_bytes...]
+    let modulus_len = bytes[modulus_pos] as usize;
+    if modulus_len == 0 {
+        return Err(ZkError::InvalidProofEncoding(
+            "field modulus cannot be empty".into(),
+        ));
+    }
+    let opts_pos = modulus_pos + 1 + modulus_len;
+    if opts_pos + 10 > bytes.len() {
+        return Err(ZkError::InvalidProofEncoding(
+            "STARK proof truncated inside context options header".into(),
+        ));
+    }
+
+    // 3. ProofOptions wire layout (10 bytes at opts_pos):
+    //    [num_queries, blowup, grinding, field_ext, fri_fold, fri_rem_deg,
+    //     batch_constraints, batch_deep, num_partitions, hash_rate]
+    let num_queries = bytes[opts_pos] as usize;
+    if num_queries == 0 {
+        return Err(ZkError::InvalidProofEncoding(
+            "number of queries must be greater than 0".into(),
+        ));
+    }
+    let blowup_factor = bytes[opts_pos + 1] as usize;
+    if !(2..=128).contains(&blowup_factor) || !blowup_factor.is_power_of_two() {
+        return Err(ZkError::InvalidProofEncoding(format!(
+            "invalid blowup_factor {blowup_factor}"
+        )));
+    }
+    let grinding_factor = bytes[opts_pos + 2];
+    if grinding_factor > WINTERFELL_MAX_GRINDING_FACTOR {
+        return Err(ZkError::InvalidProofEncoding(format!(
+            "grinding_factor {grinding_factor} exceeds maximum {WINTERFELL_MAX_GRINDING_FACTOR}"
+        )));
+    }
+    if !matches!(bytes[opts_pos + 3], 1..=3) {
+        return Err(ZkError::InvalidProofEncoding(format!(
+            "invalid field extension tag {}",
+            bytes[opts_pos + 3]
+        )));
+    }
+    let fri_folding_factor = bytes[opts_pos + 4] as usize;
+    if !matches!(fri_folding_factor, 2 | 4 | 8 | 16) {
+        return Err(ZkError::InvalidProofEncoding(format!(
+            "invalid fri_folding_factor {fri_folding_factor}"
+        )));
+    }
+    let fri_remainder_max_degree = bytes[opts_pos + 5] as usize;
+    if !(fri_remainder_max_degree + 1).is_power_of_two() {
+        return Err(ZkError::InvalidProofEncoding(format!(
+            "invalid fri_remainder_max_degree {fri_remainder_max_degree}"
+        )));
+    }
+    if bytes[opts_pos + 6] > 2 || bytes[opts_pos + 7] > 2 {
+        return Err(ZkError::InvalidProofEncoding(
+            "invalid batching method tag".into(),
+        ));
+    }
+    let num_partitions = bytes[opts_pos + 8] as usize;
+    if !(1..=16).contains(&num_partitions) {
+        return Err(ZkError::InvalidProofEncoding(format!(
+            "invalid partition count {num_partitions}"
+        )));
+    }
+    let hash_rate = bytes[opts_pos + 9] as usize;
+    if hash_rate == 0 {
+        return Err(ZkError::InvalidProofEncoding(
+            "partition hash rate must be greater than zero".into(),
+        ));
+    }
+
+    Ok(())
+}
+
 /// Verify a SIP-0002 Swap & Melt STARK proof against the supplied public inputs.
 ///
 /// Enforces:
 /// - Public input bounds (`1..=4` inputs, `0..=4` outputs, distinct nullifiers & commitments,
 ///   `melt_amount < 2^62`, `fee < 2^62`),
 /// - Hard `max_stark_proof_bytes = 65,536` cap (SIP-0002 §8.6),
+/// - Panic-free raw wire-header pre-validation before `winter-air`'s `Proof::from_bytes`,
 /// - Strict base field modulus (`f64` Goldilocks), trace width (`NUM_COLS == 135`), single-segment
 ///   layout, empty metadata, canonical trace length matching `(k_in, k_out)`, exact constraint count,
 ///   valid `num_unique_queries`, well-formed `OodFrame` (`frame_size == 2`), and valid `FriProof`
@@ -426,6 +574,8 @@ pub fn verify_swap_melt(
             StarkProofBytes::MAX_LEN,
         ));
     }
+    prevalidate_raw_proof_prefix(proof_bytes.as_bytes())?;
+
     let proof = catch_unwind(AssertUnwindSafe(|| {
         Proof::from_bytes(proof_bytes.as_bytes())
     }))
@@ -625,5 +775,94 @@ mod tests {
             matches!(err, ZkError::VerificationFailed(ref msg) if msg.contains("fri_folding_factor")),
             "expected fri_folding_factor rejection, got {err:?}"
         );
+    }
+
+    #[test]
+    fn malformed_65536_byte_proofs_fail_without_winterfell_deserialization_panic() {
+        let (pub_inputs, _witness) = sample_swap();
+        let modulus = BaseElement::get_modulus_le_bytes();
+
+        // Build a valid-prefix 65,536-byte buffer helper so we can mutate individual fields that
+        // previously triggered `assert!` panics inside `winter-air 0.13.1::Proof::from_bytes`.
+        let make_base_buf = || {
+            let mut buf = vec![0xABu8; StarkProofBytes::MAX_LEN];
+            buf[0] = NUM_COLS as u8;
+            buf[1] = 0;
+            buf[2] = 0;
+            buf[3] = 14; // 2^14 = 16384
+            buf[4] = 0;
+            buf[5] = 0;
+            buf[6] = modulus.len() as u8;
+            buf[7..15].copy_from_slice(&modulus);
+            buf[15] = 16; // num_queries
+            buf[16] = 32; // blowup_factor
+            buf[17] = 21; // grinding_factor
+            buf[18] = FieldExtension::Quadratic as u8;
+            buf[19] = 8; // fri_folding_factor
+            buf[20] = 255; // fri_remainder_max_degree
+            buf[21] = BatchingMethod::Linear as u8;
+            buf[22] = BatchingMethod::Linear as u8;
+            buf[23] = 1; // num_partitions
+            buf[24] = 1; // hash_rate
+            buf
+        };
+
+        let mut cases: Vec<(&str, Vec<u8>)> = vec![
+            ("all-zero 65536B", vec![0u8; StarkProofBytes::MAX_LEN]),
+            ("all-0x41 65536B", vec![0x41u8; StarkProofBytes::MAX_LEN]),
+            ("all-0xFF 65536B", vec![0xFFu8; StarkProofBytes::MAX_LEN]),
+            ("truncated 10B", vec![0x01u8; 10]),
+        ];
+
+        // Pentest round 4 finding 2 exact trigger: trace_length_log2 = 64 -> 2_usize.pow(64) wraps to 0.
+        let mut wrap_zero = make_base_buf();
+        wrap_zero[3] = 64;
+        cases.push(("trace_len_log2=64 wrap-to-zero", wrap_zero));
+
+        let mut bad_aux_rands = make_base_buf();
+        bad_aux_rands[1] = 0;
+        bad_aux_rands[2] = 5;
+        cases.push(("aux_width=0 with aux_rands=5", bad_aux_rands));
+
+        let mut bad_queries = make_base_buf();
+        bad_queries[15] = 0;
+        cases.push(("num_queries=0", bad_queries));
+
+        let mut bad_blowup = make_base_buf();
+        bad_blowup[16] = 3; // not power of two
+        cases.push(("blowup=3", bad_blowup));
+
+        let mut bad_grinding = make_base_buf();
+        bad_grinding[17] = 99;
+        cases.push(("grinding=99", bad_grinding));
+
+        let mut bad_fold = make_base_buf();
+        bad_fold[19] = 3;
+        cases.push(("fri_folding=3", bad_fold));
+
+        let mut bad_rem_deg = make_base_buf();
+        bad_rem_deg[20] = 10; // 10+1 not power of two
+        cases.push(("fri_remainder_max_degree=10", bad_rem_deg));
+
+        let mut bad_partitions = make_base_buf();
+        bad_partitions[23] = 0;
+        cases.push(("num_partitions=0", bad_partitions));
+
+        let mut bad_hash_rate = make_base_buf();
+        bad_hash_rate[24] = 0;
+        cases.push(("hash_rate=0", bad_hash_rate));
+
+        // Valid prefix with arbitrary trailing bytes should also fail cleanly without panicking.
+        cases.push(("valid prefix + garbage body", make_base_buf()));
+
+        for (label, raw) in cases {
+            let pb = StarkProofBytes::new(raw).unwrap();
+            let err = verify_swap_melt(&pub_inputs, &pb).unwrap_err();
+            let msg = err.to_string();
+            assert!(
+                !msg.contains("panicked"),
+                "case `{label}` must be rejected without panicking, got: {msg}"
+            );
+        }
     }
 }

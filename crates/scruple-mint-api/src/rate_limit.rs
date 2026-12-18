@@ -17,6 +17,10 @@ pub enum RateLimitClass {
     RestoreOrCheck,
     /// Unauthenticated GET discovery, reserves, Merkle, and quote-lookup endpoints.
     Read,
+    /// Authenticated peer-to-peer `/internal/v1/bft/*` traffic ceiling per direct IP.
+    PeerRequest,
+    /// Strict per-IP penalty bucket consumed only on `/internal/v1/bft/*` auth/replay failures.
+    PeerAuthFailure,
 }
 
 /// Token-bucket parameters for a single endpoint class.
@@ -36,6 +40,8 @@ pub struct RateLimitConfig {
     pub swap_or_melt: BucketPolicy,
     pub restore_or_check: BucketPolicy,
     pub read: BucketPolicy,
+    pub peer_request: BucketPolicy,
+    pub peer_auth_failure: BucketPolicy,
     /// Maximum concurrent active unpaid mint quotes allowed per IP (`0` disables per-IP cap).
     pub max_active_unpaid_mint_quotes_per_ip: usize,
     /// Maximum concurrent active unpaid melt quotes allowed per IP (`0` disables per-IP cap).
@@ -71,6 +77,18 @@ impl Default for RateLimitConfig {
                 burst: 60.0,
                 refill_per_sec: 20.0,
             },
+            // Generous per-IP ceiling for legitimate guardian-to-guardian BFT meshes (including
+            // multi-guardian localhost test clusters) while still bounding accidental storms.
+            peer_request: BucketPolicy {
+                burst: 600.0,
+                refill_per_sec: 300.0,
+            },
+            // Strict per-IP failure budget consumed only when peer header auth or replay checks
+            // fail, capping unauthenticated LAN signature-verification floods to 2/sec sustained.
+            peer_auth_failure: BucketPolicy {
+                burst: 25.0,
+                refill_per_sec: 2.0,
+            },
             max_active_unpaid_mint_quotes_per_ip: 8,
             max_active_unpaid_melt_quotes_per_ip: 16,
             max_tracked_entries: 16_384,
@@ -93,6 +111,8 @@ impl RateLimitConfig {
             swap_or_melt: p,
             restore_or_check: p,
             read: p,
+            peer_request: p,
+            peer_auth_failure: p,
             max_active_unpaid_mint_quotes_per_ip: 0,
             max_active_unpaid_melt_quotes_per_ip: 0,
             ..Self::default()
@@ -106,6 +126,8 @@ impl RateLimitConfig {
             RateLimitClass::SwapOrMelt => self.swap_or_melt,
             RateLimitClass::RestoreOrCheck => self.restore_or_check,
             RateLimitClass::Read => self.read,
+            RateLimitClass::PeerRequest => self.peer_request,
+            RateLimitClass::PeerAuthFailure => self.peer_auth_failure,
         }
     }
 }
@@ -281,6 +303,47 @@ impl IpRateLimiter {
             kind,
             active: true,
         }))
+    }
+
+    /// Check whether at least 1 token is currently available for `(ip, class)` WITHOUT consuming a
+    /// token (used to gate expensive ML-DSA-65 verification once an IP has exhausted its
+    /// `PeerAuthFailure` budget, while never penalizing honest requests).
+    pub fn check_available(&self, ip: IpAddr, class: RateLimitClass) -> Result<(), u64> {
+        self.check_available_at(ip, class, Instant::now())
+    }
+
+    fn check_available_at(
+        &self,
+        ip: IpAddr,
+        class: RateLimitClass,
+        now: Instant,
+    ) -> Result<(), u64> {
+        let policy = self.config.policy_for(class);
+        if policy.burst <= 0.0 {
+            return Err(1);
+        }
+        let mut map = self.buckets.lock().unwrap();
+        let Some(entry) = map.get_mut(&(ip, class)) else {
+            return Ok(());
+        };
+        let elapsed = now
+            .saturating_duration_since(entry.last_refill)
+            .as_secs_f64();
+        if elapsed > 0.0 {
+            entry.tokens = (entry.tokens + elapsed * policy.refill_per_sec).min(policy.burst);
+            entry.last_refill = now;
+        }
+        if entry.tokens >= 1.0 {
+            Ok(())
+        } else {
+            let deficit = 1.0 - entry.tokens;
+            let retry_secs = if policy.refill_per_sec > 0.0 {
+                (deficit / policy.refill_per_sec).ceil().max(1.0) as u64
+            } else {
+                60
+            };
+            Err(retry_secs)
+        }
     }
 
     /// Attempt to consume 1 token for `(ip, class)`. Returns `Ok(())` if permitted, or
