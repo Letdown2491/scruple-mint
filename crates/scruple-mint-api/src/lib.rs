@@ -16,15 +16,16 @@ pub use background::{
     BackgroundTaskHandles,
 };
 pub use bft_driver::{
-    peer_auth_header_digest, ClockSampleResponse, CommitRequest, DistributedBftDriver,
-    DistributedDepositReport, DistributedMeltReport, DistributedSyncTickReport,
-    FinalizeCommitQcRequest, ForwardActionRequest, MeltSigRequest, ReplayCache, TxObsRequest,
-    ViewChangeResponse, DEFAULT_CLOCK_MAX_LAG_SECS, DEFAULT_DEPOSIT_OBS_TIMEOUT,
-    DEFAULT_FORWARD_TIMEOUT, DEFAULT_LEADER_INACTIVITY_TIMEOUT, DEFAULT_LOG_SYNC_BATCH,
-    DEFAULT_LOG_SYNC_MAX_BYTES, DEFAULT_PEER_CONNECT_TIMEOUT, DEFAULT_PEER_TIMEOUT,
-    DEFAULT_SUB_RPC_TIMEOUT, HEADER_BFT_GUARDIAN_ID, HEADER_BFT_NONCE, HEADER_BFT_SIG,
-    HEADER_BFT_TIMESTAMP, PEER_REPLAY_WINDOW_SECS, PEER_TAG_AUTH_HEADER, PEER_TAG_FORWARD,
-    PEER_TAG_MELT_SIG_REQ, PEER_TAG_TX_OBS_REQ,
+    build_signed_peer_auth_headers, build_signed_peer_auth_headers_from_hash,
+    peer_auth_header_digest, peer_body_hash, ClockSampleResponse, CommitRequest,
+    DistributedBftDriver, DistributedDepositReport, DistributedMeltReport,
+    DistributedSyncTickReport, FinalizeCommitQcRequest, ForwardActionRequest, MeltSigRequest,
+    ReplayCache, TxObsRequest, ViewChangeResponse, DEFAULT_CLOCK_MAX_LAG_SECS,
+    DEFAULT_DEPOSIT_OBS_TIMEOUT, DEFAULT_FORWARD_TIMEOUT, DEFAULT_LEADER_INACTIVITY_TIMEOUT,
+    DEFAULT_LOG_SYNC_BATCH, DEFAULT_LOG_SYNC_MAX_BYTES, DEFAULT_PEER_CONNECT_TIMEOUT,
+    DEFAULT_PEER_TIMEOUT, DEFAULT_SUB_RPC_TIMEOUT, HEADER_BFT_GUARDIAN_ID, HEADER_BFT_NONCE,
+    HEADER_BFT_SIG, HEADER_BFT_TIMESTAMP, PEER_REPLAY_WINDOW_SECS, PEER_TAG_AUTH_HEADER,
+    PEER_TAG_FORWARD, PEER_TAG_MELT_SIG_REQ, PEER_TAG_TX_OBS_REQ,
 };
 pub use config::{
     assemble_federation_dir, init_federation_dir, init_guardian_dir, load_federation_auto,
@@ -45,8 +46,8 @@ pub use ops::{
     RefillSignOutput, DEFAULT_COLD_SIGN_MAX_SCAN_INDEX, DEFAULT_MAX_REFILL_FEE_GRAINS,
 };
 pub use peer_router::{
-    build_peer_router, ClockSampleQuery, LogQuery, PeerOkResponse, DEFAULT_PEER_MAX_BODY_BYTES,
-    MAX_LOG_PAGE_LIMIT,
+    build_peer_router, build_peer_router_with_rate_limit, ClockSampleQuery, LogQuery,
+    PeerOkResponse, DEFAULT_PEER_MAX_BODY_BYTES, MAX_LOG_PAGE_LIMIT,
 };
 pub use rate_limit::{BucketPolicy, IpRateLimiter, RateLimitClass, RateLimitConfig};
 pub use router::{

@@ -252,6 +252,20 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
     /// returning a signed [`PrepareVote`].
     pub fn handle_prepare(&self, proposal: &BftProposal) -> FedResult<PrepareVote> {
         let local_id = self.require_local_guardian_id()?;
+        if proposal.federation_id != self.federation_id {
+            return Err(FedError::Quorum("proposal federation_id mismatch".into()));
+        }
+        // Fast-fail stale/misaligned epochs BEFORE running proposer ML-DSA-65, `high_qc`, or
+        // off-lock STARK verification (re-checked atomically under `self.inner` below).
+        let pre_replica = self.bft_replica_state()?;
+        self.check_replica_chain_alignment(
+            &pre_replica,
+            proposal.epoch_seq,
+            &proposal.prev_epoch_hash,
+            Some(proposal.view),
+            "proposal",
+        )?;
+
         let (action_digest, prop_hash) = self.verify_proposal_envelope(proposal)?;
 
         // C1: If the proposal carries a `high_qc`, verify it cryptographically AND enforce that

@@ -19,6 +19,7 @@ use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
+use reqwest::header::CONTENT_TYPE;
 use scruple_cash_core::{
     compute_federation_id, format_address_bech32m, validate_federation_quorum,
     validate_guardian_descriptors, Hash32, Network, ADDR_VERSION_MULTISIG_SQISIGN_L1, PK_LEN,
@@ -30,7 +31,9 @@ use scruple_mint_fed::{
     VaultKeyManager, VaultTier, VaultUtxoRecord, XSLMS_PREFIX,
 };
 
-use crate::bft_driver::{ForwardActionRequest, DEFAULT_FORWARD_TIMEOUT};
+use crate::bft_driver::{
+    build_signed_peer_auth_headers, ForwardActionRequest, DEFAULT_FORWARD_TIMEOUT,
+};
 use crate::config::{
     decode_pubkey_batches, load_federation_file_config, read_json_file, read_secret_json_file,
     FederationFileConfig, LOCAL_GUARDIAN_KEY_FILE,
@@ -154,20 +157,32 @@ pub async fn submit_governance_bundle_dir(
         load_local_distributed_signer(data_dir, &file_cfg)?;
     bundle.verify_quorum(&quorum, &fed_id, 1)?;
 
-    let target_peer = match peer_url_override {
-        Some(url) if !url.trim().is_empty() => url.trim().trim_end_matches('/').to_string(),
-        _ => file_cfg
-            .peer_urls
-            .get(&local_secret.guardian_id)
-            .cloned()
-            .ok_or_else(|| {
-                FedError::InvalidRequest(format!(
-                    "no peer_url configured for local guardian {} in federation.json (pass --peer-url)",
-                    local_secret.guardian_id
-                ))
-            })?
-            .trim_end_matches('/')
-            .to_string(),
+    let (target_guardian_id, target_peer) = match peer_url_override {
+        Some(url) if !url.trim().is_empty() => {
+            let normalized = url.trim().trim_end_matches('/').to_string();
+            let matched_gid = file_cfg
+                .peer_urls
+                .iter()
+                .find(|(_, configured)| configured.trim().trim_end_matches('/') == normalized)
+                .map(|(&gid, _)| gid)
+                .unwrap_or(local_secret.guardian_id);
+            (matched_gid, normalized)
+        }
+        _ => {
+            let url = file_cfg
+                .peer_urls
+                .get(&local_secret.guardian_id)
+                .cloned()
+                .ok_or_else(|| {
+                    FedError::InvalidRequest(format!(
+                        "no peer_url configured for local guardian {} in federation.json (pass --peer-url)",
+                        local_secret.guardian_id
+                    ))
+                })?
+                .trim_end_matches('/')
+                .to_string();
+            (local_secret.guardian_id, url)
+        }
     };
 
     let mut nonce = [0u8; 16];
@@ -185,16 +200,31 @@ pub async fn submit_governance_bundle_dir(
     let digest = fwd.digest();
     fwd.sig = local_kp.sign(&digest)?.signature;
 
+    let forward_path = "/internal/v1/bft/forward";
+    let body_bytes = serde_json::to_vec(&fwd)
+        .map_err(|e| FedError::InvalidRequest(format!("serialize ForwardActionRequest: {e}")))?;
+    let auth_headers = build_signed_peer_auth_headers(
+        &fed_id,
+        local_secret.guardian_id,
+        target_guardian_id,
+        "POST",
+        forward_path,
+        &body_bytes,
+        |d| local_kp.sign(d),
+    )?;
+
     let client = reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(10))
         .timeout(DEFAULT_FORWARD_TIMEOUT)
         .build()
         .map_err(|e| FedError::Rpc(format!("failed to construct HTTP client: {e}")))?;
 
-    let url = format!("{target_peer}/internal/v1/bft/forward");
+    let url = format!("{target_peer}{forward_path}");
     let resp = client
         .post(&url)
-        .json(&fwd)
+        .headers(auth_headers)
+        .header(CONTENT_TYPE, "application/json")
+        .body(body_bytes)
         .send()
         .await
         .map_err(|e| FedError::Rpc(format!("POST {url} failed: {e}")))?;

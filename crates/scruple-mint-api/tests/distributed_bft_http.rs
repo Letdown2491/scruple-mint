@@ -26,15 +26,18 @@ use scruple_cash_core::{
     ADDR_VERSION_SQISIGN_L1, BEARER_LOCK_HASH,
 };
 use scruple_mint_api::{
-    assemble_federation_dir, build_peer_router, build_router, combine_governance_bundles_dir,
-    combine_refill_offline, export_distributed_cold_refill_dir, finalize_and_broadcast_refill,
-    init_guardian_dir, inspect_refill_input, load_federation_auto, serve_listener,
-    sign_governance_action_dir, sign_refill_offline, submit_governance_bundle_dir, ApiConfig,
-    ApiState, AssembleFederationParams, DistributedBftDriver, DistributedDepositReport,
-    DistributedMeltReport, FinalizeCommitQcRequest, ForwardActionRequest, InitGuardianParams,
-    MeltSigRequest, PolicyOverrides, RateLimitConfig, RefillCheck, RefillOutputRole, TxObsRequest,
-    ViewChangeResponse, DEFAULT_CLOCK_MAX_LAG_SECS, DEFAULT_COLD_SIGN_MAX_SCAN_INDEX,
-    DEFAULT_MAX_REFILL_FEE_GRAINS, FEDERATION_CONFIG_FILE, LOCAL_GUARDIAN_KEY_FILE,
+    assemble_federation_dir, build_peer_router, build_peer_router_with_rate_limit, build_router,
+    combine_governance_bundles_dir, combine_refill_offline, export_distributed_cold_refill_dir,
+    finalize_and_broadcast_refill, init_guardian_dir, inspect_refill_input, load_federation_auto,
+    peer_auth_header_digest, peer_body_hash, serve_listener, sign_governance_action_dir,
+    sign_refill_offline, submit_governance_bundle_dir, ApiConfig, ApiState,
+    AssembleFederationParams, BucketPolicy, CommitRequest, DistributedBftDriver,
+    DistributedDepositReport, DistributedMeltReport, FinalizeCommitQcRequest, ForwardActionRequest,
+    InitGuardianParams, IpRateLimiter, MeltSigRequest, PolicyOverrides, RateLimitConfig,
+    RefillCheck, RefillOutputRole, TxObsRequest, ViewChangeResponse, DEFAULT_CLOCK_MAX_LAG_SECS,
+    DEFAULT_COLD_SIGN_MAX_SCAN_INDEX, DEFAULT_MAX_REFILL_FEE_GRAINS, FEDERATION_CONFIG_FILE,
+    HEADER_BFT_GUARDIAN_ID, HEADER_BFT_NONCE, HEADER_BFT_SIG, HEADER_BFT_TIMESTAMP,
+    LOCAL_GUARDIAN_KEY_FILE, PEER_REPLAY_WINDOW_SECS,
 };
 use scruple_mint_fed::{
     build_single_guardian_setup, generate_local_guardian_keys_from_seeds, BftAction,
@@ -59,6 +62,30 @@ fn shutdown_cluster(nodes: &[LiveGuardianNode]) {
     for node in nodes {
         let _ = node.shutdown_tx.send(true);
     }
+}
+
+async fn post_peer_authed<T: serde::Serialize>(
+    client: &TestHttpClient,
+    sender: &LiveGuardianNode,
+    target: &LiveGuardianNode,
+    path: &str,
+    body: &T,
+) -> reqwest::Response {
+    let body_bytes = serde_json::to_vec(body).unwrap();
+    let headers = sender
+        .driver
+        .build_peer_auth_headers(target.guardian_id, "POST", path, &body_bytes)
+        .await
+        .unwrap();
+    client
+        .inner
+        .post(format!("{}{path}", target.peer_url))
+        .headers(headers)
+        .header(reqwest::header::CONTENT_TYPE, "application/json")
+        .body(body_bytes)
+        .send()
+        .await
+        .unwrap()
 }
 
 async fn current_leader_idx(nodes: &[LiveGuardianNode]) -> usize {
@@ -798,7 +825,7 @@ async fn distributed_bft_audit_hardening_c2_c3_c4_h2_h3_m4() {
     let sample_pq = "/internal/v1/bft/clock-sample?epoch_seq=1";
     let auth_headers = nodes[1]
         .driver
-        .build_peer_auth_headers(sample_pq)
+        .build_peer_auth_headers(nodes[0].guardian_id, "GET", sample_pq, &[])
         .await
         .unwrap();
     assert_eq!(
@@ -843,30 +870,62 @@ async fn distributed_bft_audit_hardening_c2_c3_c4_h2_h3_m4() {
         .sign_local_digest(&tx_req.digest())
         .unwrap()
         .signature;
-    let tx_obs_url = format!("{}/internal/v1/bft/tx-obs", nodes[0].peer_url);
-    assert_eq!(client.post_raw(&tx_obs_url, &tx_req).await.status(), 200);
+    let tx_obs_path = "/internal/v1/bft/tx-obs";
+    let tx_obs_url = format!("{}{tx_obs_path}", nodes[0].peer_url);
     assert_eq!(
         client.post_raw(&tx_obs_url, &tx_req).await.status(),
         401,
-        "replayed POST TxObsRequest nonce MUST be rejected with 401"
+        "unauthenticated POST /internal/v1/bft/tx-obs MUST return 401"
+    );
+    assert_eq!(
+        post_peer_authed(&client, &nodes[1], &nodes[0], tx_obs_path, &tx_req)
+            .await
+            .status(),
+        200
+    );
+    assert_eq!(
+        post_peer_authed(&client, &nodes[1], &nodes[0], tx_obs_path, &tx_req)
+            .await
+            .status(),
+        401,
+        "replayed POST TxObsRequest inner nonce MUST be rejected with 401 even under fresh x-bft-* headers"
     );
 
     // --- 2. C2: Single-peer view-change bomb (`u64::MAX`) rejected, and 1 peer cannot bump view while leader is live! ---
-    let vc_url = format!("{}/internal/v1/bft/view-change", nodes[0].peer_url);
-    assert!(
-        !client
-            .post_raw(
-                &vc_url,
-                &nodes[1].engine.build_view_change(u64::MAX).unwrap()
-            )
+    let vc_path = "/internal/v1/bft/view-change";
+    let vc_url = format!("{}{vc_path}", nodes[0].peer_url);
+    assert_eq!(
+        client
+            .post_raw(&vc_url, &nodes[1].engine.build_view_change(1).unwrap())
             .await
-            .status()
-            .is_success(),
+            .status(),
+        401,
+        "unauthenticated POST /internal/v1/bft/view-change MUST return 401"
+    );
+    assert!(
+        !post_peer_authed(
+            &client,
+            &nodes[1],
+            &nodes[0],
+            vc_path,
+            &nodes[1].engine.build_view_change(u64::MAX).unwrap()
+        )
+        .await
+        .status()
+        .is_success(),
         "unbounded u64::MAX view-change bomb MUST be rejected"
     );
-    let single_resp: ViewChangeResponse = client
-        .post_json(&vc_url, &nodes[1].engine.build_view_change(1).unwrap())
-        .await;
+    let single_resp: ViewChangeResponse = post_peer_authed(
+        &client,
+        &nodes[1],
+        &nodes[0],
+        vc_path,
+        &nodes[1].engine.build_view_change(1).unwrap(),
+    )
+    .await
+    .json()
+    .await
+    .unwrap();
     assert_eq!(
         single_resp.current_view, 0,
         "1 single peer MUST NOT advance view while leader is alive and quorum < M"
@@ -1195,7 +1254,7 @@ async fn wave2_c3_c7_h4_h5_m1_distributed_http_regressions() {
         req
     };
 
-    let fwd_url = format!("{}/internal/v1/bft/forward", nodes[0].peer_url);
+    let fwd_path = "/internal/v1/bft/forward";
     for (nonce, action, msg) in [
         (
             0x71,
@@ -1243,9 +1302,9 @@ async fn wave2_c3_c7_h4_h5_m1_distributed_http_regressions() {
             "C3: forwarding internal leader-only ConfirmDeposit MUST be rejected on /forward",
         ),
     ] {
+        let req = sign_forward(1, nonce, action);
         assert!(
-            !client
-                .post_raw(&fwd_url, &sign_forward(1, nonce, action))
+            !post_peer_authed(&client, &nodes[1], &nodes[0], fwd_path, &req)
                 .await
                 .status()
                 .is_success(),
@@ -1878,23 +1937,26 @@ async fn distributed_bft_hash_only_phases_and_cache_miss_fallback() {
         serialized.len()
     );
 
-    // 2. Hash-only PreCommitRequest for an UNKNOWN proposal hash MUST return HTTP 404!
-    let miss_resp = client
-        .post_raw(
-            &format!("{}/internal/v1/bft/pre-commit", nodes[2].peer_url),
-            &PreCommitRequest {
-                proposal: None,
-                prepare_qc: PrepareQc {
-                    federation_id: nodes[0].engine.federation_id(),
-                    epoch_seq: 999,
-                    view: 0,
-                    proposal_hash: [0xEE; 32],
-                    action_digest: [0xDD; 32],
-                    votes: Vec::new(),
-                },
-            },
-        )
-        .await;
+    // 2. Hash-only PreCommitRequest for an UNKNOWN proposal hash MUST return HTTP 404 when authenticated!
+    let miss_req = PreCommitRequest {
+        proposal: None,
+        prepare_qc: PrepareQc {
+            federation_id: nodes[0].engine.federation_id(),
+            epoch_seq: 999,
+            view: 0,
+            proposal_hash: [0xEE; 32],
+            action_digest: [0xDD; 32],
+            votes: Vec::new(),
+        },
+    };
+    let miss_resp = post_peer_authed(
+        &client,
+        &nodes[0],
+        &nodes[2],
+        "/internal/v1/bft/pre-commit",
+        &miss_req,
+    )
+    .await;
     assert_eq!(
         miss_resp.status(),
         reqwest::StatusCode::NOT_FOUND,
@@ -2740,6 +2802,328 @@ async fn distributed_l1_sync_dispatches_immediate_and_due_batched_melts() {
         .get_melt_quote(&nodes[0].public_url, &imm_quote.quote_id)
         .await;
     assert_eq!(q_imm_after.state, MeltState::Refunded);
+
+    shutdown_cluster(&nodes);
+}
+
+/// Regression tests for pentest round 4 findings 1 & 3:
+/// - ALL 12 `/internal/v1/bft/*` endpoints (every GET and POST) reject unauthenticated requests
+///   with `401 Unauthorized` — including captured legitimate historical `/prepare`, `/pre-commit`,
+///   `/commit`, and `/view-change` payloads;
+/// - Replaying an identical authenticated POST (`x-bft-*` nonce reuse) returns `401`;
+/// - Swapping the JSON body under valid `x-bft-*` headers returns `401` (BLAKE3 body binding);
+/// - Replaying a valid authenticated POST signed for guardian A to guardian B returns `401`
+///   (`target_guardian_id` binding closes cross-peer `/forward` replays for quote creation);
+/// - Timestamps outside `±60s` return `401`;
+/// - Repeated unauthenticated / forged peer requests trip the peer-port auth-failure rate limiter
+///   (`429 Too Many Requests` + `Retry-After`) before running ML-DSA-65 verification.
+#[tokio::test]
+async fn pentest_round4_peer_auth_replay_cross_peer_and_rate_limit() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_paths = make_db_paths(dir.path(), "pt4_", 4);
+    let rpc = MockScrupleL1Rpc::new(Network::Devnet);
+    let (nodes, _, _, _) = spawn_four_server_cluster(rpc, &db_paths).await;
+    let client = TestHttpClient::new();
+    let fed_id = nodes[0].engine.federation_id();
+
+    // Commit a real epoch so we have an authentic historical BftProposal + PrepareQc + PreCommitQc + CommitQc.
+    let mq = client.create_mint_quote(&nodes[0].public_url, 50_000).await;
+    assert_eq!(mq.amount_grains, 50_000);
+    for n in &nodes {
+        let _ = n.driver.sync_from_peers().await;
+    }
+    let log_entry = nodes[0]
+        .engine
+        .bft_log_from(1, 1)
+        .unwrap()
+        .pop()
+        .expect("committed epoch 1");
+    let now_ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+
+    let historical_proposal = log_entry.proposal.clone();
+    let historical_pre_commit = PreCommitRequest {
+        proposal: Some(log_entry.proposal.clone()),
+        prepare_qc: log_entry.prepare_qc.clone(),
+    };
+    let historical_commit = CommitRequest {
+        proposal: Some(log_entry.proposal.clone()),
+        prepare_qc: log_entry.prepare_qc.clone(),
+        pre_commit_qc: log_entry.pre_commit_qc.clone(),
+    };
+    let historical_commit_qc = FinalizeCommitQcRequest {
+        federation_id: fed_id,
+        epoch_seq: log_entry.epoch_seq,
+        commit_qc: log_entry.commit_qc.clone(),
+    };
+    let historical_vc = nodes[1].engine.build_view_change(1).unwrap();
+    let mut valid_fwd = ForwardActionRequest {
+        federation_id: fed_id,
+        from_guardian_id: nodes[1].guardian_id,
+        min_view: 0,
+        timestamp_unix: now_ts,
+        nonce: [0x42; 16],
+        view_change_msgs: Vec::new(),
+        action: log_entry.proposal.action.clone(),
+        sig: Vec::new(),
+    };
+    valid_fwd.sig = nodes[1]
+        .engine
+        .quorum()
+        .sign_local_digest(&valid_fwd.digest())
+        .unwrap()
+        .signature;
+
+    // 1. ALL 4 GET routes without x-bft-* headers -> 401.
+    for path in [
+        "/internal/v1/bft/log?from_seq=1&limit=10",
+        "/internal/v1/bft/deposit-obs",
+        "/internal/v1/bft/fast-reorg-observations",
+        "/internal/v1/bft/clock-sample?epoch_seq=1",
+    ] {
+        assert_eq!(
+            client
+                .get_raw(&format!("{}{path}", nodes[0].peer_url))
+                .await
+                .status(),
+            401,
+            "unauthenticated GET {path} must return 401"
+        );
+    }
+
+    // 2. ALL 8 POST routes without x-bft-* headers -> 401 (including authentic historical epoch payloads!).
+    let post_probes: Vec<(&str, Vec<u8>)> = vec![
+        (
+            "/internal/v1/bft/prepare",
+            serde_json::to_vec(&historical_proposal).unwrap(),
+        ),
+        (
+            "/internal/v1/bft/pre-commit",
+            serde_json::to_vec(&historical_pre_commit).unwrap(),
+        ),
+        (
+            "/internal/v1/bft/commit",
+            serde_json::to_vec(&historical_commit).unwrap(),
+        ),
+        (
+            "/internal/v1/bft/commit-qc",
+            serde_json::to_vec(&historical_commit_qc).unwrap(),
+        ),
+        (
+            "/internal/v1/bft/view-change",
+            serde_json::to_vec(&historical_vc).unwrap(),
+        ),
+        (
+            "/internal/v1/bft/forward",
+            serde_json::to_vec(&valid_fwd).unwrap(),
+        ),
+        (
+            "/internal/v1/bft/tx-obs",
+            serde_json::to_vec(&TxObsRequest {
+                federation_id: fed_id,
+                from_guardian_id: 2,
+                timestamp_unix: now_ts,
+                nonce: [0x11; 16],
+                txids: vec![[0xAA; 32]],
+                sig: vec![0x00; 64],
+            })
+            .unwrap(),
+        ),
+        (
+            "/internal/v1/bft/melt-sig",
+            serde_json::to_vec(&MeltSigRequest {
+                federation_id: fed_id,
+                from_guardian_id: 2,
+                timestamp_unix: now_ts,
+                nonce: [0x22; 16],
+                batch_id: "batch_none".into(),
+                is_anti_zombie: false,
+                sig: vec![0x00; 64],
+            })
+            .unwrap(),
+        ),
+    ];
+    for (path, body) in &post_probes {
+        let resp = client
+            .inner
+            .post(format!("{}{path}", nodes[0].peer_url))
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .body(body.clone())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            resp.status(),
+            401,
+            "unauthenticated POST {path} must return 401"
+        );
+    }
+
+    // 3. Replaying an authenticated /pre-commit POST with the same x-bft-* headers -> 401.
+    let pc_path = "/internal/v1/bft/pre-commit";
+    let pc_body = serde_json::to_vec(&historical_pre_commit).unwrap();
+    let pc_headers = nodes[1]
+        .driver
+        .build_peer_auth_headers(nodes[0].guardian_id, "POST", pc_path, &pc_body)
+        .await
+        .unwrap();
+    assert_eq!(
+        client
+            .inner
+            .post(format!("{}{pc_path}", nodes[0].peer_url))
+            .headers(pc_headers.clone())
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .body(pc_body.clone())
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+    assert_eq!(
+        client
+            .inner
+            .post(format!("{}{pc_path}", nodes[0].peer_url))
+            .headers(pc_headers)
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .body(pc_body)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        401,
+        "replayed authenticated POST /pre-commit MUST be rejected with 401"
+    );
+
+    // 4. Body substitution under valid x-bft-* headers -> 401 (BLAKE3 body binding).
+    let commit_path = "/internal/v1/bft/commit";
+    let commit_body = serde_json::to_vec(&historical_commit).unwrap();
+    let commit_headers = nodes[1]
+        .driver
+        .build_peer_auth_headers(nodes[0].guardian_id, "POST", commit_path, &commit_body)
+        .await
+        .unwrap();
+    let mut tampered_body = commit_body.clone();
+    tampered_body.push(b' ');
+    assert_eq!(
+        client
+            .inner
+            .post(format!("{}{commit_path}", nodes[0].peer_url))
+            .headers(commit_headers)
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .body(tampered_body)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        401,
+        "body tampering under valid x-bft-* headers MUST be rejected with 401"
+    );
+
+    // 5. Cross-peer replay: headers signed for nodes[0] replayed to nodes[2] -> 401!
+    let fwd_path = "/internal/v1/bft/forward";
+    let fwd_body = serde_json::to_vec(&valid_fwd).unwrap();
+    let fwd_headers_for_g1 = nodes[1]
+        .driver
+        .build_peer_auth_headers(nodes[0].guardian_id, "POST", fwd_path, &fwd_body)
+        .await
+        .unwrap();
+    assert_eq!(
+        client
+            .inner
+            .post(format!("{}{fwd_path}", nodes[2].peer_url))
+            .headers(fwd_headers_for_g1)
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .body(fwd_body)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        401,
+        "cross-peer replay of valid /forward headers to another guardian MUST return 401"
+    );
+
+    // 6. Stale timestamp (> ±60s) -> 401.
+    let stale_ts = now_ts.saturating_sub(PEER_REPLAY_WINDOW_SECS + 30);
+    let stale_nonce = [0x99u8; 16];
+    let stale_pq = "/internal/v1/bft/clock-sample?epoch_seq=1";
+    let stale_digest = peer_auth_header_digest(
+        &fed_id,
+        nodes[1].guardian_id,
+        nodes[0].guardian_id,
+        stale_ts,
+        &stale_nonce,
+        "GET",
+        stale_pq,
+        &peer_body_hash(&[]),
+    );
+    let stale_sig = nodes[1]
+        .engine
+        .quorum()
+        .sign_local_digest(&stale_digest)
+        .unwrap()
+        .signature;
+    let mut stale_headers = reqwest::header::HeaderMap::new();
+    stale_headers.insert(
+        HEADER_BFT_GUARDIAN_ID,
+        u16::from(nodes[1].guardian_id).into(),
+    );
+    stale_headers.insert(HEADER_BFT_TIMESTAMP, stale_ts.into());
+    stale_headers.insert(HEADER_BFT_NONCE, hex::encode(stale_nonce).parse().unwrap());
+    stale_headers.insert(HEADER_BFT_SIG, hex::encode(stale_sig).parse().unwrap());
+    assert_eq!(
+        client
+            .inner
+            .get(format!("{}{stale_pq}", nodes[0].peer_url))
+            .headers(stale_headers)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        401,
+        "stale x-bft-timestamp outside ±60s MUST be rejected with 401"
+    );
+
+    // 7. Peer-port auth-failure rate limiter trips 429 + Retry-After after configured failure burst.
+    let strict_rl = Arc::new(IpRateLimiter::new(RateLimitConfig {
+        peer_auth_failure: BucketPolicy {
+            burst: 3.0,
+            refill_per_sec: 0.05,
+        },
+        ..RateLimitConfig::default()
+    }));
+    let rl_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let rl_addr = rl_listener.local_addr().unwrap();
+    let (rl_tx, rl_rx) = watch::channel(false);
+    let rl_router = build_peer_router_with_rate_limit(Arc::clone(&nodes[0].driver), strict_rl);
+    tokio::spawn(async move {
+        let _ = serve_listener(rl_listener, rl_router, rl_rx).await;
+    });
+    let rl_url = format!("http://{rl_addr}/internal/v1/bft/prepare");
+    for _ in 0..3 {
+        assert_eq!(
+            client
+                .post_raw(&rl_url, &historical_proposal)
+                .await
+                .status(),
+            401
+        );
+    }
+    let throttled = client.post_raw(&rl_url, &historical_proposal).await;
+    assert_eq!(
+        throttled.status(),
+        429,
+        "4th consecutive unauthenticated peer request MUST hit 429 Too Many Requests"
+    );
+    assert!(
+        throttled
+            .headers()
+            .contains_key(reqwest::header::RETRY_AFTER),
+        "429 peer rate-limit response must include Retry-After header"
+    );
+    let _ = rl_tx.send(true);
 
     shutdown_cluster(&nodes);
 }

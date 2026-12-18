@@ -3,15 +3,24 @@
 //! Can be mounted either on a dedicated private `--peer-bind` listener (recommended for
 //! WireGuard/Tailscale/private-LAN guardian meshes) OR merged onto the public router on
 //! loopback / explicit opt-in (`--allow-public-peer-routes`). EVERY endpoint — both POST and
-//! GET — verifies the sender's ML-DSA-65 signature against static `federation.json` guardian
-//! descriptors inside `tokio::task::spawn_blocking` (C4 + M1), and enforces `±60s` replay
-//! windows + bounded nonce replay tracking.
+//! GET — is wrapped in a single authentication & replay-protection middleware that verifies
+//! the sender's `x-bft-*` ML-DSA-65 headers (bound to `federation_id`, sender & recipient
+//! guardian IDs, HTTP method, path+query, and BLAKE3 request body hash) inside
+//! `tokio::task::spawn_blocking` (C4 + M1), enforces `±60s` replay windows + bounded nonce
+//! replay tracking, and applies per-IP peer-port rate limiting.
 
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use axum::extract::{DefaultBodyLimit, OriginalUri, Query, State};
-use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
+use axum::body::Body;
+use axum::extract::{ConnectInfo, DefaultBodyLimit, Extension, OriginalUri, Query, Request, State};
+use axum::http::{
+    header::{CONTENT_LENGTH, RETRY_AFTER},
+    HeaderMap, HeaderName, HeaderValue, StatusCode,
+};
+use axum::middleware::{self, Next};
+use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
@@ -25,11 +34,12 @@ use scruple_mint_fed::{
 };
 
 use crate::bft_driver::{
-    ClockSampleResponse, CommitRequest, DistributedBftDriver, FinalizeCommitQcRequest,
-    ForwardActionRequest, MeltSigRequest, TxObsRequest, ViewChangeResponse,
-    DEFAULT_LOG_SYNC_MAX_BYTES,
+    peer_body_hash, ClockSampleResponse, CommitRequest, DistributedBftDriver,
+    FinalizeCommitQcRequest, ForwardActionRequest, MeltSigRequest, TxObsRequest,
+    ViewChangeResponse, DEFAULT_LOG_SYNC_MAX_BYTES,
 };
 use crate::error::{codes, spawn_blocking_api, spawn_blocking_join, ApiError, ApiJson};
+use crate::rate_limit::{IpRateLimiter, RateLimitClass, RateLimitConfig};
 
 /// Maximum JSON body size for `/internal/v1/bft/*` peer messages (`4 MiB`).
 pub const DEFAULT_PEER_MAX_BODY_BYTES: usize = 4 * 1024 * 1024;
@@ -69,12 +79,52 @@ pub struct PeerOkResponse {
     pub ok: bool,
 }
 
-/// Build the standalone `/internal/v1/bft/*` peer router backed by `Arc<DistributedBftDriver<R, V>>`.
+/// Verified sender `guardian_id` attached by the peer authentication middleware to every
+/// `/internal/v1/bft/*` request.
+#[derive(Debug, Clone, Copy)]
+struct AuthenticatedPeer(u8);
+
+struct PeerAuthState<R: ScrupleL1Rpc, V: StarkVerifier> {
+    driver: Arc<DistributedBftDriver<R, V>>,
+    rate_limiter: Arc<IpRateLimiter>,
+}
+
+impl<R: ScrupleL1Rpc, V: StarkVerifier> Clone for PeerAuthState<R, V> {
+    fn clone(&self) -> Self {
+        Self {
+            driver: Arc::clone(&self.driver),
+            rate_limiter: Arc::clone(&self.rate_limiter),
+        }
+    }
+}
+
+/// Build the standalone `/internal/v1/bft/*` peer router backed by `Arc<DistributedBftDriver<R, V>>`
+/// using the default peer-port rate limit configuration.
 pub fn build_peer_router<R, V>(driver: Arc<DistributedBftDriver<R, V>>) -> Router
 where
     R: ScrupleL1Rpc + 'static,
     V: StarkVerifier + 'static,
 {
+    build_peer_router_with_rate_limit(
+        driver,
+        Arc::new(IpRateLimiter::new(RateLimitConfig::default())),
+    )
+}
+
+/// Build the standalone `/internal/v1/bft/*` peer router with an explicit peer-port
+/// [`IpRateLimiter`] (useful for custom deployments and deterministic rate-limit tests).
+pub fn build_peer_router_with_rate_limit<R, V>(
+    driver: Arc<DistributedBftDriver<R, V>>,
+    rate_limiter: Arc<IpRateLimiter>,
+) -> Router
+where
+    R: ScrupleL1Rpc + 'static,
+    V: StarkVerifier + 'static,
+{
+    let auth_state = PeerAuthState {
+        driver: Arc::clone(&driver),
+        rate_limiter,
+    };
     Router::new()
         .route(
             "/internal/v1/bft/forward",
@@ -115,6 +165,10 @@ where
             "/internal/v1/bft/clock-sample",
             get(handle_peer_clock_sample::<R, V>),
         )
+        .layer(middleware::from_fn_with_state(
+            auth_state,
+            peer_auth_middleware::<R, V>,
+        ))
         .layer(DefaultBodyLimit::max(DEFAULT_PEER_MAX_BODY_BYTES))
         .with_state(driver)
 }
@@ -123,28 +177,132 @@ fn map_auth_err(err: FedError) -> ApiError {
     ApiError::unauthorized(err.to_string())
 }
 
-async fn verify_peer_headers<R, V>(
-    driver: &DistributedBftDriver<R, V>,
-    headers: &HeaderMap,
-    uri: &axum::http::Uri,
-    fallback_path: &str,
-) -> Result<u8, ApiError>
+fn direct_peer_ip(req: &Request) -> IpAddr {
+    req.extensions()
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|ci| ci.0.ip())
+        .unwrap_or(IpAddr::V4(Ipv4Addr::LOCALHOST))
+}
+
+fn rate_limited_response(retry_after: u64, detail: &str) -> Response {
+    let mut resp =
+        ApiError::rate_limited(format!("{detail}; retry after {retry_after}s")).into_response();
+    resp.headers_mut()
+        .insert(RETRY_AFTER, HeaderValue::from(retry_after));
+    resp
+}
+
+/// Router-wide authentication, replay-protection, body-integrity, and per-IP rate-limiting
+/// middleware applied to EVERY `/internal/v1/bft/*` GET and POST route.
+async fn peer_auth_middleware<R, V>(
+    State(auth): State<PeerAuthState<R, V>>,
+    req: Request,
+    next: Next,
+) -> Response
 where
     R: ScrupleL1Rpc + 'static,
     V: StarkVerifier + 'static,
 {
-    let pq = uri
-        .path_and_query()
-        .map(|p| p.as_str())
-        .unwrap_or(fallback_path);
-    driver
-        .verify_peer_auth_headers(headers, pq)
+    let ip = direct_peer_ip(&req);
+
+    // 1. Generous per-IP request ceiling + strict auth-failure circuit breaker BEFORE reading
+    //    any body bytes or running ML-DSA-65 verification.
+    if let Err(retry) = auth
+        .rate_limiter
+        .check_and_consume(ip, RateLimitClass::PeerRequest)
+    {
+        return rate_limited_response(retry, "peer request rate limit exceeded");
+    }
+    if let Err(retry) = auth
+        .rate_limiter
+        .check_available(ip, RateLimitClass::PeerAuthFailure)
+    {
+        return rate_limited_response(retry, "peer authentication failure rate limit exceeded");
+    }
+
+    // 2. Reject oversized Content-Length before reading body bytes.
+    if let Some(len) = req
+        .headers()
+        .get(CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<usize>().ok())
+    {
+        if len > DEFAULT_PEER_MAX_BODY_BYTES {
+            return ApiError::payload_too_large(format!(
+                "peer request body {len} exceeds {DEFAULT_PEER_MAX_BODY_BYTES}-byte limit"
+            ))
+            .into_response();
+        }
+    }
+
+    // 3. Parse x-bft-* headers and run zero-crypto read-only timestamp + replay pre-check BEFORE
+    //    reading the body or running ML-DSA-65.
+    let parsed_headers = match auth
+        .driver
+        .parse_and_precheck_peer_auth_headers(req.headers())
+    {
+        Ok(parsed) => parsed,
+        Err(err) => {
+            let _ = auth
+                .rate_limiter
+                .check_and_consume(ip, RateLimitClass::PeerAuthFailure);
+            return map_auth_err(err).into_response();
+        }
+    };
+
+    let method = req.method().as_str().to_string();
+    let pq = req
+        .extensions()
+        .get::<OriginalUri>()
+        .and_then(|u| u.0.path_and_query().map(|p| p.as_str().to_string()))
+        .or_else(|| req.uri().path_and_query().map(|p| p.as_str().to_string()))
+        .unwrap_or_else(|| req.uri().path().to_string());
+
+    // 4. Read strictly bounded request body bytes and bind BLAKE3(body) into the ML-DSA-65 digest.
+    let (mut parts, body) = req.into_parts();
+    let body_bytes = match axum::body::to_bytes(body, DEFAULT_PEER_MAX_BODY_BYTES).await {
+        Ok(b) => b,
+        Err(err) => {
+            let msg = err.to_string();
+            if msg.to_ascii_lowercase().contains("length limit") {
+                return ApiError::payload_too_large(format!(
+                    "peer request body exceeds {DEFAULT_PEER_MAX_BODY_BYTES}-byte limit"
+                ))
+                .into_response();
+            }
+            return ApiError::bad_request(
+                codes::INVALID_REQUEST,
+                format!("failed to read peer request body: {msg}"),
+            )
+            .into_response();
+        }
+    };
+    let body_hash = peer_body_hash(&body_bytes);
+
+    // 5. Verify ML-DSA-65 signature off-runtime (`spawn_blocking`) and atomically record nonce.
+    let verified_gid = match auth
+        .driver
+        .verify_parsed_peer_auth_headers(parsed_headers, &method, &pq, body_hash)
         .await
-        .map_err(map_auth_err)
+    {
+        Ok(gid) => gid,
+        Err(err) => {
+            let _ = auth
+                .rate_limiter
+                .check_and_consume(ip, RateLimitClass::PeerAuthFailure);
+            return map_auth_err(err).into_response();
+        }
+    };
+
+    parts.extensions.insert(AuthenticatedPeer(verified_gid));
+    let req = Request::from_parts(parts, Body::from(body_bytes));
+    next.run(req).await
 }
 
-/// Verify proposer ML-DSA-65 signature & `federation_id` off the async runtime (C1 + M1) and
-/// trigger peer catch-up if this replica is more than 1 epoch behind `proposal.epoch_seq`.
+/// Check proposal `federation_id` and trigger peer catch-up ONLY if this replica is more than 1
+/// epoch behind `proposal.epoch_seq` (verifying `proposer_sig` before syncing so a lagging replica
+/// never syncs on an unverified future proposal; in-sync proposals verify `proposer_sig` once
+/// inside `engine.handle_prepare` / `handle_pre_commit` / `handle_commit`).
 async fn verify_proposal_and_catchup<R, V>(
     driver: &DistributedBftDriver<R, V>,
     proposal: &Arc<BftProposal>,
@@ -156,17 +314,21 @@ where
 {
     let eng_chk = Arc::clone(driver.engine());
     let prop_chk = Arc::clone(proposal);
-    let replica = spawn_blocking_join(move || {
+    let needs_catchup = spawn_blocking_join(move || {
         if prop_chk.federation_id != eng_chk.federation_id() {
             return Err(FedError::Quorum(mismatch_msg.into()));
         }
-        prop_chk.verify_proposer_sig(eng_chk.quorum())?;
-        eng_chk.bft_replica_state()
+        let replica = eng_chk.bft_replica_state()?;
+        if prop_chk.epoch_seq > replica.current_epoch_seq + 1 {
+            prop_chk.verify_proposer_sig(eng_chk.quorum())?;
+            return Ok(true);
+        }
+        Ok(false)
     })
     .await?
     .map_err(map_auth_err)?;
 
-    if proposal.epoch_seq > replica.current_epoch_seq + 1 {
+    if needs_catchup {
         let _ = driver.sync_from_peers().await;
     }
     Ok(())
@@ -174,12 +336,19 @@ where
 
 async fn handle_peer_forward<R, V>(
     State(driver): State<Arc<DistributedBftDriver<R, V>>>,
+    Extension(auth_peer): Extension<AuthenticatedPeer>,
     ApiJson(req): ApiJson<ForwardActionRequest>,
 ) -> Result<Json<BftActionOutcome>, ApiError>
 where
     R: ScrupleL1Rpc + 'static,
     V: StarkVerifier + 'static,
 {
+    if req.from_guardian_id != auth_peer.0 {
+        return Err(ApiError::unauthorized(format!(
+            "forward from_guardian_id {} does not match authenticated peer {}",
+            req.from_guardian_id, auth_peer.0
+        )));
+    }
     let outcome = driver.handle_forwarded_action(req).await?;
     Ok(Json(outcome))
 }
@@ -317,18 +486,12 @@ where
 
 async fn handle_peer_commit_qc<R, V>(
     State(driver): State<Arc<DistributedBftDriver<R, V>>>,
-    headers: HeaderMap,
-    OriginalUri(uri): OriginalUri,
     ApiJson(req): ApiJson<FinalizeCommitQcRequest>,
 ) -> Result<Json<PeerOkResponse>, ApiError>
 where
     R: ScrupleL1Rpc + 'static,
     V: StarkVerifier + 'static,
 {
-    // M1C: Require authenticated peer headers on `/internal/v1/bft/commit-qc` before touching
-    // engine state or triggering catch-up sync!
-    verify_peer_headers(&driver, &headers, &uri, "/internal/v1/bft/commit-qc").await?;
-
     let engine = Arc::clone(driver.engine());
     if req.federation_id != engine.federation_id() {
         return Err(ApiError::bad_request(
@@ -365,16 +528,12 @@ where
 
 async fn handle_peer_log<R, V>(
     State(driver): State<Arc<DistributedBftDriver<R, V>>>,
-    headers: HeaderMap,
-    OriginalUri(uri): OriginalUri,
     Query(q): Query<LogQuery>,
 ) -> Result<(HeaderMap, Json<Vec<BftLogEntry>>), ApiError>
 where
     R: ScrupleL1Rpc + 'static,
     V: StarkVerifier + 'static,
 {
-    verify_peer_headers(&driver, &headers, &uri, "/internal/v1/bft/log").await?;
-
     let engine = Arc::clone(driver.engine());
     let from_seq = q.from_seq.max(1);
     let limit = q.limit.clamp(1, MAX_LOG_PAGE_LIMIT);
@@ -397,15 +556,11 @@ where
 
 async fn handle_peer_deposit_obs<R, V>(
     State(driver): State<Arc<DistributedBftDriver<R, V>>>,
-    headers: HeaderMap,
-    OriginalUri(uri): OriginalUri,
 ) -> Result<Json<Vec<DepositObservation>>, ApiError>
 where
     R: ScrupleL1Rpc + 'static,
     V: StarkVerifier + 'static,
 {
-    verify_peer_headers(&driver, &headers, &uri, "/internal/v1/bft/deposit-obs").await?;
-
     let engine = Arc::clone(driver.engine());
     let obs = spawn_blocking_api(move || {
         engine.collect_local_deposit_observations_bounded(DEFAULT_MAX_DEPOSIT_OBS_PER_POLL, false)
@@ -416,21 +571,11 @@ where
 
 async fn handle_peer_fast_reorg_observations<R, V>(
     State(driver): State<Arc<DistributedBftDriver<R, V>>>,
-    headers: HeaderMap,
-    OriginalUri(uri): OriginalUri,
 ) -> Result<Json<Vec<FastConfReorgObservation>>, ApiError>
 where
     R: ScrupleL1Rpc + 'static,
     V: StarkVerifier + 'static,
 {
-    verify_peer_headers(
-        &driver,
-        &headers,
-        &uri,
-        "/internal/v1/bft/fast-reorg-observations",
-    )
-    .await?;
-
     let engine = Arc::clone(driver.engine());
     let obs = spawn_blocking_api(move || engine.collect_local_fast_reorg_observations()).await?;
     Ok(Json(obs))
@@ -438,12 +583,23 @@ where
 
 async fn handle_peer_tx_obs<R, V>(
     State(driver): State<Arc<DistributedBftDriver<R, V>>>,
+    Extension(auth_peer): Extension<AuthenticatedPeer>,
     ApiJson(req): ApiJson<TxObsRequest>,
 ) -> Result<Json<Vec<TxConfirmObservation>>, ApiError>
 where
     R: ScrupleL1Rpc + 'static,
     V: StarkVerifier + 'static,
 {
+    if req.from_guardian_id != auth_peer.0 {
+        return Err(ApiError::unauthorized(format!(
+            "tx-obs from_guardian_id {} does not match authenticated peer {}",
+            req.from_guardian_id, auth_peer.0
+        )));
+    }
+    driver
+        .precheck_peer_replay_nonce_sync(req.from_guardian_id, req.timestamp_unix, req.nonce)
+        .map_err(map_auth_err)?;
+
     let req = Arc::new(req);
     let eng_v = Arc::clone(driver.engine());
     let req_v = Arc::clone(&req);
@@ -493,12 +649,23 @@ where
 
 async fn handle_peer_melt_sig<R, V>(
     State(driver): State<Arc<DistributedBftDriver<R, V>>>,
+    Extension(auth_peer): Extension<AuthenticatedPeer>,
     ApiJson(req): ApiJson<MeltSigRequest>,
 ) -> Result<Json<MeltPartialSig>, ApiError>
 where
     R: ScrupleL1Rpc + 'static,
     V: StarkVerifier + 'static,
 {
+    if req.from_guardian_id != auth_peer.0 {
+        return Err(ApiError::unauthorized(format!(
+            "melt-sig from_guardian_id {} does not match authenticated peer {}",
+            req.from_guardian_id, auth_peer.0
+        )));
+    }
+    driver
+        .precheck_peer_replay_nonce_sync(req.from_guardian_id, req.timestamp_unix, req.nonce)
+        .map_err(map_auth_err)?;
+
     let req = Arc::new(req);
     let eng_v = Arc::clone(driver.engine());
     let req_v = Arc::clone(&req);
@@ -529,16 +696,12 @@ where
 
 async fn handle_peer_clock_sample<R, V>(
     State(driver): State<Arc<DistributedBftDriver<R, V>>>,
-    headers: HeaderMap,
-    OriginalUri(uri): OriginalUri,
     Query(q): Query<ClockSampleQuery>,
 ) -> Result<Json<ClockSampleResponse>, ApiError>
 where
     R: ScrupleL1Rpc + 'static,
     V: StarkVerifier + 'static,
 {
-    verify_peer_headers(&driver, &headers, &uri, "/internal/v1/bft/clock-sample").await?;
-
     let engine = Arc::clone(driver.engine());
     let now_unix = SystemTime::now()
         .duration_since(UNIX_EPOCH)
