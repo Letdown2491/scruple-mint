@@ -1530,21 +1530,33 @@ where
     }
 
     /// If the unpaid quote cap is saturated only because the consensus clock lags real wall time
-    /// past already-expired unpaid quotes, attempt a single distributed clock advance before
-    /// failing the quote request (M-02).
+    /// past already-expired unpaid quotes, advance the distributed consensus clock in bounded
+    /// steps until wall-expired quotes clear (or progress stops) before failing the request (M-02).
     async fn maybe_expire_stale_quotes_on_cap(&self, is_mint: bool) -> bool {
-        let wall_now = unix_now_secs();
-        if wall_now == 0 {
-            return false;
+        const MAX_CLOCK_CATCHUP_STEPS: usize = 8;
+        let mut advanced_any = false;
+        let mut last_ts: Option<u64> = None;
+        for _ in 0..MAX_CLOCK_CATCHUP_STEPS {
+            let wall_now = unix_now_secs();
+            if wall_now == 0 {
+                break;
+            }
+            let has_expired = self
+                .run_blocking(move |eng| eng.has_wall_expired_unpaid_quotes(is_mint, wall_now))
+                .await
+                .unwrap_or(false);
+            if !has_expired {
+                break;
+            }
+            match self.tick_distributed_clock().await.ok().flatten() {
+                Some(new_ts) if last_ts.is_none_or(|prev| new_ts > prev) => {
+                    advanced_any = true;
+                    last_ts = Some(new_ts);
+                }
+                _ => break,
+            }
         }
-        let has_expired = self
-            .run_blocking(move |eng| eng.has_wall_expired_unpaid_quotes(is_mint, wall_now))
-            .await
-            .unwrap_or(false);
-        if !has_expired {
-            return false;
-        }
-        self.tick_distributed_clock().await.ok().flatten().is_some()
+        advanced_any
     }
 
     /// Execute a public `CreateMintQuote` request through distributed BFT.

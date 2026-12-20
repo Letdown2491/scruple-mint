@@ -3296,3 +3296,118 @@ async fn pentest_r4_c03_h05_peer_sender_binding_and_clock_sample_bounds() {
 
     shutdown_cluster(&nodes);
 }
+
+#[tokio::test]
+async fn pentest_r4_review_unauth_spoofed_guardian_id_cannot_dos_honest_peer() {
+    let rpc = MockScrupleL1Rpc::new(Network::Devnet);
+    let tmp = tempfile::tempdir().unwrap();
+    let db_paths = make_db_paths(tmp.path(), "", 4);
+    let (nodes, _, _, _) = spawn_four_server_cluster(rpc, &db_paths).await;
+
+    // Bind a dedicated peer router on nodes[0] with tight per-guardian/per-IP limits:
+    // burst = 3 for both `peer_request` and `peer_auth_failure`.
+    let strict_rl = Arc::new(IpRateLimiter::new(RateLimitConfig {
+        peer_request: BucketPolicy {
+            burst: 3.0,
+            refill_per_sec: 0.001,
+        },
+        peer_auth_failure: BucketPolicy {
+            burst: 3.0,
+            refill_per_sec: 0.001,
+        },
+        ..RateLimitConfig::default()
+    }));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (tx, rx) = watch::channel(false);
+    let router = build_peer_router_with_rate_limit(Arc::clone(&nodes[0].driver), strict_rl);
+    tokio::spawn(async move {
+        let _ = serve_listener(listener, router, rx).await;
+    });
+
+    let victim_gid = nodes[1].guardian_id;
+    let now_ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let pq = "/internal/v1/bft/clock-sample?epoch_seq=0";
+
+    // 1. Unauthenticated attacker on 127.0.0.2 blasts 6 malformed-signature requests claiming
+    //    `x-bft-guardian-id: <victim_gid>`, exhausting 127.0.0.2's IP buckets.
+    let attacker_client = reqwest::Client::builder()
+        .local_address(std::net::IpAddr::V4(std::net::Ipv4Addr::new(127, 0, 0, 2)))
+        .build()
+        .unwrap();
+    let bogus_sig_hex = hex::encode([0xAAu8; 3309]);
+    for i in 0u8..6 {
+        let mut nonce = [0u8; 16];
+        nonce[0] = i + 1;
+        let mut hdrs = reqwest::header::HeaderMap::new();
+        hdrs.insert(HEADER_BFT_GUARDIAN_ID, u16::from(victim_gid).into());
+        hdrs.insert(HEADER_BFT_TIMESTAMP, now_ts.into());
+        hdrs.insert(HEADER_BFT_NONCE, hex::encode(nonce).parse().unwrap());
+        hdrs.insert(HEADER_BFT_SIG, bogus_sig_hex.parse().unwrap());
+        let resp = attacker_client
+            .get(format!("http://{addr}{pq}"))
+            .headers(hdrs)
+            .send()
+            .await
+            .unwrap();
+        assert!(
+            resp.status() == 401 || resp.status() == 429,
+            "spoofed request must be rejected with 401 or 429, got {}",
+            resp.status()
+        );
+    }
+
+    // 2. Honest `nodes[1]` (from 127.0.0.1) sends 3 genuinely signed requests -> ALL 3 MUST
+    //    succeed with 200 OK (proving unauthenticated spoofing did NOT drain victim_gid's bucket!).
+    let honest_client = reqwest::Client::builder()
+        .local_address(std::net::IpAddr::V4(std::net::Ipv4Addr::new(127, 0, 0, 1)))
+        .build()
+        .unwrap();
+    for attempt in 0..3 {
+        let headers = nodes[1]
+            .driver
+            .build_peer_auth_headers(nodes[0].guardian_id, "GET", pq, &[])
+            .await
+            .unwrap();
+        let resp = honest_client
+            .get(format!("http://{addr}{pq}"))
+            .headers(headers)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            resp.status(),
+            200,
+            "Review #3: honest guardian request #{attempt} must NOT be DoSed by spoofed x-bft-guardian-id flood"
+        );
+    }
+
+    // 3. Compromised key rotating to a fresh IP (127.0.0.3) STILL hits 429 on its 4th authenticated
+    //    request because post-auth per-guardian rate limiting IS enforced!
+    let rotated_client = reqwest::Client::builder()
+        .local_address(std::net::IpAddr::V4(std::net::Ipv4Addr::new(127, 0, 0, 3)))
+        .build()
+        .unwrap();
+    let headers = nodes[1]
+        .driver
+        .build_peer_auth_headers(nodes[0].guardian_id, "GET", pq, &[])
+        .await
+        .unwrap();
+    let throttled = rotated_client
+        .get(format!("http://{addr}{pq}"))
+        .headers(headers)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        throttled.status(),
+        429,
+        "post-auth per-guardian rate limit must still throttle a compromised key rotating source IPs"
+    );
+
+    let _ = tx.send(true);
+    shutdown_cluster(&nodes);
+}

@@ -253,25 +253,6 @@ where
         }
     };
 
-    // Per-guardian-ID request & auth-failure rate limit so a single compromised guardian key
-    // cannot bypass per-IP ceilings by rotating source IPs (C-03 / H-02).
-    let claimed_gid = parsed_headers.guardian_id;
-    if let Err(retry) = auth
-        .rate_limiter
-        .check_and_consume_guardian(claimed_gid, RateLimitClass::PeerRequest)
-    {
-        return rate_limited_response(retry, "per-guardian peer request rate limit exceeded");
-    }
-    if let Err(retry) = auth
-        .rate_limiter
-        .check_available_guardian(claimed_gid, RateLimitClass::PeerAuthFailure)
-    {
-        return rate_limited_response(
-            retry,
-            "per-guardian peer authentication failure rate limit exceeded",
-        );
-    }
-
     let method = req.method().as_str().to_string();
     let pq = req
         .extensions()
@@ -317,12 +298,19 @@ where
             let _ = auth
                 .rate_limiter
                 .check_and_consume(ip, RateLimitClass::PeerAuthFailure);
-            let _ = auth
-                .rate_limiter
-                .check_and_consume_guardian(claimed_gid, RateLimitClass::PeerAuthFailure);
             return map_auth_err(err).into_response();
         }
     };
+
+    // C-03 / H-02: Enforce per-guardian-ID request rate limiting ONLY AFTER ML-DSA-65
+    // authentication succeeds so unauthenticated callers cannot DoS honest guardians by spoofing
+    // `x-bft-guardian-id`, while a compromised signing key rotating source IPs remains bounded.
+    if let Err(retry) = auth
+        .rate_limiter
+        .check_and_consume_guardian(verified_gid, RateLimitClass::PeerRequest)
+    {
+        return rate_limited_response(retry, "per-guardian peer request rate limit exceeded");
+    }
 
     parts.extensions.insert(AuthenticatedPeer(verified_gid));
     let req = Request::from_parts(parts, Body::from(body_bytes));

@@ -326,7 +326,7 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
 
         // Perform heavy STARK verification & optional L1 conservation/UTXO/tx RPC checks off-lock (#7).
         self.verify_action_stark_off_lock(&proposal.action)?;
-        let off_lock_ctx = self.prefetch_action_l1_context_off_lock(&proposal.action)?;
+        let off_lock_ctx = self.prefetch_action_l1_context_off_lock(&proposal.action, false)?;
 
         let mut guard = self.inner.lock().unwrap();
         let state = self.load_state()?;
@@ -549,7 +549,7 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
 
         // Defensive off-lock STARK verification & optional L1 conservation/UTXO/tx RPC checks (#7).
         self.verify_action_stark_off_lock(&proposal.action)?;
-        let off_lock_ctx = self.prefetch_action_l1_context_off_lock(&proposal.action)?;
+        let off_lock_ctx = self.prefetch_action_l1_context_off_lock(&proposal.action, false)?;
 
         let mut guard = self.inner.lock().unwrap();
         let mut state = self.load_state()?;
@@ -821,8 +821,10 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
         let replay_mq_sigs =
             self.extract_commit_qc_mint_quote_sigs(&entry.proposal.action, &entry.commit_qc, true)?;
 
-        // Verify STARK proofs off-lock before acquiring state mutex.
+        // Verify STARK proofs and prefetch L1 verification context off-lock before acquiring state mutex.
         self.verify_action_stark_off_lock(&entry.proposal.action)?;
+        let off_lock_ctx =
+            self.prefetch_action_l1_context_off_lock(&entry.proposal.action, true)?;
 
         let mut guard = self.inner.lock().unwrap();
         let mut state = self.load_state()?;
@@ -847,7 +849,7 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
             entry.proposal.epoch_timestamp,
             &entry.proposal.action,
             true,
-            None,
+            off_lock_ctx.as_ref(),
         )?;
 
         let wtx = self.storage.begin_write()?;
@@ -1431,9 +1433,13 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
     fn prefetch_action_l1_context_off_lock(
         &self,
         action: &BftAction,
+        is_replay: bool,
     ) -> FedResult<Option<ActionOffLockContext>> {
         match action {
             BftAction::ProposeMeltBatch { inputs, .. } => {
+                if is_replay {
+                    return Ok(None);
+                }
                 let conservation = self.compute_conservation_inputs_off_lock()?;
                 let live_utxos = self.prefetch_missing_utxos_off_lock(inputs)?;
                 Ok(Some(ActionOffLockContext::ProposeMeltBatch {
@@ -1802,7 +1808,7 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
                         self.config.limits.min_mint_grains
                     )));
                 }
-                if !is_replay && credited_outpoints.is_empty() {
+                if credited_outpoints.is_empty() {
                     return Err(FedError::InvalidRequest(
                         "ConfirmDeposit requires at least one credited outpoint".into(),
                     ));
@@ -1891,104 +1897,100 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
                     )));
                 }
                 // C-01: Independently verify every credited L1 transaction, output address,
-                // amount sum, confirmation depth, coinbase maturity, and double-spend status on
-                // THIS guardian's local L1 full node before voting Prepare or Commit!
-                if !is_replay {
-                    let Some(ActionOffLockContext::ConfirmDeposit {
-                        chain_info,
-                        ds_txids,
-                        txs,
-                    }) = off_lock_ctx
-                    else {
-                        return Err(FedError::Storage(
-                            "missing off-lock L1 verification context for ConfirmDeposit".into(),
-                        ));
-                    };
-                    let max_possible_confs = chain_info.height.saturating_add(1);
-                    if *confirmations > max_possible_confs {
+                // amount sum, confirmation depth (>= claimed `*confirmations` and `>= needed`),
+                // coinbase maturity, and double-spend status on THIS guardian's local L1 full node
+                // on BOTH live rounds and catch-up replay!
+                let Some(ActionOffLockContext::ConfirmDeposit {
+                    chain_info,
+                    ds_txids,
+                    txs,
+                }) = off_lock_ctx
+                else {
+                    return Err(FedError::Storage(
+                        "missing off-lock L1 verification context for ConfirmDeposit".into(),
+                    ));
+                };
+                let max_possible_confs = chain_info.height.saturating_add(1);
+                if *confirmations > max_possible_confs {
+                    return Err(FedError::PolicyViolation(format!(
+                        "ConfirmDeposit confirmations {confirmations} exceeds local L1 tip height + 1 ({max_possible_confs})"
+                    )));
+                }
+                let (expected_addr_ver, expected_addr_hash) =
+                    parse_bech32m_for_network(&q.address, self.config.network)?;
+                if expected_addr_hash != q.addr_hash {
+                    return Err(FedError::Storage(
+                        "stored mint quote address hash mismatch".into(),
+                    ));
+                }
+                let min_local_confs = (*confirmations).max(needed);
+                let mut decoded_txs: BTreeMap<Hash32, Transaction> = BTreeMap::new();
+                for (txid, _) in credited_outpoints {
+                    if decoded_txs.contains_key(txid) {
+                        continue;
+                    }
+                    let info = txs.get(txid).and_then(|opt| opt.as_ref()).ok_or_else(|| {
+                        FedError::PolicyViolation(format!(
+                            "ConfirmDeposit L1 tx {} not found on local L1 node",
+                            hex::encode(txid)
+                        ))
+                    })?;
+                    if info.status != "confirmed" || info.confirmations < min_local_confs {
                         return Err(FedError::PolicyViolation(format!(
-                            "ConfirmDeposit confirmations {confirmations} exceeds local L1 tip height + 1 ({max_possible_confs})"
+                            "ConfirmDeposit L1 tx {} is not confirmed at >= {min_local_confs} confs on local L1 node (status={}, confs={})",
+                            hex::encode(txid),
+                            info.status,
+                            info.confirmations
                         )));
                     }
-                    let (expected_addr_ver, expected_addr_hash) =
-                        parse_bech32m_for_network(&q.address, self.config.network)?;
-                    if expected_addr_hash != q.addr_hash {
-                        return Err(FedError::Storage(
-                            "stored mint quote address hash mismatch".into(),
-                        ));
-                    }
-                    let mut decoded_txs: BTreeMap<Hash32, Transaction> = BTreeMap::new();
-                    for (txid, _) in credited_outpoints {
-                        if decoded_txs.contains_key(txid) {
-                            continue;
-                        }
-                        let info = txs.get(txid).and_then(|opt| opt.as_ref()).ok_or_else(|| {
-                            FedError::PolicyViolation(format!(
-                                "ConfirmDeposit L1 tx {} not found on local L1 node",
-                                hex::encode(txid)
-                            ))
-                        })?;
-                        if info.status != "confirmed" || info.confirmations < needed {
-                            return Err(FedError::PolicyViolation(format!(
-                                "ConfirmDeposit L1 tx {} is not confirmed at >= {needed} confs on local L1 node (status={}, confs={})",
-                                hex::encode(txid),
-                                info.status,
-                                info.confirmations
-                            )));
-                        }
-                        if info.double_spend_detected || ds_txids.contains(&info.txid) {
-                            return Err(FedError::PolicyViolation(format!(
-                                "ConfirmDeposit L1 tx {} flagged with double-spend proof on local L1 node",
-                                hex::encode(txid)
-                            )));
-                        }
-                        if info.is_coinbase
-                            && chain_info.coinbase_maturity > 0
-                            && info.confirmations < chain_info.coinbase_maturity
-                        {
-                            return Err(FedError::PolicyViolation(format!(
-                                "ConfirmDeposit coinbase tx {} immature ({} < {} confs)",
-                                hex::encode(txid),
-                                info.confirmations,
-                                chain_info.coinbase_maturity
-                            )));
-                        }
-                        let parsed = Self::decode_verified_l1_tx(info, txid, "ConfirmDeposit")?;
-                        decoded_txs.insert(*txid, parsed);
-                    }
-                    let mut verified_total = 0u64;
-                    for (txid, out_index) in credited_outpoints {
-                        let parsed = decoded_txs.get(txid).ok_or_else(|| {
-                            FedError::Storage("missing decoded deposit L1 transaction".into())
-                        })?;
-                        let out = parsed.outputs.get(*out_index as usize).ok_or_else(|| {
-                            FedError::PolicyViolation(format!(
-                                "ConfirmDeposit outpoint {}:{} does not exist in L1 transaction",
-                                hex::encode(txid),
-                                out_index
-                            ))
-                        })?;
-                        if out.addr_version != expected_addr_ver
-                            || out.addr_hash != expected_addr_hash
-                        {
-                            return Err(FedError::PolicyViolation(format!(
-                                "ConfirmDeposit outpoint {}:{} does not pay mint quote {quote_id} deposit address",
-                                hex::encode(txid),
-                                out_index
-                            )));
-                        }
-                        verified_total =
-                            verified_total.checked_add(out.amount).ok_or_else(|| {
-                                FedError::PolicyViolation(
-                                    "ConfirmDeposit output sum overflow".into(),
-                                )
-                            })?;
-                    }
-                    if verified_total != *confirmed_grains {
+                    if info.double_spend_detected || ds_txids.contains(&info.txid) {
                         return Err(FedError::PolicyViolation(format!(
-                            "ConfirmDeposit confirmed_grains {confirmed_grains} != local L1 verified output sum {verified_total}"
+                            "ConfirmDeposit L1 tx {} flagged with double-spend proof on local L1 node",
+                            hex::encode(txid)
                         )));
                     }
+                    if info.is_coinbase
+                        && chain_info.coinbase_maturity > 0
+                        && info.confirmations < chain_info.coinbase_maturity
+                    {
+                        return Err(FedError::PolicyViolation(format!(
+                            "ConfirmDeposit coinbase tx {} immature ({} < {} confs)",
+                            hex::encode(txid),
+                            info.confirmations,
+                            chain_info.coinbase_maturity
+                        )));
+                    }
+                    let parsed = Self::decode_verified_l1_tx(info, txid, "ConfirmDeposit")?;
+                    decoded_txs.insert(*txid, parsed);
+                }
+                let mut verified_total = 0u64;
+                for (txid, out_index) in credited_outpoints {
+                    let parsed = decoded_txs.get(txid).ok_or_else(|| {
+                        FedError::Storage("missing decoded deposit L1 transaction".into())
+                    })?;
+                    let out = parsed.outputs.get(*out_index as usize).ok_or_else(|| {
+                        FedError::PolicyViolation(format!(
+                            "ConfirmDeposit outpoint {}:{} does not exist in L1 transaction",
+                            hex::encode(txid),
+                            out_index
+                        ))
+                    })?;
+                    if out.addr_version != expected_addr_ver || out.addr_hash != expected_addr_hash
+                    {
+                        return Err(FedError::PolicyViolation(format!(
+                            "ConfirmDeposit outpoint {}:{} does not pay mint quote {quote_id} deposit address",
+                            hex::encode(txid),
+                            out_index
+                        )));
+                    }
+                    verified_total = verified_total.checked_add(out.amount).ok_or_else(|| {
+                        FedError::PolicyViolation("ConfirmDeposit output sum overflow".into())
+                    })?;
+                }
+                if verified_total != *confirmed_grains {
+                    return Err(FedError::PolicyViolation(format!(
+                        "ConfirmDeposit confirmed_grains {confirmed_grains} != local L1 verified output sum {verified_total}"
+                    )));
                 }
                 Ok(empty)
             }
@@ -2197,22 +2199,20 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
                         batch.state
                     )));
                 }
-                // C-02: Verify transaction is actually present on local L1 (mempool or confirmed)
-                // and matches the committed batch template before voting Prepare or Commit.
-                if !is_replay {
-                    let Some(ActionOffLockContext::MarkMeltBroadcast { tx_info, ds_txids }) =
-                        off_lock_ctx
-                    else {
-                        return Err(FedError::Storage(
-                            "missing off-lock L1 verification context for MarkMeltBroadcast".into(),
-                        ));
-                    };
-                    let info = tx_info.as_ref().ok_or_else(|| {
-                        FedError::PolicyViolation(format!(
-                            "MarkMeltBroadcast L1 tx {} not found in local mempool or chain",
-                            hex::encode(l1_txid)
-                        ))
-                    })?;
+                // C-02: Verify transaction is present on local L1 (mempool or confirmed) and
+                // matches the committed batch template. During historical replay (`is_replay`),
+                // a previously broadcast tx may have since been evicted from mempool before an
+                // anti-zombie sweep, so `None` is tolerated on replay (settlement still requires
+                // confirmed local L1 presence in `ConfirmMeltBatch` / `RefundMeltBatch`), while
+                // any present tx is still template-verified.
+                let Some(ActionOffLockContext::MarkMeltBroadcast { tx_info, ds_txids }) =
+                    off_lock_ctx
+                else {
+                    return Err(FedError::Storage(
+                        "missing off-lock L1 verification context for MarkMeltBroadcast".into(),
+                    ));
+                };
+                if let Some(info) = tx_info.as_ref() {
                     if (info.status != "mempool" && info.status != "confirmed")
                         || info.double_spend_detected
                         || ds_txids.contains(&info.txid)
@@ -2229,6 +2229,11 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
                         &batch.raw_tx_bytes,
                         "MarkMeltBroadcast",
                     )?;
+                } else if !is_replay {
+                    return Err(FedError::PolicyViolation(format!(
+                        "MarkMeltBroadcast L1 tx {} not found in local mempool or chain",
+                        hex::encode(l1_txid)
+                    )));
                 }
                 Ok(empty)
             }
@@ -2264,52 +2269,52 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
                     observations,
                     Some((*confirmations).max(std_confs)),
                 )?;
-                // C-02: Independently verify on-chain settlement and exact batch inputs/outputs on
-                // THIS guardian's local L1 full node before voting Prepare or Commit!
-                if !is_replay {
-                    let Some(ActionOffLockContext::ConfirmMeltBatch {
-                        chain_info,
-                        tx_info,
-                        ds_txids,
-                    }) = off_lock_ctx
-                    else {
-                        return Err(FedError::Storage(
-                            "missing off-lock L1 verification context for ConfirmMeltBatch".into(),
-                        ));
-                    };
-                    let max_possible_confs = chain_info.height.saturating_add(1);
-                    if *confirmations > max_possible_confs {
-                        return Err(FedError::PolicyViolation(format!(
-                            "ConfirmMeltBatch confirmations {confirmations} exceeds local L1 tip height + 1 ({max_possible_confs})"
-                        )));
-                    }
-                    let info = tx_info.as_ref().ok_or_else(|| {
-                        FedError::PolicyViolation(format!(
-                            "ConfirmMeltBatch L1 tx {} not found on local L1 node",
-                            hex::encode(batch.l1_txid)
-                        ))
-                    })?;
-                    if info.status != "confirmed" || info.confirmations < std_confs {
-                        return Err(FedError::PolicyViolation(format!(
-                            "ConfirmMeltBatch L1 tx {} not confirmed at >= {std_confs} confs on local L1 node (status={}, confs={})",
-                            hex::encode(batch.l1_txid),
-                            info.status,
-                            info.confirmations
-                        )));
-                    }
-                    if info.double_spend_detected || ds_txids.contains(&info.txid) {
-                        return Err(FedError::PolicyViolation(format!(
-                            "ConfirmMeltBatch L1 tx {} flagged with double-spend proof on local L1 node",
-                            hex::encode(batch.l1_txid)
-                        )));
-                    }
-                    Self::verify_l1_tx_matches_template(
-                        info,
-                        &batch.l1_txid,
-                        &batch.raw_tx_bytes,
-                        "ConfirmMeltBatch",
-                    )?;
+                // C-02: Independently verify on-chain settlement, exact confirmation depth
+                // (`>= claimed *confirmations` and `>= standard_confirmations`), and exact batch
+                // inputs/outputs on THIS guardian's local L1 full node on BOTH live and replay!
+                let Some(ActionOffLockContext::ConfirmMeltBatch {
+                    chain_info,
+                    tx_info,
+                    ds_txids,
+                }) = off_lock_ctx
+                else {
+                    return Err(FedError::Storage(
+                        "missing off-lock L1 verification context for ConfirmMeltBatch".into(),
+                    ));
+                };
+                let max_possible_confs = chain_info.height.saturating_add(1);
+                if *confirmations > max_possible_confs {
+                    return Err(FedError::PolicyViolation(format!(
+                        "ConfirmMeltBatch confirmations {confirmations} exceeds local L1 tip height + 1 ({max_possible_confs})"
+                    )));
                 }
+                let info = tx_info.as_ref().ok_or_else(|| {
+                    FedError::PolicyViolation(format!(
+                        "ConfirmMeltBatch L1 tx {} not found on local L1 node",
+                        hex::encode(batch.l1_txid)
+                    ))
+                })?;
+                let min_local_confs = (*confirmations).max(std_confs);
+                if info.status != "confirmed" || info.confirmations < min_local_confs {
+                    return Err(FedError::PolicyViolation(format!(
+                        "ConfirmMeltBatch L1 tx {} not confirmed at >= {min_local_confs} confs on local L1 node (status={}, confs={})",
+                        hex::encode(batch.l1_txid),
+                        info.status,
+                        info.confirmations
+                    )));
+                }
+                if info.double_spend_detected || ds_txids.contains(&info.txid) {
+                    return Err(FedError::PolicyViolation(format!(
+                        "ConfirmMeltBatch L1 tx {} flagged with double-spend proof on local L1 node",
+                        hex::encode(batch.l1_txid)
+                    )));
+                }
+                Self::verify_l1_tx_matches_template(
+                    info,
+                    &batch.l1_txid,
+                    &batch.raw_tx_bytes,
+                    "ConfirmMeltBatch",
+                )?;
                 Ok(empty)
             }
             BftAction::ProposeAntiZombieSweep { .. } => {
@@ -2348,64 +2353,62 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
                 self.verify_tx_obs_quorum(invalidation_txid, observations, Some(std_confs))?;
                 // C-02: Independently verify on THIS guardian's local L1 full node that the
                 // original melt batch is NOT confirmed and the committed anti-zombie invalidation
-                // sweep IS confirmed with >= standard_confirmations and exact inputs/outputs!
-                if !is_replay {
-                    let Some(ActionOffLockContext::RefundMeltBatch {
-                        chain_info,
-                        orig_tx_info,
-                        inv_tx_info,
-                        ds_txids,
-                    }) = off_lock_ctx
-                    else {
-                        return Err(FedError::Storage(
-                            "missing off-lock L1 verification context for RefundMeltBatch".into(),
-                        ));
-                    };
-                    if orig_tx_info
-                        .as_ref()
-                        .is_some_and(|i| i.status == "confirmed" || i.confirmations > 0)
-                    {
-                        return Err(FedError::PolicyViolation(format!(
-                            "RefundMeltBatch rejected: original melt batch tx {} is confirmed on local L1 node",
-                            hex::encode(batch.l1_txid)
-                        )));
-                    }
-                    let inv_info = inv_tx_info.as_ref().ok_or_else(|| {
-                        FedError::PolicyViolation(format!(
-                            "RefundMeltBatch invalidation tx {} not found on local L1 node",
-                            hex::encode(invalidation_txid)
-                        ))
-                    })?;
-                    if inv_info.status != "confirmed" || inv_info.confirmations < std_confs {
-                        return Err(FedError::PolicyViolation(format!(
-                            "RefundMeltBatch invalidation tx {} not confirmed at >= {std_confs} confs on local L1 node (status={}, confs={})",
-                            hex::encode(invalidation_txid),
-                            inv_info.status,
-                            inv_info.confirmations
-                        )));
-                    }
-                    if inv_info.confirmations > chain_info.height.saturating_add(1)
-                        || inv_info.double_spend_detected
-                        || ds_txids.contains(&inv_info.txid)
-                    {
-                        return Err(FedError::PolicyViolation(format!(
-                            "RefundMeltBatch invalidation tx {} failed local L1 sanity/double-spend check",
-                            hex::encode(invalidation_txid)
-                        )));
-                    }
-                    let inv_template =
-                        batch.invalidation_raw_tx_bytes.as_ref().ok_or_else(|| {
-                            FedError::Storage(format!(
-                                "batch {batch_id} missing invalidation_raw_tx_bytes"
-                            ))
-                        })?;
-                    Self::verify_l1_tx_matches_template(
-                        inv_info,
-                        invalidation_txid,
-                        inv_template,
-                        "RefundMeltBatch",
-                    )?;
+                // sweep IS confirmed with >= standard_confirmations and exact inputs/outputs
+                // on BOTH live rounds and catch-up replay!
+                let Some(ActionOffLockContext::RefundMeltBatch {
+                    chain_info,
+                    orig_tx_info,
+                    inv_tx_info,
+                    ds_txids,
+                }) = off_lock_ctx
+                else {
+                    return Err(FedError::Storage(
+                        "missing off-lock L1 verification context for RefundMeltBatch".into(),
+                    ));
+                };
+                if orig_tx_info
+                    .as_ref()
+                    .is_some_and(|i| i.status == "confirmed" || i.confirmations > 0)
+                {
+                    return Err(FedError::PolicyViolation(format!(
+                        "RefundMeltBatch rejected: original melt batch tx {} is confirmed on local L1 node",
+                        hex::encode(batch.l1_txid)
+                    )));
                 }
+                let inv_info = inv_tx_info.as_ref().ok_or_else(|| {
+                    FedError::PolicyViolation(format!(
+                        "RefundMeltBatch invalidation tx {} not found on local L1 node",
+                        hex::encode(invalidation_txid)
+                    ))
+                })?;
+                if inv_info.status != "confirmed" || inv_info.confirmations < std_confs {
+                    return Err(FedError::PolicyViolation(format!(
+                        "RefundMeltBatch invalidation tx {} not confirmed at >= {std_confs} confs on local L1 node (status={}, confs={})",
+                        hex::encode(invalidation_txid),
+                        inv_info.status,
+                        inv_info.confirmations
+                    )));
+                }
+                if inv_info.confirmations > chain_info.height.saturating_add(1)
+                    || inv_info.double_spend_detected
+                    || ds_txids.contains(&inv_info.txid)
+                {
+                    return Err(FedError::PolicyViolation(format!(
+                        "RefundMeltBatch invalidation tx {} failed local L1 sanity/double-spend check",
+                        hex::encode(invalidation_txid)
+                    )));
+                }
+                let inv_template = batch.invalidation_raw_tx_bytes.as_ref().ok_or_else(|| {
+                    FedError::Storage(format!(
+                        "batch {batch_id} missing invalidation_raw_tx_bytes"
+                    ))
+                })?;
+                Self::verify_l1_tx_matches_template(
+                    inv_info,
+                    invalidation_txid,
+                    inv_template,
+                    "RefundMeltBatch",
+                )?;
                 Ok(empty)
             }
             BftAction::AdvanceClock {
@@ -2448,27 +2451,26 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
                         "AdvanceClock epoch_timestamp {epoch_timestamp} != deterministic median {expected_ts}"
                     )));
                 }
-                // H-05: Prevent unbounded consensus clock ratcheting beyond local wall clock!
-                if !is_replay {
-                    if *epoch_timestamp == 0
-                        || (state.epoch_timestamp > 0 && *epoch_timestamp <= state.epoch_timestamp)
-                    {
-                        return Err(FedError::InvalidRequest(format!(
-                            "AdvanceClock epoch_timestamp {epoch_timestamp} must strictly advance past {}",
-                            state.epoch_timestamp
-                        )));
-                    }
-                    let wall_now = SystemTime::now()
-                        .duration_since(UNIX_EPOCH)
-                        .map(|d| d.as_secs())
-                        .unwrap_or(0);
-                    let max_allowed = wall_now.saturating_add(self.config.max_clock_step_secs);
-                    if wall_now > 0 && *epoch_timestamp > max_allowed {
-                        return Err(FedError::PolicyViolation(format!(
-                            "AdvanceClock epoch_timestamp {epoch_timestamp} exceeds local wall clock ({wall_now}) + max_clock_step_secs ({}s)",
-                            self.config.max_clock_step_secs
-                        )));
-                    }
+                // H-05: Prevent unbounded consensus clock ratcheting beyond local wall clock on
+                // BOTH live proposals and historical catch-up replay!
+                if *epoch_timestamp == 0
+                    || (state.epoch_timestamp > 0 && *epoch_timestamp <= state.epoch_timestamp)
+                {
+                    return Err(FedError::InvalidRequest(format!(
+                        "AdvanceClock epoch_timestamp {epoch_timestamp} must strictly advance past {}",
+                        state.epoch_timestamp
+                    )));
+                }
+                let wall_now = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0);
+                let max_allowed = wall_now.saturating_add(self.config.max_clock_step_secs);
+                if wall_now > 0 && *epoch_timestamp > max_allowed {
+                    return Err(FedError::PolicyViolation(format!(
+                        "AdvanceClock epoch_timestamp {epoch_timestamp} exceeds local wall clock ({wall_now}) + max_clock_step_secs ({}s)",
+                        self.config.max_clock_step_secs
+                    )));
                 }
                 Ok(empty)
             }
@@ -2763,23 +2765,21 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
             self.validate_anti_zombie_structure(guard, &batch, proposal_ts, &input_ops, outputs)?;
         self.verify_tx_obs_quorum(&batch.l1_txid, unconfirmed_observations, None)?;
         // C-02: Verify on THIS guardian's local L1 node that the original melt batch tx is NOT
-        // already confirmed before proposing an anti-zombie invalidation sweep.
-        if !is_replay {
-            let Some(ActionOffLockContext::ProposeAntiZombieSweep { orig_tx_info }) = off_lock_ctx
-            else {
-                return Err(FedError::Storage(
-                    "missing off-lock L1 verification context for ProposeAntiZombieSweep".into(),
-                ));
-            };
-            if orig_tx_info
-                .as_ref()
-                .is_some_and(|i| i.status == "confirmed" || i.confirmations > 0)
-            {
-                return Err(FedError::PolicyViolation(format!(
-                    "ProposeAntiZombieSweep rejected: original melt batch tx {} is already confirmed on local L1 node",
-                    hex::encode(batch.l1_txid)
-                )));
-            }
+        // already confirmed before proposing or replaying an anti-zombie invalidation sweep.
+        let Some(ActionOffLockContext::ProposeAntiZombieSweep { orig_tx_info }) = off_lock_ctx
+        else {
+            return Err(FedError::Storage(
+                "missing off-lock L1 verification context for ProposeAntiZombieSweep".into(),
+            ));
+        };
+        if orig_tx_info
+            .as_ref()
+            .is_some_and(|i| i.status == "confirmed" || i.confirmations > 0)
+        {
+            return Err(FedError::PolicyViolation(format!(
+                "ProposeAntiZombieSweep rejected: original melt batch tx {} is already confirmed on local L1 node",
+                hex::encode(batch.l1_txid)
+            )));
         }
 
         if !inputs.iter().any(|i| i == first_batch_inp) {
