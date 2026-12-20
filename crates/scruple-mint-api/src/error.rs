@@ -3,8 +3,9 @@
 
 use axum::extract::rejection::JsonRejection;
 use axum::extract::{FromRequest, FromRequestParts, Path, Request};
+use axum::http::header::RETRY_AFTER;
 use axum::http::request::Parts;
-use axum::http::StatusCode;
+use axum::http::{HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use serde::de::DeserializeOwned;
@@ -54,6 +55,7 @@ pub struct ApiError {
     pub status: StatusCode,
     pub code: u32,
     pub detail: String,
+    pub retry_after: Option<u64>,
 }
 
 impl ApiError {
@@ -62,7 +64,13 @@ impl ApiError {
             status,
             code,
             detail: detail.into(),
+            retry_after: None,
         }
+    }
+
+    pub fn with_retry_after(mut self, secs: u64) -> Self {
+        self.retry_after = Some(secs.max(1));
+        self
     }
 
     pub fn unauthorized(detail: impl Into<String>) -> Self {
@@ -155,6 +163,11 @@ impl From<FedError> for ApiError {
                 codes::CIRCUIT_BREAKER_TRIPPED,
                 detail,
             ),
+            FedError::PolicyViolation(ref msg)
+                if msg.contains("active unpaid") && msg.contains("cap reached") =>
+            {
+                Self::rate_limited(detail).with_retry_after(60)
+            }
             FedError::PolicyViolation(_) => Self::new(
                 StatusCode::SERVICE_UNAVAILABLE,
                 codes::SERVICE_UNAVAILABLE,
@@ -171,7 +184,12 @@ impl IntoResponse for ApiError {
             code: self.code,
             detail: self.detail,
         };
-        (self.status, Json(body)).into_response()
+        let mut resp = (self.status, Json(body)).into_response();
+        if let Some(secs) = self.retry_after {
+            resp.headers_mut()
+                .insert(RETRY_AFTER, HeaderValue::from(secs));
+        }
+        resp
     }
 }
 

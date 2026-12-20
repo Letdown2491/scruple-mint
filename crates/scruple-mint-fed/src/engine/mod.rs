@@ -65,6 +65,11 @@ pub const DEFAULT_MAX_ACTIVE_UNPAID_MINT_QUOTES: usize = 128;
 /// Default maximum number of concurrent active unpaid melt quotes (anti-DoS table/epoch cap).
 pub const DEFAULT_MAX_ACTIVE_UNPAID_MELT_QUOTES: usize = 256;
 
+/// Maximum concurrent active unpaid melt quotes targeting the same recipient L1 address (M-02).
+/// Prevents a single attacker address from exhausting the global unpaid melt quote cap even across
+/// many source IPs/proxies.
+pub const DEFAULT_MAX_ACTIVE_UNPAID_MELT_QUOTES_PER_ADDR: usize = 16;
+
 /// Default maximum number of signed `DepositObservation`s returned per poll (bounds CPU + payload).
 pub const DEFAULT_MAX_DEPOSIT_OBS_PER_POLL: usize = 32;
 
@@ -584,6 +589,22 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
     /// Check whether a `GovernanceCert` digest has already been committed (#9).
     pub fn is_gov_cert_used(&self, cert_digest: &Hash32) -> FedResult<bool> {
         self.storage.is_gov_cert_used(cert_digest)
+    }
+
+    /// Return whether any currently indexed unpaid quote has `expiry_unix < wall_now` while the
+    /// BFT consensus clock is still `<= expiry_unix` (allows the gateway to nudge `AdvanceClock`
+    /// before rejecting a quote creation for cap saturation, M-02).
+    pub fn has_wall_expired_unpaid_quotes(&self, is_mint: bool, wall_now: u64) -> FedResult<bool> {
+        let state = self.load_state()?;
+        if wall_now <= state.epoch_timestamp {
+            return Ok(false);
+        }
+        let earliest = if is_mint {
+            self.storage.earliest_unpaid_deposit_expiry()?
+        } else {
+            self.storage.earliest_unpaid_melt_expiry()?
+        };
+        Ok(earliest.is_some_and(|exp| exp < wall_now))
     }
 
     /// Return whether fast confirmations are currently paused due to a detected L1 reorg/double-spend (H3).

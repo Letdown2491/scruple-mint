@@ -311,6 +311,14 @@ enum Commands {
         /// `cf-connecting-ip` behind Cloudflare Tunnel or `x-real-ip` behind Nginx/Caddy).
         #[arg(long)]
         client_ip_header: Option<String>,
+        /// Optional header name carrying a shared secret injected by a trusted reverse proxy
+        /// (defaults to `x-scruple-proxy-secret` when `--proxy-secret-file` or `SCRUPLE_PROXY_SECRET` is set).
+        #[arg(long)]
+        proxy_secret_header: Option<String>,
+        /// Optional mode-0600 file containing the shared proxy secret required before trusting
+        /// forwarded client IP headers (alternatively set `SCRUPLE_PROXY_SECRET` env var).
+        #[arg(long)]
+        proxy_secret_file: Option<PathBuf>,
         /// Automatically initialize a fresh data-dir if federation.json does not yet exist.
         #[arg(long, default_value_t = false)]
         auto_init: bool,
@@ -1152,6 +1160,8 @@ async fn run(cli: Cli) -> Result<(), String> {
             trusted_proxy_hops,
             trusted_proxy_ips,
             client_ip_header,
+            proxy_secret_header,
+            proxy_secret_file,
             auto_init,
             explorer_url,
             peer_bind,
@@ -1208,11 +1218,52 @@ async fn run(cli: Cli) -> Result<(), String> {
                 .iter()
                 .map(|s| IpCidr::parse(s))
                 .collect::<Result<Vec<_>, _>>()?;
+            let trusted_proxy_secret = if let Some(path) = proxy_secret_file {
+                let raw = fs::read_to_string(path).map_err(|e| {
+                    format!("failed to read --proxy-secret-file {}: {e}", path.display())
+                })?;
+                let trimmed = raw.trim().to_string();
+                if trimmed.is_empty() {
+                    return Err(format!("--proxy-secret-file {} is empty", path.display()));
+                }
+                Some(trimmed)
+            } else {
+                std::env::var("SCRUPLE_PROXY_SECRET")
+                    .ok()
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+            };
+            let normalized_proxy_secret_header = proxy_secret_header
+                .as_ref()
+                .map(|h| h.trim().to_ascii_lowercase())
+                .filter(|h| !h.is_empty());
+            if (trusted_proxy_secret.is_some() || normalized_proxy_secret_header.is_some())
+                && !*trust_forwarded_for
+            {
+                return Err(
+                    "--proxy-secret-file / --proxy-secret-header requires --trust-forwarded-for"
+                        .into(),
+                );
+            }
+            if *trust_forwarded_for
+                && normalized_client_ip_header.is_none()
+                && trusted_proxy_secret.is_none()
+                && trusted_proxy_cidrs
+                    .iter()
+                    .any(|c| c.contains(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)))
+            {
+                eprintln!(
+                    "[scruple-mint] warning: --trust-forwarded-for trusts loopback X-Forwarded-For without --client-ip-header or --proxy-secret-file; ensure no untrusted local forwarder can reach --bind {} (M-01)",
+                    cli.bind
+                );
+            }
             let api_cfg = ApiConfig {
                 trust_forwarded_for: *trust_forwarded_for,
                 trusted_proxy_hops: (*trusted_proxy_hops).max(1),
                 trusted_proxy_cidrs,
                 client_ip_header: normalized_client_ip_header,
+                trusted_proxy_secret_header: normalized_proxy_secret_header,
+                trusted_proxy_secret,
                 explorer_base_url: explorer_url.clone(),
                 ..ApiConfig::default()
             };

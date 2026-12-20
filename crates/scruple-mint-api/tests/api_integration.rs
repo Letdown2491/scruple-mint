@@ -1816,3 +1816,156 @@ async fn ghsa_95wp_http_mint_requires_valid_owner_signature() {
 
     let _ = srv.shutdown_tx.send(true);
 }
+
+#[tokio::test]
+async fn pentest_r4_m01_m02_proxy_secret_ipv6_canonicalization_and_melt_quote_429() {
+    // --- M-01: Loopback trusted proxy with shared secret + IPv4-mapped IPv6 canonicalization ---
+    let srv_m01 = spawn_test_server(ApiConfig {
+        rate_limit: RateLimitConfig {
+            read: BucketPolicy {
+                burst: 2.0,
+                refill_per_sec: 0.001,
+            },
+            ..RateLimitConfig::permissive()
+        },
+        trust_forwarded_for: true,
+        trusted_proxy_cidrs: IpCidr::loopback_defaults(),
+        trusted_proxy_secret_header: Some("x-scruple-proxy-secret".into()),
+        trusted_proxy_secret: Some("super-secret-proxy-token".into()),
+        ..ApiConfig::default()
+    })
+    .await;
+    let client = reqwest::Client::new();
+
+    // 1. Without proxy secret, rotating X-Forwarded-For MUST be ignored (all hit loopback bucket -> 429 on 3rd).
+    for ip in ["198.51.100.1", "198.51.100.2"] {
+        let r = client
+            .get(format!("{}/v1/info", srv_m01.base_url))
+            .header("x-forwarded-for", ip)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 200);
+    }
+    let r_spoof = client
+        .get(format!("{}/v1/info", srv_m01.base_url))
+        .header("x-forwarded-for", "198.51.100.3")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        r_spoof.status(),
+        429,
+        "M-01: spoofed XFF without proxy secret must fall back to loopback peer IP"
+    );
+
+    // 2. Wrong proxy secret is also ignored.
+    let r_wrong_secret = client
+        .get(format!("{}/v1/info", srv_m01.base_url))
+        .header("x-forwarded-for", "198.51.100.4")
+        .header("x-scruple-proxy-secret", "wrong-secret")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        r_wrong_secret.status(),
+        429,
+        "M-01: wrong proxy secret must not unlock XFF trust"
+    );
+
+    // 3. Valid proxy secret unlocks XFF, AND `::ffff:198.51.100.20` shares the same bucket as `198.51.100.20`!
+    let r_v4_1 = client
+        .get(format!("{}/v1/info", srv_m01.base_url))
+        .header("x-forwarded-for", "198.51.100.20")
+        .header("x-scruple-proxy-secret", "super-secret-proxy-token")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_v4_1.status(), 200);
+    let r_v6_2 = client
+        .get(format!("{}/v1/info", srv_m01.base_url))
+        .header("x-forwarded-for", "::ffff:198.51.100.20")
+        .header("x-scruple-proxy-secret", "super-secret-proxy-token")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_v6_2.status(), 200);
+    let r_v6_3 = client
+        .get(format!("{}/v1/info", srv_m01.base_url))
+        .header("x-forwarded-for", "::ffff:198.51.100.20")
+        .header("x-scruple-proxy-secret", "super-secret-proxy-token")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        r_v6_3.status(),
+        429,
+        "M-01: IPv4-mapped IPv6 ::ffff:x.y.z.w must canonicalize to IPv4 x.y.z.w"
+    );
+    let _ = srv_m01.shutdown_tx.send(true);
+
+    // --- M-02: Unpaid melt quote cap returns HTTP 429 + Retry-After, isolated per recipient address ---
+    let srv_m02 = spawn_test_server(ApiConfig {
+        rate_limit: RateLimitConfig {
+            max_active_unpaid_melt_quotes_per_ip: 100, // allow hitting engine per-address cap (16)
+            ..RateLimitConfig::permissive()
+        },
+        ..ApiConfig::default()
+    })
+    .await;
+    let addr_a = format_address_bech32m(Network::Devnet, ADDR_VERSION_SQISIGN_L1, &[0xA1u8; 32]);
+    let addr_b = format_address_bech32m(Network::Devnet, ADDR_VERSION_SQISIGN_L1, &[0xB2u8; 32]);
+    for _ in 0..16 {
+        let r = client
+            .post(format!("{}/v1/melt/quote/xsl", srv_m02.base_url))
+            .json(&MeltQuoteRequest {
+                address: addr_a.clone(),
+                amount_grains: 50_000,
+                speed: MeltSpeed::Batched,
+            })
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 200);
+    }
+    let r_17 = client
+        .post(format!("{}/v1/melt/quote/xsl", srv_m02.base_url))
+        .json(&MeltQuoteRequest {
+            address: addr_a,
+            amount_grains: 50_000,
+            speed: MeltSpeed::Batched,
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        r_17.status(),
+        429,
+        "M-02: unpaid melt quote cap saturation MUST return HTTP 429 (not 503)"
+    );
+    assert!(
+        r_17.headers().contains_key(reqwest::header::RETRY_AFTER),
+        "M-02: 429 unpaid quote cap response must include Retry-After header"
+    );
+    let err_17: ErrorBody = r_17.json().await.unwrap();
+    assert_eq!(err_17.code, error_codes::RATE_LIMITED);
+
+    // Different recipient address still gets 200 OK!
+    let r_other = client
+        .post(format!("{}/v1/melt/quote/xsl", srv_m02.base_url))
+        .json(&MeltQuoteRequest {
+            address: addr_b,
+            amount_grains: 50_000,
+            speed: MeltSpeed::Batched,
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        r_other.status(),
+        200,
+        "M-02: exhausting one recipient address must not block other users"
+    );
+
+    let _ = srv_m02.shutdown_tx.send(true);
+}

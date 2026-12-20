@@ -4,7 +4,7 @@
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::{Arc, RwLock};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use axum::body::Bytes;
 use axum::extract::{ConnectInfo, DefaultBodyLimit, FromRequestParts, State};
@@ -154,6 +154,13 @@ pub struct ApiConfig {
     /// Optional single-value proxy-overwritten header (e.g. `"cf-connecting-ip"` or `"x-real-ip"`).
     /// When set alongside `trust_forwarded_for`, this header is used instead of `X-Forwarded-For`.
     pub client_ip_header: Option<String>,
+    /// Optional header name carrying a shared proxy secret (`M-01`) required before trusting
+    /// forwarded client IP headers from `trusted_proxy_cidrs` (defaults to `"x-scruple-proxy-secret"`).
+    pub trusted_proxy_secret_header: Option<String>,
+    /// Optional shared secret value that trusted reverse proxies must present in
+    /// `trusted_proxy_secret_header` before `X-Forwarded-For` / `client_ip_header` are honored.
+    /// Prevents untrusted local loopback forwarders from spoofing client IPs (`M-01`).
+    pub trusted_proxy_secret: Option<String>,
     /// Base URL of the Scruple block explorer linked from the mint home page.
     pub explorer_base_url: String,
     /// TTL for the revision-aware in-memory cache protecting `GET /`, `GET /v1/info`, and
@@ -172,6 +179,8 @@ impl Default for ApiConfig {
             trusted_proxy_hops: 1,
             trusted_proxy_cidrs: IpCidr::loopback_defaults(),
             client_ip_header: None,
+            trusted_proxy_secret_header: None,
+            trusted_proxy_secret: None,
             explorer_base_url: DEFAULT_EXPLORER_BASE_URL.to_string(),
             read_cache_ttl: Duration::from_secs(DEFAULT_READ_CACHE_TTL_SECS),
         }
@@ -301,6 +310,8 @@ pub struct ApiState<R: ScrupleL1Rpc, V: StarkVerifier> {
     /// Pre-parsed client IP header mode derived once from `config.client_ip_header` to avoid
     /// per-request lowercase `String` allocation on every rate-limited HTTP call.
     client_ip_header_mode: ClientIpHeaderMode,
+    /// Pre-parsed proxy shared-secret header name when `config.trusted_proxy_secret` is set.
+    proxy_secret_header: Option<HeaderName>,
 }
 
 impl<R: ScrupleL1Rpc, V: StarkVerifier> Clone for ApiState<R, V> {
@@ -313,6 +324,7 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> Clone for ApiState<R, V> {
             read_cache: Arc::clone(&self.read_cache),
             config: self.config.clone(),
             client_ip_header_mode: self.client_ip_header_mode.clone(),
+            proxy_secret_header: self.proxy_secret_header.clone(),
         }
     }
 }
@@ -337,6 +349,13 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> ApiState<R, V> {
                 ClientIpHeaderMode::Custom(HeaderName::from_bytes(normalized.as_bytes()).ok())
             }
         };
+        let proxy_secret_header = config.trusted_proxy_secret.as_ref().and_then(|_| {
+            let raw = config
+                .trusted_proxy_secret_header
+                .as_deref()
+                .unwrap_or("x-scruple-proxy-secret");
+            HeaderName::from_bytes(raw.trim().to_ascii_lowercase().as_bytes()).ok()
+        });
         Self {
             engine,
             bft_driver: None,
@@ -345,6 +364,7 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> ApiState<R, V> {
             read_cache: Arc::new(ReadCache::new()),
             config,
             client_ip_header_mode,
+            proxy_secret_header,
         }
     }
 
@@ -463,16 +483,54 @@ impl<S: Send + Sync> FromRequestParts<S> for MaybePeerAddr {
     }
 }
 
+fn constant_time_eq_bytes(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+fn proxy_secret_valid(
+    headers: &HeaderMap,
+    config: &ApiConfig,
+    proxy_secret_header: Option<&HeaderName>,
+) -> bool {
+    let Some(expected) = config.trusted_proxy_secret.as_deref() else {
+        return true;
+    };
+    let Some(hdr_name) = proxy_secret_header else {
+        return false;
+    };
+    let mut values = headers.get_all(hdr_name).iter();
+    let Some(first) = values.next() else {
+        return false;
+    };
+    // Reject duplicate proxy-secret headers so an attacker cannot smuggle a second header.
+    if values.next().is_some() {
+        return false;
+    }
+    first
+        .to_str()
+        .ok()
+        .is_some_and(|s| constant_time_eq_bytes(s.trim().as_bytes(), expected.as_bytes()))
+}
+
 fn extract_client_ip(
     peer_addr: MaybePeerAddr,
     headers: &HeaderMap,
     config: &ApiConfig,
     client_ip_header_mode: &ClientIpHeaderMode,
+    proxy_secret_header: Option<&HeaderName>,
 ) -> IpAddr {
     let direct_ip = peer_addr
         .0
         .map(|s| s.ip())
-        .unwrap_or(IpAddr::V4(Ipv4Addr::LOCALHOST));
+        .unwrap_or(IpAddr::V4(Ipv4Addr::LOCALHOST))
+        .to_canonical();
     if !config.trust_forwarded_for {
         return direct_ip;
     }
@@ -484,6 +542,11 @@ fn extract_client_ip(
     {
         return direct_ip;
     }
+    // M-01: When a shared proxy secret is configured, require an exact constant-time match
+    // before honoring any forwarded client IP header (blocks loopback forwarder XFF spoofing).
+    if !proxy_secret_valid(headers, config, proxy_secret_header) {
+        return direct_ip;
+    }
     match client_ip_header_mode {
         ClientIpHeaderMode::Custom(Some(hdr_name)) => {
             return headers
@@ -492,6 +555,7 @@ fn extract_client_ip(
                 .filter_map(|v| v.to_str().ok())
                 .rev()
                 .find_map(|s| s.trim().parse::<IpAddr>().ok())
+                .map(|ip| ip.to_canonical())
                 .unwrap_or(direct_ip);
         }
         ClientIpHeaderMode::Custom(None) => return direct_ip,
@@ -510,7 +574,7 @@ fn extract_client_ip(
     if parts.len() >= hops {
         let idx = parts.len() - hops;
         if let Ok(ip) = parts[idx].parse::<IpAddr>() {
-            return ip;
+            return ip.to_canonical();
         }
     }
     direct_ip
@@ -527,6 +591,7 @@ fn enforce_rate_limit<R: ScrupleL1Rpc, V: StarkVerifier>(
         headers,
         &state.config,
         &state.client_ip_header_mode,
+        state.proxy_secret_header.as_ref(),
     );
     state
         .rate_limiter
@@ -535,6 +600,7 @@ fn enforce_rate_limit<R: ScrupleL1Rpc, V: StarkVerifier>(
             ApiError::rate_limited(format!(
                 "rate limit exceeded for {ip}; retry after {retry_secs}s"
             ))
+            .with_retry_after(retry_secs)
         })?;
     Ok(ip)
 }
@@ -656,7 +722,14 @@ where
     let eng_chk = Arc::clone(&state.engine);
     let rl_chk = Arc::clone(&state.rate_limiter);
     let res = spawn_blocking_join(move || {
-        let now_ts = eng_chk.info().map(|i| i.epoch_timestamp).unwrap_or(0);
+        let consensus_ts = eng_chk.info().map(|i| i.epoch_timestamp).unwrap_or(0);
+        let wall_now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        // M-02: Prune quotes already expired by either consensus clock OR real wall clock so a
+        // lagging consensus clock cannot strand per-IP unpaid quote slots.
+        let now_ts = consensus_ts.max(wall_now);
         if is_mint {
             rl_chk.reserve_mint_quote_slot(client_ip, |qid| match eng_chk.get_mint_quote(qid) {
                 Ok(q) => {
@@ -686,6 +759,7 @@ where
         ApiError::rate_limited(format!(
             "per-IP active unpaid {kind} quote limit reached ({cap}/{cap}) for {client_ip}; {verb} or wait for existing quotes to expire"
         ))
+        .with_retry_after(60)
     })
 }
 

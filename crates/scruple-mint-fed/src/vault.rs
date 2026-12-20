@@ -804,15 +804,14 @@ impl IsolatedHotSigner {
         (hourly, daily)
     }
 
-    /// Read-only policy & conservation check for distributed BFT melt proposals (`ProposeMeltBatch`)
-    /// and single-guardian partial signing (`sign_local_melt_batch`).
+    /// Deterministic read-only policy checks for `ProposeMeltBatch` that depend ONLY on
+    /// BFT-replicated state (circuit breaker, batch size, locked nullifiers, bind_digest, dust
+    /// floor, and rolling hourly/daily outflow limits — NEVER live L1 UTXO balances).
     ///
-    /// When `include_pending_payout` is `true`, verifies `rolling + total_payout <= limit`.
-    /// When `false` (already recorded at BFT commit), verifies `rolling <= limit`.
-    pub fn check_melt_batch_policy(
+    /// Safe and mandatory to enforce on BOTH live proposals and historical catch-up replay (`H-04`).
+    pub fn check_melt_batch_deterministic_policy(
         &self,
         now_unix: u64,
-        conservation: ConservationInputs,
         approved_melts: &[ApprovedMeltPayout],
         include_pending_payout: bool,
     ) -> FedResult<u64> {
@@ -826,14 +825,6 @@ impl IsolatedHotSigner {
             return Err(FedError::InvalidRequest(format!(
                 "melt batch size {} exceeds MAX_MELTS_PER_BATCH ({MAX_MELTS_PER_BATCH})",
                 approved_melts.len()
-            )));
-        }
-        if !conservation.is_solvent() {
-            return Err(FedError::PolicyViolation(format!(
-                "global conservation invariant violated: deficit {} grains (vault={} < liabilities={})",
-                conservation.deficit_grains(),
-                conservation.total_confirmed_vault_grains(),
-                conservation.outstanding_liabilities_grains()
             )));
         }
         let mut total_payout = 0u64;
@@ -879,6 +870,41 @@ impl IsolatedHotSigner {
             )));
         }
         Ok(total_payout)
+    }
+
+    /// Read-only policy & conservation check for distributed BFT melt proposals (`ProposeMeltBatch`)
+    /// and single-guardian partial signing (`sign_local_melt_batch`).
+    ///
+    /// When `include_pending_payout` is `true`, verifies `rolling + total_payout <= limit`.
+    /// When `false` (already recorded at BFT commit), verifies `rolling <= limit`.
+    pub fn check_melt_batch_policy(
+        &self,
+        now_unix: u64,
+        conservation: ConservationInputs,
+        approved_melts: &[ApprovedMeltPayout],
+        include_pending_payout: bool,
+    ) -> FedResult<u64> {
+        if let Some(reason) = &self.circuit_breaker_reason {
+            return Err(FedError::CircuitBreakerTripped(reason.clone()));
+        }
+        if approved_melts.is_empty() {
+            return Err(FedError::InvalidRequest("empty melt batch".into()));
+        }
+        if approved_melts.len() > MAX_MELTS_PER_BATCH {
+            return Err(FedError::InvalidRequest(format!(
+                "melt batch size {} exceeds MAX_MELTS_PER_BATCH ({MAX_MELTS_PER_BATCH})",
+                approved_melts.len()
+            )));
+        }
+        if !conservation.is_solvent() {
+            return Err(FedError::PolicyViolation(format!(
+                "global conservation invariant violated: deficit {} grains (vault={} < liabilities={})",
+                conservation.deficit_grains(),
+                conservation.total_confirmed_vault_grains(),
+                conservation.outstanding_liabilities_grains()
+            )));
+        }
+        self.check_melt_batch_deterministic_policy(now_unix, approved_melts, include_pending_payout)
     }
 
     /// Deterministically prune and record a BFT-committed melt batch outflow in the rolling window.
