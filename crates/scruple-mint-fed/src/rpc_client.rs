@@ -916,7 +916,43 @@ impl MockScrupleL1Rpc {
     }
 
     /// Inject a confirmed funding/deposit transaction paying `outputs` and return `(txid, height)`.
+    ///
+    /// Uses a non-coinbase dummy input (matching `inject_mempool_deposit`) so `get_tx().is_coinbase`
+    /// agrees with `insert_tx_utxos(..., is_coinbase = false)`.
     pub fn credit_confirmed_outputs(&self, outputs: Vec<Output>) -> (Hash32, u64) {
+        let mut st = self.state.lock().unwrap();
+        let h = st.height() + 1;
+        let mut sorted = outputs;
+        sorted.sort();
+        let fake_input = OutPoint {
+            height: 0,
+            tx_index: 888_888,
+            out_index: h as u32,
+        };
+        let tx = Transaction {
+            coinbase_height: None,
+            inputs: vec![fake_input],
+            outputs: sorted,
+            auth: Vec::new(),
+        };
+        let txid = tx.txid();
+        MockChainState::insert_tx_utxos(&mut st.utxos, h, 0, &tx, txid, false);
+        st.push_mock_block(
+            vec![MockConfirmedTx {
+                tx,
+                tx_index: 0,
+                fee: 0,
+                spent_utxos: Vec::new(),
+            }],
+            false,
+        );
+        (txid, h)
+    }
+
+    /// Inject a confirmed coinbase transaction paying `outputs` and return `(txid, height)`.
+    ///
+    /// Used in tests verifying coinbase maturity enforcement (`is_coinbase = true`).
+    pub fn credit_coinbase_outputs(&self, outputs: Vec<Output>) -> (Hash32, u64) {
         let mut st = self.state.lock().unwrap();
         let h = st.height() + 1;
         let mut sorted = outputs;
@@ -928,7 +964,7 @@ impl MockScrupleL1Rpc {
             auth: Vec::new(),
         };
         let txid = tx.txid();
-        MockChainState::insert_tx_utxos(&mut st.utxos, h, 0, &tx, txid, false);
+        MockChainState::insert_tx_utxos(&mut st.utxos, h, 0, &tx, txid, true);
         st.push_mock_block(
             vec![MockConfirmedTx {
                 tx,

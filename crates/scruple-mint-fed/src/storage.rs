@@ -1826,6 +1826,66 @@ impl FedStorage {
         self.count_expiry_index_from(UNPAID_MELT_EXPIRY_TABLE, now_unix)
     }
 
+    /// Count active unpaid melt quotes targeting a specific recipient `addr_hash` (M-02).
+    /// Scans ONLY the active `UNPAID_MELT_EXPIRY_TABLE` range (`>= now_unix`), bounded by
+    /// `max_active_unpaid_melt_quotes`.
+    pub fn count_active_unpaid_melts_for_addr(
+        &self,
+        now_unix: u64,
+        addr_hash: &Hash32,
+    ) -> FedResult<usize> {
+        #[derive(Deserialize)]
+        struct MeltAddrProbe {
+            state: MeltState,
+            expiry_unix: u64,
+            recipient_addr_hash: Hash32,
+        }
+        let rtx = self.db.begin_read().db_err()?;
+        let melts = rtx.open_table(MELTS_TABLE).db_err()?;
+        let idx = rtx.open_table(UNPAID_MELT_EXPIRY_TABLE).db_err()?;
+        let mut count = 0usize;
+        for item in idx.range((now_unix, "")..).db_err()? {
+            let (key, _) = item.db_err()?;
+            let (_, quote_id) = key.value();
+            let Some(raw) = melts.get(quote_id).db_err()? else {
+                continue;
+            };
+            let probe: MeltAddrProbe = decode_json(raw.value(), "melt quote")?;
+            if probe.state == MeltState::Unpaid
+                && probe.expiry_unix >= now_unix
+                && &probe.recipient_addr_hash == addr_hash
+            {
+                count += 1;
+            }
+        }
+        Ok(count)
+    }
+
+    /// Return the earliest `expiry_unix` among currently indexed unpaid melt quotes (if any),
+    /// enabling stale-clock wall-time expiry detection and accurate `Retry-After` hints (M-02).
+    pub fn earliest_unpaid_melt_expiry(&self) -> FedResult<Option<u64>> {
+        let rtx = self.db.begin_read().db_err()?;
+        let idx = rtx.open_table(UNPAID_MELT_EXPIRY_TABLE).db_err()?;
+        if let Some(item) = idx.iter().db_err()?.next() {
+            let (key, _) = item.db_err()?;
+            let (expiry_unix, _) = key.value();
+            return Ok(Some(expiry_unix));
+        }
+        Ok(None)
+    }
+
+    /// Return the earliest `expiry_unix` among currently indexed unpaid mint quotes (if any).
+    pub fn earliest_unpaid_deposit_expiry(&self) -> FedResult<Option<u64>> {
+        let rtx = self.db.begin_read().db_err()?;
+        let idx = rtx.open_table(UNPAID_DEPOSIT_EXPIRY_TABLE).db_err()?;
+        if let Some(item) = idx.iter().db_err()?.next() {
+            let (key, _) = item.db_err()?;
+            let (expiry_unix, _) = key.value();
+            return Ok(Some(expiry_unix));
+        }
+        Ok(None)
+    }
+
     fn deposit_outpoint_key(txid: &Hash32, out_index: u32) -> [u8; 36] {
         let mut key = [0u8; 36];
         key[..32].copy_from_slice(txid);

@@ -673,6 +673,18 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
                     self.config.max_active_unpaid_melt_quotes
                 )));
             }
+            let per_addr_cap = self
+                .config
+                .max_active_unpaid_melt_quotes
+                .min(super::DEFAULT_MAX_ACTIVE_UNPAID_MELT_QUOTES_PER_ADDR);
+            let active_for_addr = self
+                .storage
+                .count_active_unpaid_melts_for_addr(state.epoch_timestamp, &addr_hash)?;
+            if active_for_addr >= per_addr_cap {
+                return Err(FedError::PolicyViolation(format!(
+                    "active unpaid melt quote per-address cap reached ({active_for_addr}/{per_addr_cap})"
+                )));
+            }
         }
         let fee_reserve = self.melt_fee_reserve_for_speed(req.speed);
         Ok((addr_ver, addr_hash, fee_reserve))

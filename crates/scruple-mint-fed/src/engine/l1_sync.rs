@@ -73,6 +73,7 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
             &mut state,
             &synced_utxos,
             &ds_txids,
+            chain_info.coinbase_maturity,
             &mut report,
         )?;
 
@@ -207,6 +208,7 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
         state: &mut StoredFederationState,
         synced_utxos: &[VaultUtxoRecord],
         ds_txids: &BTreeSet<String>,
+        coinbase_maturity: u64,
         report: &mut L1SyncReport,
     ) -> FedResult<()> {
         let mut deposits = self.storage.list_all_deposits()?;
@@ -307,6 +309,7 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
                 history,
                 now,
                 state.fast_confirmations_paused,
+                coinbase_maturity,
                 &fed_txids,
                 ds_txids,
                 false,
@@ -997,6 +1000,7 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
             return Ok(Vec::new());
         }
 
+        let coinbase_maturity = self.rpc.info()?.coinbase_maturity;
         let ds_txids: BTreeSet<String> = self
             .rpc
             .dsproofs()?
@@ -1029,6 +1033,7 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
                     history,
                     now,
                     state.fast_confirmations_paused,
+                    coinbase_maturity,
                     &fed_txids,
                     &ds_txids,
                     true,
@@ -1231,6 +1236,7 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
         history: &[AddressHistoryEntry],
         now: u64,
         fast_confirmations_paused: bool,
+        coinbase_maturity: u64,
         fed_txids: &BTreeSet<Hash32>,
         ds_txids: &BTreeSet<String>,
         skip_ds_txids: bool,
@@ -1249,7 +1255,7 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
             q.required_confirmations
         };
 
-        let mut candidate_entries: Vec<(Hash32, u64, u64, bool, Vec<u32>)> = Vec::new();
+        let mut candidate_entries: Vec<(Hash32, u64, u64, bool, bool, Vec<u32>)> = Vec::new();
         let mut fast_candidate_sum: u64 = 0;
 
         for entry in history {
@@ -1287,10 +1293,22 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
             if received == 0 {
                 continue;
             }
-            if entry.confirmations >= base_needed {
+            let base_entry_needed = if entry.coinbase && coinbase_maturity > 0 {
+                base_needed.max(coinbase_maturity)
+            } else {
+                base_needed
+            };
+            if entry.confirmations >= base_entry_needed {
                 fast_candidate_sum = fast_candidate_sum.saturating_add(received);
             }
-            candidate_entries.push((txid, received, entry.confirmations, has_ds, out_indices));
+            candidate_entries.push((
+                txid,
+                received,
+                entry.confirmations,
+                entry.coinbase,
+                has_ds,
+                out_indices,
+            ));
         }
 
         // H3: Enforce standard_confirmations whenever the actual deposited amount exceeds
@@ -1309,8 +1327,13 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
         let mut best_pending_confirmed: Option<(Hash32, u64, u64)> = None;
         let mut best_mempool: Option<(Hash32, u64, bool)> = None;
 
-        for (txid, received, confs, has_ds, out_indices) in candidate_entries {
-            if confs >= needed {
+        for (txid, received, confs, is_coinbase, has_ds, out_indices) in candidate_entries {
+            let entry_needed = if is_coinbase && coinbase_maturity > 0 {
+                needed.max(coinbase_maturity)
+            } else {
+                needed
+            };
+            if confs >= entry_needed {
                 ready_amount = ready_amount.saturating_add(received);
                 ready_min_confs = Some(ready_min_confs.map(|c| c.min(confs)).unwrap_or(confs));
                 // Deterministic tie-breaker (confs desc, txid asc) so all guardians agree

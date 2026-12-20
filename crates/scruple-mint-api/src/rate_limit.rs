@@ -202,11 +202,12 @@ impl Drop for QuoteCapReservation {
     }
 }
 
-/// Thread-safe per-IP token-bucket rate limiter & active unpaid quote quota enforcer.
+/// Thread-safe per-IP & per-guardian token-bucket rate limiter & active unpaid quote quota enforcer.
 #[derive(Debug)]
 pub struct IpRateLimiter {
     config: RateLimitConfig,
     buckets: Mutex<HashMap<(IpAddr, RateLimitClass), TokenBucket>>,
+    guardian_buckets: Mutex<HashMap<(u8, RateLimitClass), TokenBucket>>,
     mint_quotes_by_ip: Mutex<HashMap<IpAddr, IpTrackedQuotes>>,
     melt_quotes_by_ip: Mutex<HashMap<IpAddr, IpTrackedQuotes>>,
 }
@@ -216,6 +217,7 @@ impl IpRateLimiter {
         Self {
             config,
             buckets: Mutex::new(HashMap::new()),
+            guardian_buckets: Mutex::new(HashMap::new()),
             mint_quotes_by_ip: Mutex::new(HashMap::new()),
             melt_quotes_by_ip: Mutex::new(HashMap::new()),
         }
@@ -303,6 +305,98 @@ impl IpRateLimiter {
             kind,
             active: true,
         }))
+    }
+
+    /// Check whether at least 1 token is currently available for `(guardian_id, class)` WITHOUT
+    /// consuming a token (per-guardian companion to `check_available`, C-03 / H-02).
+    pub fn check_available_guardian(
+        &self,
+        guardian_id: u8,
+        class: RateLimitClass,
+    ) -> Result<(), u64> {
+        self.check_available_guardian_at(guardian_id, class, Instant::now())
+    }
+
+    fn check_available_guardian_at(
+        &self,
+        guardian_id: u8,
+        class: RateLimitClass,
+        now: Instant,
+    ) -> Result<(), u64> {
+        let policy = self.config.policy_for(class);
+        if policy.burst <= 0.0 {
+            return Err(1);
+        }
+        let mut map = self.guardian_buckets.lock().unwrap();
+        let Some(entry) = map.get_mut(&(guardian_id, class)) else {
+            return Ok(());
+        };
+        let elapsed = now
+            .saturating_duration_since(entry.last_refill)
+            .as_secs_f64();
+        if elapsed > 0.0 {
+            entry.tokens = (entry.tokens + elapsed * policy.refill_per_sec).min(policy.burst);
+            entry.last_refill = now;
+        }
+        if entry.tokens >= 1.0 {
+            Ok(())
+        } else {
+            let deficit = 1.0 - entry.tokens;
+            let retry_secs = if policy.refill_per_sec > 0.0 {
+                (deficit / policy.refill_per_sec).ceil().max(1.0) as u64
+            } else {
+                60
+            };
+            Err(retry_secs)
+        }
+    }
+
+    /// Attempt to consume 1 token for `(guardian_id, class)` so a single guardian key flooding
+    /// from multiple source IPs cannot bypass per-IP peer rate limits (C-03 / H-02).
+    pub fn check_and_consume_guardian(
+        &self,
+        guardian_id: u8,
+        class: RateLimitClass,
+    ) -> Result<(), u64> {
+        self.check_and_consume_guardian_at(guardian_id, class, Instant::now())
+    }
+
+    fn check_and_consume_guardian_at(
+        &self,
+        guardian_id: u8,
+        class: RateLimitClass,
+        now: Instant,
+    ) -> Result<(), u64> {
+        let policy = self.config.policy_for(class);
+        if policy.burst <= 0.0 {
+            return Err(1);
+        }
+        let mut map = self.guardian_buckets.lock().unwrap();
+        let entry = map
+            .entry((guardian_id, class))
+            .or_insert_with(|| TokenBucket {
+                tokens: policy.burst,
+                last_refill: now,
+            });
+        let elapsed = now
+            .saturating_duration_since(entry.last_refill)
+            .as_secs_f64();
+        if elapsed > 0.0 {
+            entry.tokens = (entry.tokens + elapsed * policy.refill_per_sec).min(policy.burst);
+            entry.last_refill = now;
+        }
+        if entry.tokens >= 1.0 {
+            entry.tokens -= 1.0;
+            Ok(())
+        } else {
+            let deficit = 1.0 - entry.tokens;
+            let retry_secs = if policy.refill_per_sec > 0.0 {
+                (deficit / policy.refill_per_sec).ceil().max(1.0) as u64
+            } else {
+                60
+            };
+            Err(retry_secs)
+        }
     }
 
     /// Check whether at least 1 token is currently available for `(ip, class)` WITHOUT consuming a

@@ -174,7 +174,10 @@ where
 }
 
 fn map_auth_err(err: FedError) -> ApiError {
-    ApiError::unauthorized(err.to_string())
+    match err {
+        FedError::PolicyViolation(msg) => ApiError::rate_limited(msg),
+        other => ApiError::unauthorized(other.to_string()),
+    }
 }
 
 fn direct_peer_ip(req: &Request) -> IpAddr {
@@ -286,6 +289,11 @@ where
         .await
     {
         Ok(gid) => gid,
+        Err(FedError::PolicyViolation(msg)) => {
+            // Replay cache saturated with unexpired nonces: fail closed with 429 + Retry-After
+            // rather than evicting unexpired entries (H-02).
+            return rate_limited_response(5, &msg);
+        }
         Err(err) => {
             let _ = auth
                 .rate_limiter
@@ -293,6 +301,16 @@ where
             return map_auth_err(err).into_response();
         }
     };
+
+    // C-03 / H-02: Enforce per-guardian-ID request rate limiting ONLY AFTER ML-DSA-65
+    // authentication succeeds so unauthenticated callers cannot DoS honest guardians by spoofing
+    // `x-bft-guardian-id`, while a compromised signing key rotating source IPs remains bounded.
+    if let Err(retry) = auth
+        .rate_limiter
+        .check_and_consume_guardian(verified_gid, RateLimitClass::PeerRequest)
+    {
+        return rate_limited_response(retry, "per-guardian peer request rate limit exceeded");
+    }
 
     parts.extensions.insert(AuthenticatedPeer(verified_gid));
     let req = Request::from_parts(parts, Body::from(body_bytes));
@@ -355,12 +373,19 @@ where
 
 async fn handle_peer_prepare<R, V>(
     State(driver): State<Arc<DistributedBftDriver<R, V>>>,
+    Extension(auth_peer): Extension<AuthenticatedPeer>,
     ApiJson(proposal): ApiJson<BftProposal>,
 ) -> Result<Json<PrepareVote>, ApiError>
 where
     R: ScrupleL1Rpc + 'static,
     V: StarkVerifier + 'static,
 {
+    if proposal.proposer_id != auth_peer.0 {
+        return Err(ApiError::unauthorized(format!(
+            "prepare proposer_id {} does not match authenticated peer {}",
+            proposal.proposer_id, auth_peer.0
+        )));
+    }
     let proposal = Arc::new(proposal);
     verify_proposal_and_catchup(&driver, &proposal, "proposal federation_id mismatch").await?;
 
@@ -430,6 +455,7 @@ where
 
 async fn handle_peer_pre_commit<R, V>(
     State(driver): State<Arc<DistributedBftDriver<R, V>>>,
+    Extension(auth_peer): Extension<AuthenticatedPeer>,
     ApiJson(req): ApiJson<PreCommitRequest>,
 ) -> Result<Json<PreCommitVote>, ApiError>
 where
@@ -443,6 +469,12 @@ where
         req.prepare_qc.proposal_hash,
     )
     .await?;
+    if proposal.proposer_id != auth_peer.0 {
+        return Err(ApiError::unauthorized(format!(
+            "pre-commit proposal proposer_id {} does not match authenticated peer {}",
+            proposal.proposer_id, auth_peer.0
+        )));
+    }
     verify_proposal_and_catchup(
         &driver,
         &proposal,
@@ -460,6 +492,7 @@ where
 
 async fn handle_peer_commit<R, V>(
     State(driver): State<Arc<DistributedBftDriver<R, V>>>,
+    Extension(auth_peer): Extension<AuthenticatedPeer>,
     ApiJson(req): ApiJson<CommitRequest>,
 ) -> Result<Json<CommitVote>, ApiError>
 where
@@ -473,6 +506,12 @@ where
         req.prepare_qc.proposal_hash,
     )
     .await?;
+    if proposal.proposer_id != auth_peer.0 {
+        return Err(ApiError::unauthorized(format!(
+            "commit proposal proposer_id {} does not match authenticated peer {}",
+            proposal.proposer_id, auth_peer.0
+        )));
+    }
     verify_proposal_and_catchup(&driver, &proposal, "commit proposal federation_id mismatch")
         .await?;
 
@@ -516,12 +555,19 @@ where
 
 async fn handle_peer_view_change<R, V>(
     State(driver): State<Arc<DistributedBftDriver<R, V>>>,
+    Extension(auth_peer): Extension<AuthenticatedPeer>,
     ApiJson(msg): ApiJson<ViewChangeMsg>,
 ) -> Result<Json<ViewChangeResponse>, ApiError>
 where
     R: ScrupleL1Rpc + 'static,
     V: StarkVerifier + 'static,
 {
+    if msg.sender_id != auth_peer.0 {
+        return Err(ApiError::unauthorized(format!(
+            "view-change sender_id {} does not match authenticated peer {}",
+            msg.sender_id, auth_peer.0
+        )));
+    }
     let resp = driver.handle_incoming_view_change(msg).await?;
     Ok(Json(resp))
 }
@@ -709,9 +755,19 @@ where
         .unwrap_or(0);
     let requested_seq = q.epoch_seq;
     let (epoch_seq, guardian_id, timestamp_unix, sig) = spawn_blocking_api(move || {
+        let expected_next = engine.bft_replica_state()?.current_epoch_seq + 1;
+        // H-05: Refuse to pre-sign clock samples for arbitrary future or stale epochs.
+        // `epoch_seq == 0` is reserved for reachability probes (`probe_leader_reachable`) and
+        // can never match any valid BFT proposal (`epoch_seq >= 1`).
         let seq = match requested_seq {
-            Some(s) => s,
-            None => engine.bft_replica_state()?.current_epoch_seq + 1,
+            None => expected_next,
+            Some(0) => 0,
+            Some(s) if s == expected_next => s,
+            Some(s) => {
+                return Err(FedError::InvalidRequest(format!(
+                    "clock-sample epoch_seq {s} != expected next epoch {expected_next}"
+                )));
+            }
         };
         let (gid, ts, sig) = engine.sign_local_clock_sample_for_epoch(seq, now_unix)?;
         Ok((seq, gid, ts, sig))

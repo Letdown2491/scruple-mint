@@ -59,8 +59,13 @@ pub const HEADER_BFT_SIG: &str = "x-bft-sig";
 /// Maximum accepted clock skew / replay window for peer HTTP requests (`±60s`, C4).
 pub const PEER_REPLAY_WINDOW_SECS: u64 = 60;
 
-/// Maximum tracked replay nonces in memory (bounded against memory DoS).
+/// Maximum tracked unexpired replay nonces in memory (bounded against memory DoS; fails closed
+/// instead of evicting unexpired entries, H-02).
 const MAX_REPLAY_CACHE_ENTRIES: usize = 16_384;
+
+/// Maximum tracked unexpired replay nonces per sender guardian ID so one compromised or buggy
+/// guardian cannot saturate the global cache and starve honest peers (H-02).
+const MAX_REPLAY_CACHE_ENTRIES_PER_GUARDIAN: usize = 4_096;
 
 /// Maximum validated Phase-1 `BftProposal`s cached in memory per guardian so Phases 2 & 3
 /// (`PreCommit` and `Commit`) can omit re-transmitting the 60 KB STARK proof over the peer mesh.
@@ -409,14 +414,74 @@ where
     )
 }
 
-/// Bounded in-memory replay cache rejecting duplicate `(guardian_id, nonce)` pairs within
-/// `±PEER_REPLAY_WINDOW_SECS` (C4).
-#[derive(Debug, Default)]
+/// Bounded, fail-closed in-memory replay cache rejecting duplicate `(guardian_id, nonce)` pairs
+/// within `±PEER_REPLAY_WINDOW_SECS` (C4 + H-02).
+///
+/// Entries are indexed by `(timestamp_unix, guardian_id, nonce)` so pruning strictly expired
+/// entries (`timestamp_unix + PEER_REPLAY_WINDOW_SECS < now_unix`) runs in `O(k log n)`.
+/// **NEVER evicts unexpired entries**: if the per-guardian or global capacity is full of
+/// unexpired nonces, new requests fail closed with `FedError::PolicyViolation` rather than
+/// dropping active replay protection.
+#[derive(Debug)]
 pub struct ReplayCache {
     seen: BTreeMap<(u8, [u8; 16]), u64>,
+    by_ts: BTreeSet<(u64, u8, [u8; 16])>,
+    per_guardian: BTreeMap<u8, usize>,
+    max_total: usize,
+    max_per_guardian: usize,
+}
+
+impl Default for ReplayCache {
+    fn default() -> Self {
+        Self::with_limits(
+            MAX_REPLAY_CACHE_ENTRIES,
+            MAX_REPLAY_CACHE_ENTRIES_PER_GUARDIAN,
+        )
+    }
 }
 
 impl ReplayCache {
+    /// Construct a `ReplayCache` with explicit global and per-guardian unexpired entry caps.
+    pub fn with_limits(max_total: usize, max_per_guardian: usize) -> Self {
+        Self {
+            seen: BTreeMap::new(),
+            by_ts: BTreeSet::new(),
+            per_guardian: BTreeMap::new(),
+            max_total: max_total.max(1),
+            max_per_guardian: max_per_guardian.max(1),
+        }
+    }
+
+    /// Number of currently tracked nonces.
+    pub fn len(&self) -> usize {
+        self.seen.len()
+    }
+
+    /// Whether no nonces are currently tracked.
+    pub fn is_empty(&self) -> bool {
+        self.seen.is_empty()
+    }
+
+    /// Evict ONLY entries strictly past their replay acceptance window (`ts + PEER_REPLAY_WINDOW_SECS < now_unix`).
+    /// An entry is never removed while it could still pass `precheck` at `now_unix`.
+    fn prune_expired(&mut self, now_unix: u64) {
+        let min_live_ts = now_unix.saturating_sub(PEER_REPLAY_WINDOW_SECS);
+        while let Some(&(ts, gid, nonce)) = self.by_ts.first() {
+            if ts >= min_live_ts {
+                break;
+            }
+            self.by_ts.remove(&(ts, gid, nonce));
+            if self.seen.remove(&(gid, nonce)).is_some() {
+                if let Some(cnt) = self.per_guardian.get_mut(&gid) {
+                    *cnt = cnt.saturating_sub(1);
+                    if *cnt == 0 {
+                        self.per_guardian.remove(&gid);
+                    }
+                }
+            }
+        }
+    }
+
     /// Read-only timestamp-window and duplicate-nonce pre-check executed BEFORE ML-DSA-65
     /// verification. Never mutates `seen`, so forged unauthenticated nonces cannot poison the
     /// cache while stale or already-replayed requests are rejected with zero crypto work.
@@ -442,7 +507,8 @@ impl ReplayCache {
     }
 
     /// Validate timestamp freshness (`|now - ts| <= PEER_REPLAY_WINDOW_SECS`) and ensure
-    /// `(guardian_id, nonce)` has not already been seen; records the nonce on success.
+    /// `(guardian_id, nonce)` has not already been seen; prunes strictly expired entries and
+    /// fails closed (NEVER evicts unexpired nonces) if per-guardian or global capacity is full.
     pub fn check_and_record(
         &mut self,
         guardian_id: u8,
@@ -452,20 +518,30 @@ impl ReplayCache {
     ) -> FedResult<()> {
         self.precheck(guardian_id, timestamp_unix, nonce, now_unix)?;
 
-        let expiry_cutoff = now_unix.saturating_sub(PEER_REPLAY_WINDOW_SECS.saturating_mul(2));
-        if self.seen.len() >= MAX_REPLAY_CACHE_ENTRIES {
-            self.seen.retain(|_, ts| *ts >= expiry_cutoff);
-            while self.seen.len() >= MAX_REPLAY_CACHE_ENTRIES {
-                if let Some((&oldest_key, _)) = self.seen.iter().min_by_key(|(_, &ts)| ts) {
-                    self.seen.remove(&oldest_key);
-                } else {
-                    break;
-                }
-            }
+        let guardian_count = self.per_guardian.get(&guardian_id).copied().unwrap_or(0);
+        if self.seen.len() >= self.max_total || guardian_count >= self.max_per_guardian {
+            self.prune_expired(now_unix);
+        }
+
+        let guardian_count_after = self.per_guardian.get(&guardian_id).copied().unwrap_or(0);
+        if guardian_count_after >= self.max_per_guardian {
+            return Err(FedError::PolicyViolation(format!(
+                "peer replay cache per-guardian capacity reached for guardian {guardian_id} ({guardian_count_after}/{}); refusing to evict unexpired nonces",
+                self.max_per_guardian
+            )));
+        }
+        if self.seen.len() >= self.max_total {
+            return Err(FedError::PolicyViolation(format!(
+                "peer replay cache global capacity reached ({}/{}); refusing to evict unexpired nonces",
+                self.seen.len(),
+                self.max_total
+            )));
         }
 
         let key = (guardian_id, nonce);
         self.seen.insert(key, timestamp_unix);
+        self.by_ts.insert((timestamp_unix, guardian_id, nonce));
+        *self.per_guardian.entry(guardian_id).or_insert(0) += 1;
         Ok(())
     }
 }
@@ -1453,15 +1529,60 @@ where
         Ok((advanced_view, msgs))
     }
 
+    /// If the unpaid quote cap is saturated only because the consensus clock lags real wall time
+    /// past already-expired unpaid quotes, advance the distributed consensus clock in bounded
+    /// steps until wall-expired quotes clear (or progress stops) before failing the request (M-02).
+    async fn maybe_expire_stale_quotes_on_cap(&self, is_mint: bool) -> bool {
+        const MAX_CLOCK_CATCHUP_STEPS: usize = 8;
+        let mut advanced_any = false;
+        let mut last_ts: Option<u64> = None;
+        for _ in 0..MAX_CLOCK_CATCHUP_STEPS {
+            let wall_now = unix_now_secs();
+            if wall_now == 0 {
+                break;
+            }
+            let has_expired = self
+                .run_blocking(move |eng| eng.has_wall_expired_unpaid_quotes(is_mint, wall_now))
+                .await
+                .unwrap_or(false);
+            if !has_expired {
+                break;
+            }
+            match self.tick_distributed_clock().await.ok().flatten() {
+                Some(new_ts) if last_ts.is_none_or(|prev| new_ts > prev) => {
+                    advanced_any = true;
+                    last_ts = Some(new_ts);
+                }
+                _ => break,
+            }
+        }
+        advanced_any
+    }
+
     /// Execute a public `CreateMintQuote` request through distributed BFT.
     pub async fn execute_create_mint_quote(
         &self,
         req: &MintQuoteRequest,
     ) -> FedResult<BftActionOutcome> {
         let req_clone = req.clone();
-        let action = self
+        let action = match self
             .run_blocking(move |eng| eng.build_create_mint_quote_action(&req_clone))
-            .await?;
+            .await
+        {
+            Ok(act) => act,
+            Err(FedError::PolicyViolation(msg))
+                if msg.contains("active unpaid") && msg.contains("cap reached") =>
+            {
+                if self.maybe_expire_stale_quotes_on_cap(true).await {
+                    let req_retry = req.clone();
+                    self.run_blocking(move |eng| eng.build_create_mint_quote_action(&req_retry))
+                        .await?
+                } else {
+                    return Err(FedError::PolicyViolation(msg));
+                }
+            }
+            Err(e) => return Err(e),
+        };
         self.execute_action(action).await
     }
 
@@ -1470,9 +1591,24 @@ where
         &self,
         req: MeltQuoteRequest,
     ) -> FedResult<BftActionOutcome> {
-        let action = self
-            .run_blocking(move |eng| eng.build_create_melt_quote_action(req))
-            .await?;
+        let req_first = req.clone();
+        let action = match self
+            .run_blocking(move |eng| eng.build_create_melt_quote_action(req_first))
+            .await
+        {
+            Ok(act) => act,
+            Err(FedError::PolicyViolation(msg))
+                if msg.contains("active unpaid") && msg.contains("cap reached") =>
+            {
+                if self.maybe_expire_stale_quotes_on_cap(false).await {
+                    self.run_blocking(move |eng| eng.build_create_melt_quote_action(req))
+                        .await?
+                } else {
+                    return Err(FedError::PolicyViolation(msg));
+                }
+            }
+            Err(e) => return Err(e),
+        };
         self.execute_action(action).await
     }
 
@@ -3885,8 +4021,65 @@ fn map_error_body_to_fed_error(body: ErrorBody) -> FedError {
         },
         codes::CIRCUIT_BREAKER_TRIPPED => FedError::CircuitBreakerTripped(body.detail),
         codes::FEDERATION_MIGRATING => FedError::FederationMigrating,
-        codes::SERVICE_UNAVAILABLE => FedError::PolicyViolation(body.detail),
+        codes::SERVICE_UNAVAILABLE | codes::RATE_LIMITED => FedError::PolicyViolation(body.detail),
         codes::INTERNAL_ERROR => FedError::Quorum(body.detail),
         _ => FedError::InvalidRequest(body.detail),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn h02_replay_cache_fails_closed_never_evicts_unexpired_and_isolates_per_guardian() {
+        let mut cache = ReplayCache::with_limits(5, 3);
+        let now = 1_750_000_000u64;
+
+        // Guardian 1 fills its per-guardian cap (3 entries).
+        for i in 0..3u8 {
+            let mut nonce = [0u8; 16];
+            nonce[0] = i;
+            cache.check_and_record(1, now, nonce, now).unwrap();
+        }
+        assert_eq!(cache.len(), 3);
+
+        // 4th fresh nonce from guardian 1 MUST fail closed with PolicyViolation (never evict entry 0).
+        let err = cache
+            .check_and_record(1, now, [99u8; 16], now)
+            .expect_err("per-guardian cap must fail closed");
+        assert!(matches!(err, FedError::PolicyViolation(_)));
+
+        // Replaying guardian 1's earliest unexpired nonce [0; 16] MUST still be rejected as Quorum duplicate!
+        let dup = cache
+            .check_and_record(1, now, [0u8; 16], now)
+            .expect_err("earliest unexpired nonce must NEVER be evicted");
+        assert!(matches!(dup, FedError::Quorum(_)));
+
+        // Guardian 2 is isolated from guardian 1's cap and can fill the remaining 2 global slots.
+        cache.check_and_record(2, now, [10u8; 16], now).unwrap();
+        cache.check_and_record(2, now, [11u8; 16], now).unwrap();
+        assert_eq!(cache.len(), 5);
+
+        // Global cap (5) reached: even guardian 3 fails closed rather than evicting unexpired nonces!
+        let global_err = cache
+            .check_and_record(3, now, [20u8; 16], now)
+            .expect_err("global cap must fail closed when full of unexpired entries");
+        assert!(matches!(global_err, FedError::PolicyViolation(_)));
+        assert_eq!(cache.len(), 5);
+
+        // At `now + PEER_REPLAY_WINDOW_SECS` (still within acceptance window), entries MUST NOT expire yet.
+        let boundary = now + PEER_REPLAY_WINDOW_SECS;
+        assert!(matches!(
+            cache.check_and_record(3, boundary, [21u8; 16], boundary),
+            Err(FedError::PolicyViolation(_))
+        ));
+
+        // Strictly past `now + PEER_REPLAY_WINDOW_SECS` (`+1`), old entries expire cleanly and new ones succeed.
+        let after_window = now + PEER_REPLAY_WINDOW_SECS + 1;
+        cache
+            .check_and_record(1, after_window, [99u8; 16], after_window)
+            .unwrap();
+        assert_eq!(cache.len(), 1);
     }
 }

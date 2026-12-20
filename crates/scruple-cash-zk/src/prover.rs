@@ -408,21 +408,153 @@ const WINTERFELL_MAX_GRINDING_FACTOR: u8 = 32;
 /// (excluding variable-length `trace_meta` and `field_modulus_bytes`).
 const RAW_PROOF_MIN_HEADER_LEN: usize = 6 + 1 + 10;
 
-/// Pre-validate every `assert!`-guarded invariant in `winter-air 0.13.1`'s `TraceInfo::read_from`,
-/// `Context::read_from`, and `ProofOptions::read_from` BEFORE invoking `Proof::from_bytes`.
+/// Digest size in bytes for `Blake3_256` inside `BatchMerkleProof`.
+const BLAKE3_DIGEST_BYTES: usize = 32;
+
+/// Zero-allocation cursor matching `winter-utils 0.13.1`'s `SliceReader` wire encoding so every
+/// variable-length prefix in `Proof::read_from` and nested `BatchMerkleProof::read_from` is
+/// bounded against actual remaining bytes BEFORE Winterfell ever calls `Vec::with_capacity`.
+struct WireCursor<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> WireCursor<'a> {
+    fn new(bytes: &'a [u8]) -> Self {
+        Self { bytes, pos: 0 }
+    }
+
+    fn remaining(&self) -> usize {
+        self.bytes.len().saturating_sub(self.pos)
+    }
+
+    fn read_u8(&mut self, ctx: &str) -> Result<u8, ZkError> {
+        let Some(&b) = self.bytes.get(self.pos) else {
+            return Err(ZkError::InvalidProofEncoding(format!(
+                "STARK proof truncated while reading {ctx}"
+            )));
+        };
+        self.pos += 1;
+        Ok(b)
+    }
+
+    fn read_u16_le(&mut self, ctx: &str) -> Result<u16, ZkError> {
+        let s = self.read_slice(2, ctx)?;
+        Ok(u16::from_le_bytes([s[0], s[1]]))
+    }
+
+    fn read_u32_le(&mut self, ctx: &str) -> Result<u32, ZkError> {
+        let s = self.read_slice(4, ctx)?;
+        Ok(u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
+    }
+
+    fn read_slice(&mut self, len: usize, ctx: &str) -> Result<&'a [u8], ZkError> {
+        if len > self.remaining() {
+            return Err(ZkError::InvalidProofEncoding(format!(
+                "STARK proof {ctx} length {len} exceeds remaining {} bytes",
+                self.remaining()
+            )));
+        }
+        let start = self.pos;
+        self.pos += len;
+        Ok(&self.bytes[start..self.pos])
+    }
+
+    /// Exact mirror of `winter-utils 0.13.1`'s `ByteReader::read_usize` varint encoding.
+    fn read_winter_usize(&mut self, ctx: &str) -> Result<usize, ZkError> {
+        let Some(&first_byte) = self.bytes.get(self.pos) else {
+            return Err(ZkError::InvalidProofEncoding(format!(
+                "STARK proof truncated while reading {ctx} length"
+            )));
+        };
+        let length = first_byte.trailing_zeros() as usize + 1;
+        let val_u64 = if length == 9 {
+            self.pos += 1;
+            let raw = self.read_slice(8, ctx)?;
+            u64::from_le_bytes(raw.try_into().expect("8-byte slice"))
+        } else {
+            let raw = self.read_slice(length, ctx)?;
+            let mut encoded = [0u8; 8];
+            encoded[..length].copy_from_slice(raw);
+            u64::from_le_bytes(encoded) >> length
+        };
+        usize::try_from(val_u64).map_err(|_| {
+            ZkError::InvalidProofEncoding(format!(
+                "STARK proof {ctx} length {val_u64} exceeds platform usize::MAX"
+            ))
+        })
+    }
+}
+
+/// Pre-validate `winter-crypto 0.13.1`'s `BatchMerkleProof<Blake3_256>::read_from` wire layout
+/// without allocating, blocking `Vec::with_capacity(untrusted_usize)` OOM aborts inside
+/// `Queries::parse` and `FriProofLayer::parse` as well as `1 << depth` shift overflows.
+fn prevalidate_batch_merkle_proof_wire(bytes: &[u8], ctx: &str) -> Result<(), ZkError> {
+    let mut cur = WireCursor::new(bytes);
+    let depth = cur.read_u8(ctx)?;
+    if u32::from(depth) >= usize::BITS {
+        return Err(ZkError::InvalidProofEncoding(format!(
+            "STARK proof {ctx} BatchMerkleProof depth {depth} exceeds usize::BITS"
+        )));
+    }
+    let num_node_vectors = cur.read_winter_usize(ctx)?;
+    // Each vector encodes at least a 1-byte varint length on the wire.
+    if num_node_vectors > cur.remaining() {
+        return Err(ZkError::InvalidProofEncoding(format!(
+            "STARK proof {ctx} BatchMerkleProof num_node_vectors {num_node_vectors} exceeds remaining {} bytes",
+            cur.remaining()
+        )));
+    }
+    for _ in 0..num_node_vectors {
+        let num_digests = cur.read_winter_usize(ctx)?;
+        let digest_bytes = num_digests
+            .checked_mul(BLAKE3_DIGEST_BYTES)
+            .ok_or_else(|| {
+                ZkError::InvalidProofEncoding(format!(
+                    "STARK proof {ctx} BatchMerkleProof digest byte length overflow"
+                ))
+            })?;
+        let _ = cur.read_slice(digest_bytes, ctx)?;
+    }
+    if cur.remaining() != 0 {
+        return Err(ZkError::InvalidProofEncoding(format!(
+            "STARK proof {ctx} BatchMerkleProof has {} trailing unconsumed bytes",
+            cur.remaining()
+        )));
+    }
+    Ok(())
+}
+
+/// Pre-validate `winter-air 0.13.1`'s `Queries::read_from` (`Vec<u8>` values + `Vec<u8>` paths)
+/// outer wire bounds without allocating, preventing any untrusted `Vec::with_capacity` OOM abort
+/// during `Proof::from_bytes`. Returns the raw `paths` slice so inner `BatchMerkleProof` wire
+/// validation can run right before `winterfell::verify`.
+fn prevalidate_queries_outer_wire<'a>(
+    cur: &mut WireCursor<'a>,
+    ctx: &str,
+) -> Result<&'a [u8], ZkError> {
+    let values_len = cur.read_winter_usize(ctx)?;
+    let _ = cur.read_slice(values_len, ctx)?;
+    let paths_len = cur.read_winter_usize(ctx)?;
+    cur.read_slice(paths_len, ctx)
+}
+
+/// Outer wire slices carrying serialized `BatchMerkleProof`s validated after header policy checks
+/// and BEFORE `winterfell::verify` invokes `Queries::parse` / `FriProofLayer::parse`.
+struct InnerMerkleProofSlices<'a> {
+    queries_paths: Vec<&'a [u8]>,
+    fri_layer_paths: Vec<&'a [u8]>,
+}
+
+/// Pre-validate EVERY `assert!`-guarded invariant and EVERY variable-length allocation bound in
+/// `winter-air 0.13.1`'s `Proof::read_from`, `Context::read_from`, `TraceInfo::read_from`,
+/// `ProofOptions::read_from`, `Queries::read_from`, `OodFrame::read_from`, and `FriProof::read_from`
+/// BEFORE invoking `Proof::from_bytes`.
 ///
-/// In `winter-air 0.13.1`:
-/// - `TraceInfo::read_from` computes `2_usize.pow(log2 as u32)` without bounding `log2 < usize::BITS`
-///   (wrapping to `0` in release builds for `log2 >= 64` and panicking in `assert!(trace_length >= 8)`),
-///   and allows `aux_segment_width == 0 && num_aux_segment_rands != 0` to reach `new_multi_segment`'s
-///   `assert!`;
-/// - `ProofOptions::read_from` passes untrusted bytes directly into `assert!`-guarded constructors
-///   (`ProofOptions::new` and `PartitionOptions::new`).
-///
-/// Rejecting these invalid wire encodings up front returns `ZkError::InvalidProofEncoding` cleanly
-/// with zero panic/unwind overhead and zero stderr/journal panic spam, while allowing valid
-/// Winterfell headers to flow into `validate_proof_header` for protocol-policy checks.
-fn prevalidate_raw_proof_prefix(bytes: &[u8]) -> Result<(), ZkError> {
+/// Returns references to all nested `BatchMerkleProof` slices (`queries_paths` and
+/// `fri_layer_paths`) so [`prevalidate_inner_merkle_proofs`] can bound their allocations before
+/// `winterfell::verify` without masking header policy errors in [`validate_proof_header`].
+fn prevalidate_raw_proof_wire(bytes: &[u8]) -> Result<InnerMerkleProofSlices<'_>, ZkError> {
     if bytes.len() < RAW_PROOF_MIN_HEADER_LEN {
         return Err(ZkError::InvalidProofEncoding(format!(
             "STARK proof truncated ({} bytes < {RAW_PROOF_MIN_HEADER_LEN}-byte minimum header)",
@@ -430,10 +562,12 @@ fn prevalidate_raw_proof_prefix(bytes: &[u8]) -> Result<(), ZkError> {
         )));
     }
 
+    let mut cur = WireCursor::new(bytes);
+
     // 1. TraceInfo wire layout: [main_width, aux_width, aux_rands, log2(trace_len), meta_len_le16, meta...]
-    let main_width = bytes[0] as usize;
-    let aux_width = bytes[1] as usize;
-    let aux_rands = bytes[2] as usize;
+    let main_width = cur.read_u8("TraceInfo.main_width")? as usize;
+    let aux_width = cur.read_u8("TraceInfo.aux_width")? as usize;
+    let aux_rands = cur.read_u8("TraceInfo.aux_rands")? as usize;
     if main_width == 0 {
         return Err(ZkError::InvalidProofEncoding(
             "main trace segment width must be greater than zero".into(),
@@ -457,7 +591,7 @@ fn prevalidate_raw_proof_prefix(bytes: &[u8]) -> Result<(), ZkError> {
         ));
     }
 
-    let trace_len_log2 = bytes[3] as u32;
+    let trace_len_log2 = cur.read_u8("TraceInfo.trace_len_log2")? as u32;
     let min_log2 = TraceInfo::MIN_TRACE_LENGTH.ilog2();
     if trace_len_log2 < min_log2 || trace_len_log2 >= usize::BITS {
         return Err(ZkError::InvalidProofEncoding(format!(
@@ -466,85 +600,146 @@ fn prevalidate_raw_proof_prefix(bytes: &[u8]) -> Result<(), ZkError> {
         )));
     }
 
-    let meta_len = u16::from_le_bytes([bytes[4], bytes[5]]) as usize;
-    let modulus_pos = 6 + meta_len;
-    if modulus_pos >= bytes.len() {
-        return Err(ZkError::InvalidProofEncoding(
-            "STARK proof truncated inside trace metadata".into(),
-        ));
-    }
+    let meta_len = cur.read_u16_le("TraceInfo.meta_len")? as usize;
+    let _ = cur.read_slice(meta_len, "TraceInfo.meta")?;
 
     // 2. Field modulus wire layout: [modulus_len, modulus_le_bytes...]
-    let modulus_len = bytes[modulus_pos] as usize;
+    let modulus_len = cur.read_u8("Context.modulus_len")? as usize;
     if modulus_len == 0 {
         return Err(ZkError::InvalidProofEncoding(
             "field modulus cannot be empty".into(),
         ));
     }
-    let opts_pos = modulus_pos + 1 + modulus_len;
-    if opts_pos + 10 > bytes.len() {
-        return Err(ZkError::InvalidProofEncoding(
-            "STARK proof truncated inside context options header".into(),
-        ));
-    }
+    let _ = cur.read_slice(modulus_len, "Context.field_modulus_bytes")?;
 
-    // 3. ProofOptions wire layout (10 bytes at opts_pos):
+    // 3. ProofOptions wire layout (10 bytes):
     //    [num_queries, blowup, grinding, field_ext, fri_fold, fri_rem_deg,
     //     batch_constraints, batch_deep, num_partitions, hash_rate]
-    let num_queries = bytes[opts_pos] as usize;
+    let opts = cur.read_slice(10, "Context.options")?;
+    let num_queries = opts[0] as usize;
     if num_queries == 0 {
         return Err(ZkError::InvalidProofEncoding(
             "number of queries must be greater than 0".into(),
         ));
     }
-    let blowup_factor = bytes[opts_pos + 1] as usize;
+    let blowup_factor = opts[1] as usize;
     if !(2..=128).contains(&blowup_factor) || !blowup_factor.is_power_of_two() {
         return Err(ZkError::InvalidProofEncoding(format!(
             "invalid blowup_factor {blowup_factor}"
         )));
     }
-    let grinding_factor = bytes[opts_pos + 2];
+    let grinding_factor = opts[2];
     if grinding_factor > WINTERFELL_MAX_GRINDING_FACTOR {
         return Err(ZkError::InvalidProofEncoding(format!(
             "grinding_factor {grinding_factor} exceeds maximum {WINTERFELL_MAX_GRINDING_FACTOR}"
         )));
     }
-    if !matches!(bytes[opts_pos + 3], 1..=3) {
+    if !matches!(opts[3], 1..=3) {
         return Err(ZkError::InvalidProofEncoding(format!(
             "invalid field extension tag {}",
-            bytes[opts_pos + 3]
+            opts[3]
         )));
     }
-    let fri_folding_factor = bytes[opts_pos + 4] as usize;
+    let fri_folding_factor = opts[4] as usize;
     if !matches!(fri_folding_factor, 2 | 4 | 8 | 16) {
         return Err(ZkError::InvalidProofEncoding(format!(
             "invalid fri_folding_factor {fri_folding_factor}"
         )));
     }
-    let fri_remainder_max_degree = bytes[opts_pos + 5] as usize;
+    let fri_remainder_max_degree = opts[5] as usize;
     if !(fri_remainder_max_degree + 1).is_power_of_two() {
         return Err(ZkError::InvalidProofEncoding(format!(
             "invalid fri_remainder_max_degree {fri_remainder_max_degree}"
         )));
     }
-    if bytes[opts_pos + 6] > 2 || bytes[opts_pos + 7] > 2 {
+    if opts[6] > 2 || opts[7] > 2 {
         return Err(ZkError::InvalidProofEncoding(
             "invalid batching method tag".into(),
         ));
     }
-    let num_partitions = bytes[opts_pos + 8] as usize;
+    let num_partitions = opts[8] as usize;
     if !(1..=16).contains(&num_partitions) {
         return Err(ZkError::InvalidProofEncoding(format!(
             "invalid partition count {num_partitions}"
         )));
     }
-    let hash_rate = bytes[opts_pos + 9] as usize;
+    let hash_rate = opts[9] as usize;
     if hash_rate == 0 {
         return Err(ZkError::InvalidProofEncoding(
             "partition hash rate must be greater than zero".into(),
         ));
     }
 
+    // 4. Context.num_constraints (varint usize)
+    let _num_constraints = cur.read_winter_usize("Context.num_constraints")?;
+
+    // 5. Proof.num_unique_queries (u8) + Commitments (u16 len + bytes)
+    let _num_unique_queries = cur.read_u8("Proof.num_unique_queries")?;
+    let commitments_len = cur.read_u16_le("Proof.commitments_len")? as usize;
+    let _ = cur.read_slice(commitments_len, "Proof.commitments")?;
+
+    // 6. Proof.trace_queries (1 segment if aux_width == 0, 2 segments otherwise)
+    let num_trace_segments = 1 + usize::from(aux_width > 0);
+    let mut queries_paths = Vec::with_capacity(num_trace_segments + 1);
+    for _ in 0..num_trace_segments {
+        queries_paths.push(prevalidate_queries_outer_wire(
+            &mut cur,
+            "Proof.trace_queries",
+        )?);
+    }
+
+    // 7. Proof.constraint_queries
+    queries_paths.push(prevalidate_queries_outer_wire(
+        &mut cur,
+        "Proof.constraint_queries",
+    )?);
+
+    // 8. Proof.ood_frame (trace_states u16 len + bytes, quotient_states u16 len + bytes)
+    let ood_trace_len = cur.read_u16_le("OodFrame.trace_states_len")? as usize;
+    let _ = cur.read_slice(ood_trace_len, "OodFrame.trace_states")?;
+    let ood_quot_len = cur.read_u16_le("OodFrame.quotient_states_len")? as usize;
+    let _ = cur.read_slice(ood_quot_len, "OodFrame.quotient_states")?;
+
+    // 9. Proof.fri_proof (layers + remainder + num_partitions)
+    let num_fri_layers = cur.read_u8("FriProof.num_layers")? as usize;
+    let mut fri_layer_paths = Vec::with_capacity(num_fri_layers);
+    for _ in 0..num_fri_layers {
+        let num_value_bytes = cur.read_u32_le("FriProofLayer.values_len")? as usize;
+        if num_value_bytes == 0 {
+            return Err(ZkError::InvalidProofEncoding(
+                "FRI proof layer cannot have zero value bytes".into(),
+            ));
+        }
+        let _ = cur.read_slice(num_value_bytes, "FriProofLayer.values")?;
+        let num_paths_bytes = cur.read_u32_le("FriProofLayer.paths_len")? as usize;
+        fri_layer_paths.push(cur.read_slice(num_paths_bytes, "FriProofLayer.paths")?);
+    }
+    let remainder_len = cur.read_u16_le("FriProof.remainder_len")? as usize;
+    let _ = cur.read_slice(remainder_len, "FriProof.remainder")?;
+    let _fri_num_partitions = cur.read_u8("FriProof.num_partitions")?;
+
+    // 10. Proof.pow_nonce (u64) + exact end-of-buffer check
+    let _ = cur.read_slice(8, "Proof.pow_nonce")?;
+    if cur.remaining() != 0 {
+        return Err(ZkError::InvalidProofEncoding(format!(
+            "STARK proof has {} trailing unconsumed bytes",
+            cur.remaining()
+        )));
+    }
+
+    Ok(InnerMerkleProofSlices {
+        queries_paths,
+        fri_layer_paths,
+    })
+}
+
+fn prevalidate_inner_merkle_proofs(inner: &InnerMerkleProofSlices<'_>) -> Result<(), ZkError> {
+    for paths in &inner.queries_paths {
+        prevalidate_batch_merkle_proof_wire(paths, "Queries.opening_proof")?;
+    }
+    for paths in &inner.fri_layer_paths {
+        prevalidate_batch_merkle_proof_wire(paths, "FriProofLayer.paths")?;
+    }
     Ok(())
 }
 
@@ -574,7 +769,7 @@ pub fn verify_swap_melt(
             StarkProofBytes::MAX_LEN,
         ));
     }
-    prevalidate_raw_proof_prefix(proof_bytes.as_bytes())?;
+    let inner_merkle_slices = prevalidate_raw_proof_wire(proof_bytes.as_bytes())?;
 
     let proof = catch_unwind(AssertUnwindSafe(|| {
         Proof::from_bytes(proof_bytes.as_bytes())
@@ -592,6 +787,7 @@ pub fn verify_swap_melt(
         public_inputs.out_commitments.len(),
     );
     validate_proof_header(&proof, public_inputs, expected_len)?;
+    prevalidate_inner_merkle_proofs(&inner_merkle_slices)?;
 
     let air_pub = AirPublicInputs {
         inner: public_inputs.clone(),
@@ -864,5 +1060,80 @@ mod tests {
                 "case `{label}` must be rejected without panicking, got: {msg}"
             );
         }
+    }
+
+    #[test]
+    fn rejects_oom_varint_lengths_in_queries_and_batch_merkle_proofs_without_allocating() {
+        let (pub_inputs, witness) = sample_swap();
+        let valid_bytes = prove_swap_melt(&pub_inputs, &witness).unwrap();
+        let raw = valid_bytes.as_bytes();
+
+        // Confirm the genuine proof passes full wire prevalidation.
+        prevalidate_raw_proof_wire(raw).expect("valid proof must pass wire prevalidation");
+
+        // Locate offset right after Commitments (start of trace_queries[0].values).
+        // Header: 6 (TraceInfo, meta_len=0) + 1 + 8 (Goldilocks modulus) + 10 (ProofOptions) = 25
+        let mut cur = WireCursor::new(raw);
+        let _ = cur.read_slice(25, "hdr").unwrap();
+        let _ = cur.read_winter_usize("num_constraints").unwrap();
+        let _ = cur.read_u8("num_unique_queries").unwrap();
+        let comm_len = cur.read_u16_le("commitments_len").unwrap() as usize;
+        let _ = cur.read_slice(comm_len, "commitments").unwrap();
+        let trace_queries_pos = cur.pos;
+
+        // 1. H-03 exact attack: valid 25-byte header + valid commitments + 9-byte varint
+        //    declaring 256 GiB (`274_877_906_944` bytes) for `trace_queries[0].values`.
+        let mut oom_values = raw.to_vec();
+        oom_values[trace_queries_pos] = 0x00; // 9-byte winter-utils varint prefix
+        oom_values[trace_queries_pos + 1..trace_queries_pos + 9]
+            .copy_from_slice(&(256u64 << 30).to_le_bytes());
+        let err =
+            verify_swap_melt(&pub_inputs, &StarkProofBytes::new(oom_values).unwrap()).unwrap_err();
+        assert!(
+            matches!(err, ZkError::InvalidProofEncoding(_)),
+            "256 GiB Queries::values OOM payload must fail with InvalidProofEncoding, got {err:?}"
+        );
+
+        // 2. Same 256 GiB varint inside `trace_queries[0].opening_proof` (`paths`).
+        let vals_len = cur.read_winter_usize("vals_len").unwrap();
+        let _ = cur.read_slice(vals_len, "vals").unwrap();
+        let trace_paths_pos = cur.pos;
+        let mut oom_paths = raw.to_vec();
+        oom_paths[trace_paths_pos] = 0x00;
+        oom_paths[trace_paths_pos + 1..trace_paths_pos + 9]
+            .copy_from_slice(&(256u64 << 30).to_le_bytes());
+        let err =
+            verify_swap_melt(&pub_inputs, &StarkProofBytes::new(oom_paths).unwrap()).unwrap_err();
+        assert!(
+            matches!(err, ZkError::InvalidProofEncoding(_)),
+            "256 GiB Queries::paths OOM payload must fail with InvalidProofEncoding, got {err:?}"
+        );
+
+        // 3. Valid outer Queries::paths length, but inner `BatchMerkleProof::num_node_vectors`
+        //    declares 256 GiB (would otherwise OOM inside `winterfell::verify -> Queries::parse`).
+        let paths_len = cur.read_winter_usize("paths_len").unwrap();
+        let bmp_start = cur.pos;
+        assert!(paths_len >= 10);
+        let mut oom_bmp = raw.to_vec();
+        // Byte 0 of BatchMerkleProof is `depth`; bytes 1..10 are `num_node_vectors` varint.
+        oom_bmp[bmp_start] = 16;
+        oom_bmp[bmp_start + 1] = 0x00;
+        oom_bmp[bmp_start + 2..bmp_start + 10].copy_from_slice(&(256u64 << 30).to_le_bytes());
+        let err =
+            verify_swap_melt(&pub_inputs, &StarkProofBytes::new(oom_bmp).unwrap()).unwrap_err();
+        assert!(
+            matches!(err, ZkError::InvalidProofEncoding(_)),
+            "256 GiB inner BatchMerkleProof OOM payload must fail with InvalidProofEncoding, got {err:?}"
+        );
+
+        // 4. `BatchMerkleProof::depth = 255` (would overflow `1usize << depth` in MerkleTree).
+        let mut bad_depth = raw.to_vec();
+        bad_depth[bmp_start] = 255;
+        let err =
+            verify_swap_melt(&pub_inputs, &StarkProofBytes::new(bad_depth).unwrap()).unwrap_err();
+        assert!(
+            matches!(err, ZkError::InvalidProofEncoding(_)),
+            "BatchMerkleProof depth=255 must fail with InvalidProofEncoding, got {err:?}"
+        );
     }
 }

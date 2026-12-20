@@ -17,9 +17,9 @@ use super::l1_sync::split_deposit_amount;
 use super::*;
 use crate::bft::{GuardianBftKeypair, SwapMeltStatement, TestDigestStarkVerifier};
 use crate::distributed::{
-    BftAction, BftActionOutcome, CommitQc, DepositObservation, FastConfReorgObservation,
-    GovernanceActionKind, GovernanceCert, PreCommitQc, PreCommitVote, PrepareQc, PrepareVote,
-    TxConfirmObservation, ViewChangeMsg,
+    BftAction, BftActionOutcome, BftLogEntry, CommitQc, CommitVote, DepositObservation,
+    FastConfReorgObservation, GovernanceActionKind, GovernanceCert, PreCommitQc, PreCommitVote,
+    PrepareQc, PrepareVote, TxConfirmObservation, ViewChangeMsg,
 };
 use crate::l1_tx::{Output, PartialInput, PartialTx, Transaction, Utxo};
 use crate::rpc_client::MockScrupleL1Rpc;
@@ -3394,6 +3394,15 @@ fn audit_c1_byzantine_refund_unrelated_txid_rejected_and_anti_zombie_sweep_succe
         other => panic!("expected MeltBatchProposed, got {other:?}"),
     };
     assert_eq!(nodes[0].list_active_melt_batches().unwrap().len(), 1);
+    let ps_m0 = nodes[0].sign_local_melt_batch(&batch_id).unwrap();
+    let ps_m1 = nodes[1].sign_local_melt_batch(&batch_id).unwrap();
+    let ps_m2 = nodes[2].sign_local_melt_batch(&batch_id).unwrap();
+    let (assembled_txid, raw_melt_tx) = nodes[0]
+        .verify_and_assemble_melt_batch(&batch_id, &[ps_m0, ps_m1, ps_m2])
+        .unwrap();
+    assert_eq!(assembled_txid, l1_txid);
+    let melt_tx = Transaction::from_bytes(&raw_melt_tx).unwrap();
+    rpc.submit_tx(&melt_tx, true).unwrap();
     run_bft_round(
         &nodes,
         &all,
@@ -3404,6 +3413,8 @@ fn audit_c1_byzantine_refund_unrelated_txid_rejected_and_anti_zombie_sweep_succe
             l1_txid,
         },
     );
+    // Simulate mempool eviction so the batch never confirms and must undergo anti-zombie recovery.
+    assert!(rpc.evict_from_mempool(&l1_txid));
 
     // C1 ATTACK 1: Byzantine leader replays valid confirmed TxConfirmObservations of an UNRELATED
     // L1 tx (`dep_txid`) into `RefundMeltBatch` while batch is still `Broadcast`!
@@ -7936,5 +7947,1481 @@ fn ghsa_95wp_bft_followers_reject_unauth_mint_and_legacy_replay_still_works() {
             Err(FedError::MintAuthFailed(_))
         ),
         "altered-output probe of an already-ISSUED legacy quote must return MintAuthFailed"
+    );
+}
+
+#[test]
+fn pentest_r4_c01_forged_confirm_deposit_rejected_against_local_l1() {
+    let rpc = MockScrupleL1Rpc::new(Network::Testnet);
+    let nodes = build_distributed_cluster(
+        Network::Testnet,
+        3,
+        4,
+        rpc.clone(),
+        TestDigestStarkVerifier,
+        None,
+    );
+    let all = [0usize, 1, 2, 3];
+    let ts = nodes[0].info().unwrap().epoch_timestamp;
+    let fed_id = nodes[0].federation_id();
+
+    let (claim_pk, _claim_sk) = test_claim_kp();
+    let create_act = nodes[0]
+        .build_create_mint_quote_action(&MintQuoteRequest {
+            amount_grains: 100_000,
+            claim_pubkey: *claim_pk,
+        })
+        .unwrap();
+    let quote = match run_bft_round(&nodes, &all, 0, ts, create_act).0 {
+        BftActionOutcome::MintQuote(q) => q,
+        other => panic!("expected MintQuote, got {other:?}"),
+    };
+    let (_, dep_hash) = parse_bech32m_for_network(&quote.address, Network::Testnet).unwrap();
+
+    let sign_obs = |l1_txid: Hash32,
+                    confirmed_grains: u64,
+                    confirmations: u64,
+                    credited_outpoints: Vec<(Hash32, u32)>|
+     -> Vec<DepositObservation> {
+        [0usize, 1, 2]
+            .iter()
+            .map(|&i| {
+                let mut obs = DepositObservation {
+                    federation_id: fed_id,
+                    quote_id: quote.quote_id.clone(),
+                    l1_txid,
+                    confirmed_grains,
+                    confirmations,
+                    credited_outpoints: credited_outpoints.clone(),
+                    guardian_id: nodes[i].quorum().local_guardian_id().unwrap(),
+                    sig: Vec::new(),
+                };
+                obs.sig = nodes[i]
+                    .quorum()
+                    .sign_local_digest(&obs.digest())
+                    .unwrap()
+                    .signature;
+                obs
+            })
+            .collect()
+    };
+
+    let next_leader_and_follower = |nodes: &[FederationEngine<_, _>]| -> (usize, usize) {
+        let next_seq = nodes[0].bft_replica_state().unwrap().current_epoch_seq + 1;
+        let leader_gid = nodes[0].expected_leader(next_seq, 0);
+        let leader_idx = all
+            .iter()
+            .copied()
+            .find(|&i| nodes[i].quorum().local_guardian_id() == Some(leader_gid))
+            .unwrap();
+        (leader_idx, (leader_idx + 1) % 4)
+    };
+
+    // Attack 1: 3-of-4 signed DepositObservation quorum for a completely fabricated L1 txid.
+    let fake_txid = [0xFA; 32];
+    let (leader_idx, follower_idx) = next_leader_and_follower(&nodes);
+    let prop_fake = nodes[leader_idx]
+        .build_proposal(
+            0,
+            ts,
+            BftAction::ConfirmDeposit {
+                quote_id: quote.quote_id.clone(),
+                l1_txid: fake_txid,
+                confirmed_grains: 100_000,
+                confirmations: 10,
+                credited_outpoints: vec![(fake_txid, 0)],
+                observations: sign_obs(fake_txid, 100_000, 10, vec![(fake_txid, 0)]),
+            },
+        )
+        .unwrap();
+    assert!(
+        matches!(
+            nodes[follower_idx].handle_prepare(&prop_fake),
+            Err(FedError::PolicyViolation(_))
+        ),
+        "C-01: forged ConfirmDeposit with nonexistent L1 txid MUST fail local L1 verification"
+    );
+
+    // Attack 2: Existing confirmed L1 tx paying a WRONG address.
+    let (wrong_addr_txid, _) =
+        rpc.credit_confirmed_outputs(vec![Output::new_v2([0xEE; 32], 100_000)]);
+    rpc.mine_empty_blocks(6);
+    let prop_wrong_addr = nodes[leader_idx]
+        .build_proposal(
+            0,
+            ts,
+            BftAction::ConfirmDeposit {
+                quote_id: quote.quote_id.clone(),
+                l1_txid: wrong_addr_txid,
+                confirmed_grains: 100_000,
+                confirmations: 7,
+                credited_outpoints: vec![(wrong_addr_txid, 0)],
+                observations: sign_obs(wrong_addr_txid, 100_000, 7, vec![(wrong_addr_txid, 0)]),
+            },
+        )
+        .unwrap();
+    assert!(
+        matches!(
+            nodes[follower_idx].handle_prepare(&prop_wrong_addr),
+            Err(FedError::PolicyViolation(_))
+        ),
+        "C-01: ConfirmDeposit referencing output to wrong address MUST be rejected"
+    );
+
+    // Attack 3: Immature coinbase deposit (< 6 confs on testnet).
+    let (cb_txid, _) = rpc.credit_coinbase_outputs(vec![Output::new_v2(dep_hash, 100_000)]);
+    rpc.mine_empty_blocks(1); // 2 confs < 6 maturity
+    let prop_immature_cb = nodes[leader_idx]
+        .build_proposal(
+            0,
+            ts,
+            BftAction::ConfirmDeposit {
+                quote_id: quote.quote_id.clone(),
+                l1_txid: cb_txid,
+                confirmed_grains: 100_000,
+                confirmations: 2,
+                credited_outpoints: vec![(cb_txid, 0)],
+                observations: sign_obs(cb_txid, 100_000, 2, vec![(cb_txid, 0)]),
+            },
+        )
+        .unwrap();
+    assert!(
+        matches!(
+            nodes[follower_idx].handle_prepare(&prop_immature_cb),
+            Err(FedError::PolicyViolation(_))
+        ),
+        "C-01: immature coinbase ConfirmDeposit MUST be rejected"
+    );
+
+    // Real confirmed non-coinbase deposit of 100_000 grains to `dep_hash`.
+    let (real_txid, _) = rpc.credit_confirmed_outputs(vec![Output::new_v2(dep_hash, 100_000)]);
+    rpc.mine_empty_blocks(6);
+
+    // Attack 4: Inflated `confirmed_grains` (500_000 instead of actual 100_000).
+    let prop_inflated = nodes[leader_idx]
+        .build_proposal(
+            0,
+            ts,
+            BftAction::ConfirmDeposit {
+                quote_id: quote.quote_id.clone(),
+                l1_txid: real_txid,
+                confirmed_grains: 500_000,
+                confirmations: 7,
+                credited_outpoints: vec![(real_txid, 0)],
+                observations: sign_obs(real_txid, 500_000, 7, vec![(real_txid, 0)]),
+            },
+        )
+        .unwrap();
+    assert!(
+        matches!(
+            nodes[follower_idx].handle_prepare(&prop_inflated),
+            Err(FedError::PolicyViolation(_))
+        ),
+        "C-01: inflated confirmed_grains MUST fail local L1 sum check"
+    );
+
+    // Attack 5a: Fabricated `confirmations = u64::MAX` exceeding observations -> Quorum error.
+    let prop_max_confs = nodes[leader_idx]
+        .build_proposal(
+            0,
+            ts,
+            BftAction::ConfirmDeposit {
+                quote_id: quote.quote_id.clone(),
+                l1_txid: real_txid,
+                confirmed_grains: 100_000,
+                confirmations: u64::MAX,
+                credited_outpoints: vec![(real_txid, 0)],
+                observations: sign_obs(real_txid, 100_000, 7, vec![(real_txid, 0)]),
+            },
+        )
+        .unwrap();
+    assert!(
+        matches!(
+            nodes[follower_idx].handle_prepare(&prop_max_confs),
+            Err(FedError::Quorum(_))
+        ),
+        "C-01: confirmations=u64::MAX above observation confirmations MUST fail quorum check"
+    );
+
+    // Attack 5b: Even if 3 colluding guardians sign `confirmations = u64::MAX`, local L1 check rejects!
+    let prop_colluding_max = nodes[leader_idx]
+        .build_proposal(
+            0,
+            ts,
+            BftAction::ConfirmDeposit {
+                quote_id: quote.quote_id.clone(),
+                l1_txid: real_txid,
+                confirmed_grains: 100_000,
+                confirmations: u64::MAX,
+                credited_outpoints: vec![(real_txid, 0)],
+                observations: sign_obs(real_txid, 100_000, u64::MAX, vec![(real_txid, 0)]),
+            },
+        )
+        .unwrap();
+    assert!(
+        matches!(
+            nodes[follower_idx].handle_prepare(&prop_colluding_max),
+            Err(FedError::PolicyViolation(_))
+        ),
+        "C-01: colluding confirmations=u64::MAX MUST fail local L1 confirmation check"
+    );
+
+    // Attack 6: `l1_txid` missing from `credited_outpoints`.
+    let prop_missing_txid = nodes[leader_idx]
+        .build_proposal(
+            0,
+            ts,
+            BftAction::ConfirmDeposit {
+                quote_id: quote.quote_id.clone(),
+                l1_txid: wrong_addr_txid,
+                confirmed_grains: 100_000,
+                confirmations: 7,
+                credited_outpoints: vec![(real_txid, 0)],
+                observations: sign_obs(wrong_addr_txid, 100_000, 7, vec![(real_txid, 0)]),
+            },
+        )
+        .unwrap();
+    assert!(
+        matches!(
+            nodes[follower_idx].handle_prepare(&prop_missing_txid),
+            Err(FedError::InvalidRequest(_))
+        ),
+        "C-01: ConfirmDeposit l1_txid must appear in credited_outpoints"
+    );
+
+    // Legitimate ConfirmDeposit succeeds across all 4 guardians!
+    let valid_obs = sign_obs(real_txid, 100_000, 7, vec![(real_txid, 0)]);
+    run_bft_round(
+        &nodes,
+        &all,
+        0,
+        ts,
+        BftAction::ConfirmDeposit {
+            quote_id: quote.quote_id.clone(),
+            l1_txid: real_txid,
+            confirmed_grains: 100_000,
+            confirmations: 7,
+            credited_outpoints: vec![(real_txid, 0)],
+            observations: valid_obs,
+        },
+    );
+    for n in &nodes {
+        let q = n.get_mint_quote(&quote.quote_id).unwrap();
+        assert_eq!(q.state, MintQuoteState::Paid);
+        assert_eq!(q.credited_grains, 100_000);
+    }
+}
+
+#[test]
+fn pentest_r4_c02_forged_melt_batch_lifecycle_actions_rejected_against_local_l1() {
+    let rpc = MockScrupleL1Rpc::new(Network::Testnet);
+    let nodes = build_distributed_cluster(
+        Network::Testnet,
+        3,
+        4,
+        rpc.clone(),
+        TestDigestStarkVerifier,
+        None,
+    );
+    let all = [0usize, 1, 2, 3];
+    let ts = nodes[0].info().unwrap().epoch_timestamp;
+    let fed_id = nodes[0].federation_id();
+
+    let (_quote, dep_txid, note_in, _, mint_resp) =
+        dist_fund_and_mint_bearer(&nodes, &all, &rpc, ts, 120_000, [0xE1u8; 32], false);
+    let _melt_quote = dist_create_and_submit_melt(
+        &nodes,
+        &all,
+        ts,
+        &note_in,
+        mint_resp.new_root,
+        "req_c02_melt",
+        [0xE9u8; 32],
+        50_000,
+        [0xE2u8; 32],
+    );
+    for n in &nodes {
+        n.sync_vault_utxos_from_l1().unwrap();
+    }
+    let batch_act = nodes[0]
+        .build_melt_batch_proposal_action()
+        .unwrap()
+        .unwrap();
+    let (batch_id, l1_txid) = match run_bft_round(&nodes, &all, 0, ts, batch_act).0 {
+        BftActionOutcome::MeltBatchProposed { batch_id, l1_txid } => (batch_id, l1_txid),
+        other => panic!("expected MeltBatchProposed, got {other:?}"),
+    };
+
+    let next_leader_and_follower = |nodes: &[FederationEngine<_, _>]| -> (usize, usize) {
+        let next_seq = nodes[0].bft_replica_state().unwrap().current_epoch_seq + 1;
+        let leader_gid = nodes[0].expected_leader(next_seq, 0);
+        let leader_idx = all
+            .iter()
+            .copied()
+            .find(|&i| nodes[i].quorum().local_guardian_id() == Some(leader_gid))
+            .unwrap();
+        (leader_idx, (leader_idx + 1) % 4)
+    };
+    let sign_tx_obs =
+        |txid: Hash32, confirmed: bool, confirmations: u64| -> Vec<TxConfirmObservation> {
+            [0usize, 1, 2]
+                .iter()
+                .map(|&i| {
+                    let mut obs = TxConfirmObservation {
+                        federation_id: fed_id,
+                        l1_txid: txid,
+                        confirmed,
+                        confirmations,
+                        block_height: if confirmed { Some(10) } else { None },
+                        guardian_id: nodes[i].quorum().local_guardian_id().unwrap(),
+                        sig: Vec::new(),
+                    };
+                    obs.sig = nodes[i]
+                        .quorum()
+                        .sign_local_digest(&obs.digest())
+                        .unwrap()
+                        .signature;
+                    obs
+                })
+                .collect()
+        };
+
+    // Attack 1: MarkMeltBroadcast BEFORE the melt batch tx exists in local L1 mempool or chain.
+    let (leader_idx, follower_idx) = next_leader_and_follower(&nodes);
+    let prop_unbroadcast = nodes[leader_idx]
+        .build_proposal(
+            0,
+            ts,
+            BftAction::MarkMeltBroadcast {
+                batch_id: batch_id.clone(),
+                l1_txid,
+            },
+        )
+        .unwrap();
+    assert!(
+        matches!(
+            nodes[follower_idx].handle_prepare(&prop_unbroadcast),
+            Err(FedError::PolicyViolation(_))
+        ),
+        "C-02: MarkMeltBroadcast without L1 mempool/chain presence MUST be rejected"
+    );
+
+    // Now legitimately partial-sign, assemble, and submit the melt batch tx to L1 mempool.
+    let ps0 = nodes[0].sign_local_melt_batch(&batch_id).unwrap();
+    let ps1 = nodes[1].sign_local_melt_batch(&batch_id).unwrap();
+    let ps2 = nodes[2].sign_local_melt_batch(&batch_id).unwrap();
+    let (assembled_txid, raw_tx) = nodes[0]
+        .verify_and_assemble_melt_batch(&batch_id, &[ps0, ps1, ps2])
+        .unwrap();
+    assert_eq!(assembled_txid, l1_txid);
+    rpc.submit_tx(&Transaction::from_bytes(&raw_tx).unwrap(), true)
+        .unwrap();
+
+    run_bft_round(
+        &nodes,
+        &all,
+        0,
+        ts,
+        BftAction::MarkMeltBroadcast {
+            batch_id: batch_id.clone(),
+            l1_txid,
+        },
+    );
+
+    // Attack 2: ConfirmMeltBatch while tx is STILL in mempool (0 confirmations), even with 3 forged obs.
+    let (leader_idx, follower_idx) = next_leader_and_follower(&nodes);
+    let prop_mempool_confirm = nodes[leader_idx]
+        .build_proposal(
+            0,
+            ts,
+            BftAction::ConfirmMeltBatch {
+                batch_id: batch_id.clone(),
+                confirmations: 10,
+                observations: sign_tx_obs(l1_txid, true, 10),
+            },
+        )
+        .unwrap();
+    assert!(
+        matches!(
+            nodes[follower_idx].handle_prepare(&prop_mempool_confirm),
+            Err(FedError::PolicyViolation(_))
+        ),
+        "C-02: ConfirmMeltBatch for unconfirmed mempool tx MUST be rejected"
+    );
+
+    // Attack 3: ConfirmMeltBatch substituting observations of an unrelated confirmed txid (`dep_txid`).
+    let prop_unrelated = nodes[leader_idx]
+        .build_proposal(
+            0,
+            ts,
+            BftAction::ConfirmMeltBatch {
+                batch_id: batch_id.clone(),
+                confirmations: 7,
+                observations: sign_tx_obs(dep_txid, true, 7),
+            },
+        )
+        .unwrap();
+    assert!(
+        matches!(
+            nodes[follower_idx].handle_prepare(&prop_unrelated),
+            Err(FedError::Quorum(_)) | Err(FedError::PolicyViolation(_))
+        ),
+        "C-02: ConfirmMeltBatch with unrelated confirmed txid MUST be rejected"
+    );
+
+    // Mine the genuine melt batch tx to 7 confirmations.
+    rpc.mine_mempool_block();
+    rpc.mine_empty_blocks(6);
+
+    // Attack 4a: ConfirmMeltBatch with `confirmations = u64::MAX` above honest observations -> Quorum error.
+    let prop_max_confs = nodes[leader_idx]
+        .build_proposal(
+            0,
+            ts,
+            BftAction::ConfirmMeltBatch {
+                batch_id: batch_id.clone(),
+                confirmations: u64::MAX,
+                observations: sign_tx_obs(l1_txid, true, 7),
+            },
+        )
+        .unwrap();
+    assert!(
+        matches!(
+            nodes[follower_idx].handle_prepare(&prop_max_confs),
+            Err(FedError::Quorum(_))
+        ),
+        "C-02: ConfirmMeltBatch with confirmations=u64::MAX above observations MUST fail quorum check"
+    );
+
+    // Attack 4b: Even if 3 colluding guardians sign `confirmations = u64::MAX`, local L1 check rejects!
+    let prop_colluding_max = nodes[leader_idx]
+        .build_proposal(
+            0,
+            ts,
+            BftAction::ConfirmMeltBatch {
+                batch_id: batch_id.clone(),
+                confirmations: u64::MAX,
+                observations: sign_tx_obs(l1_txid, true, u64::MAX),
+            },
+        )
+        .unwrap();
+    assert!(
+        matches!(
+            nodes[follower_idx].handle_prepare(&prop_colluding_max),
+            Err(FedError::PolicyViolation(_))
+        ),
+        "C-02: colluding ConfirmMeltBatch confirmations=u64::MAX MUST fail local L1 check"
+    );
+
+    // Attack 5: ProposeAntiZombieSweep when the original melt batch IS already confirmed on L1!
+    let az_ts = ts + nodes[0].config().l1_policy.melt_timeout_secs + 60;
+    for n in &nodes {
+        n.set_consensus_timestamp_for_test(az_ts).unwrap();
+    }
+    let forged_unconf_obs = sign_tx_obs(l1_txid, false, 0);
+    let az_act = nodes[0]
+        .build_anti_zombie_proposal_action(&batch_id, forged_unconf_obs)
+        .unwrap()
+        .expect("builder constructs anti-zombie sweep action");
+    let prop_fake_az = nodes[leader_idx].build_proposal(0, az_ts, az_act).unwrap();
+    assert!(
+        matches!(
+            nodes[follower_idx].handle_prepare(&prop_fake_az),
+            Err(FedError::PolicyViolation(_))
+        ),
+        "C-02: ProposeAntiZombieSweep on an already-confirmed melt batch MUST be rejected"
+    );
+
+    // Genuine ConfirmMeltBatch succeeds cleanly!
+    let real_obs: Vec<TxConfirmObservation> = [0, 1, 2]
+        .iter()
+        .map(|&i| nodes[i].collect_local_tx_observations(&[l1_txid]).unwrap()[0].clone())
+        .collect();
+    run_bft_round(
+        &nodes,
+        &all,
+        0,
+        az_ts,
+        BftAction::ConfirmMeltBatch {
+            batch_id: batch_id.clone(),
+            confirmations: 7,
+            observations: real_obs,
+        },
+    );
+    for n in &nodes {
+        assert_eq!(n.list_active_melt_batches().unwrap().len(), 0);
+    }
+}
+
+#[test]
+fn pentest_r4_h04_h05_m02_m03_consensus_and_policy_regressions() {
+    let rpc = MockScrupleL1Rpc::new(Network::Testnet);
+    let nodes = build_distributed_cluster(
+        Network::Testnet,
+        3,
+        4,
+        rpc.clone(),
+        TestDigestStarkVerifier,
+        None,
+    );
+    let all = [0usize, 1, 2, 3];
+    let ts = nodes[0].info().unwrap().epoch_timestamp;
+    let fed_id = nodes[0].federation_id();
+
+    let next_leader_and_follower = |nodes: &[FederationEngine<_, _>]| -> (usize, usize) {
+        let next_seq = nodes[0].bft_replica_state().unwrap().current_epoch_seq + 1;
+        let leader_gid = nodes[0].expected_leader(next_seq, 0);
+        let leader_idx = all
+            .iter()
+            .copied()
+            .find(|&i| nodes[i].quorum().local_guardian_id() == Some(leader_gid))
+            .unwrap();
+        (leader_idx, (leader_idx + 1) % 4)
+    };
+
+    // --- M-03: CreateMeltQuote must enforce exact fee_reserve, exact expiry_unix, canonical quote_id ---
+    let rx_addr = format_address_bech32m(Network::Testnet, ADDR_VERSION_SQISIGN_L1, &[0x51u8; 32]);
+    let base_act = nodes[0]
+        .build_create_melt_quote_action(MeltQuoteRequest {
+            address: rx_addr.clone(),
+            amount_grains: 50_000,
+            speed: MeltSpeed::Batched,
+        })
+        .unwrap();
+    let (canon_qid, canon_reserve, canon_created, canon_expiry) = match &base_act {
+        BftAction::CreateMeltQuote {
+            quote_id,
+            fee_reserve_grains,
+            created_unix,
+            expiry_unix,
+            ..
+        } => (
+            quote_id.clone(),
+            *fee_reserve_grains,
+            *created_unix,
+            *expiry_unix,
+        ),
+        other => panic!("expected CreateMeltQuote, got {other:?}"),
+    };
+    let (leader_idx, follower_idx) = next_leader_and_follower(&nodes);
+
+    // M-03a: Inflated fee_reserve_grains (14_000_000_000) -> rejected!
+    let prop_inflated_fee = nodes[leader_idx]
+        .build_proposal(
+            0,
+            ts,
+            BftAction::CreateMeltQuote {
+                req: MeltQuoteRequest {
+                    address: rx_addr.clone(),
+                    amount_grains: 50_000,
+                    speed: MeltSpeed::Batched,
+                },
+                quote_id: canon_qid.clone(),
+                fee_reserve_grains: 14_000_000_000,
+                created_unix: canon_created,
+                expiry_unix: canon_expiry,
+            },
+        )
+        .unwrap();
+    assert!(matches!(
+        nodes[follower_idx].handle_prepare(&prop_inflated_fee),
+        Err(FedError::InvalidRequest(_))
+    ));
+
+    // M-03b: Non-exact expiry_unix -> rejected!
+    let prop_bad_expiry = nodes[leader_idx]
+        .build_proposal(
+            0,
+            ts,
+            BftAction::CreateMeltQuote {
+                req: MeltQuoteRequest {
+                    address: rx_addr.clone(),
+                    amount_grains: 50_000,
+                    speed: MeltSpeed::Batched,
+                },
+                quote_id: canon_qid.clone(),
+                fee_reserve_grains: canon_reserve,
+                created_unix: canon_created,
+                expiry_unix: ts + 60,
+            },
+        )
+        .unwrap();
+    assert!(matches!(
+        nodes[follower_idx].handle_prepare(&prop_bad_expiry),
+        Err(FedError::InvalidRequest(_))
+    ));
+
+    // M-03c: Non-canonical quote_id -> rejected!
+    let prop_bad_qid = nodes[leader_idx]
+        .build_proposal(
+            0,
+            ts,
+            BftAction::CreateMeltQuote {
+                req: MeltQuoteRequest {
+                    address: rx_addr.clone(),
+                    amount_grains: 50_000,
+                    speed: MeltSpeed::Batched,
+                },
+                quote_id: "mlq_deadbeefdeadbeef".into(),
+                fee_reserve_grains: canon_reserve,
+                created_unix: canon_created,
+                expiry_unix: canon_expiry,
+            },
+        )
+        .unwrap();
+    assert!(matches!(
+        nodes[follower_idx].handle_prepare(&prop_bad_qid),
+        Err(FedError::InvalidRequest(_))
+    ));
+
+    // --- M-02: Per-recipient-address unpaid melt quote cap (16) blocks single-address exhaustion ---
+    for _ in 0..DEFAULT_MAX_ACTIVE_UNPAID_MELT_QUOTES_PER_ADDR {
+        let act = nodes[0]
+            .build_create_melt_quote_action(MeltQuoteRequest {
+                address: rx_addr.clone(),
+                amount_grains: 50_000,
+                speed: MeltSpeed::Batched,
+            })
+            .unwrap();
+        run_bft_round(&nodes, &all, 0, ts, act);
+    }
+    let cap_err = nodes[0]
+        .build_create_melt_quote_action(MeltQuoteRequest {
+            address: rx_addr.clone(),
+            amount_grains: 50_000,
+            speed: MeltSpeed::Batched,
+        })
+        .expect_err("17th unpaid melt quote for same address MUST hit per-address cap");
+    assert!(matches!(cap_err, FedError::PolicyViolation(_)));
+
+    // Different recipient address MUST still be accepted!
+    let other_addr =
+        format_address_bech32m(Network::Testnet, ADDR_VERSION_SQISIGN_L1, &[0x52u8; 32]);
+    let other_act = nodes[0]
+        .build_create_melt_quote_action(MeltQuoteRequest {
+            address: other_addr,
+            amount_grains: 50_000,
+            speed: MeltSpeed::Batched,
+        })
+        .expect("different recipient address must not be blocked by per-address cap");
+    run_bft_round(&nodes, &all, 0, ts, other_act);
+
+    // --- H-05: AdvanceClock bounded by local wall clock + max_clock_step_secs & strict forward ---
+    let wall_now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let max_step = nodes[0].config().max_clock_step_secs;
+    let cur_ts = wall_now + 100;
+    for n in &nodes {
+        n.set_consensus_timestamp_for_test(cur_ts).unwrap();
+    }
+    let (leader_idx, follower_idx) = next_leader_and_follower(&nodes);
+
+    // H-05a: Advancing beyond `wall_now + max_clock_step_secs` -> rejected with PolicyViolation!
+    let too_far = wall_now + max_step + 10;
+    let samples_far: Vec<(u8, u64, Vec<u8>)> = [0, 1, 2]
+        .iter()
+        .map(|&i| nodes[i].sign_local_clock_sample(too_far).unwrap())
+        .collect();
+    let prop_far = nodes[leader_idx]
+        .build_proposal(
+            0,
+            too_far,
+            BftAction::AdvanceClock {
+                epoch_timestamp: too_far,
+                samples: samples_far,
+            },
+        )
+        .unwrap();
+    assert!(
+        matches!(
+            nodes[follower_idx].handle_prepare(&prop_far),
+            Err(FedError::PolicyViolation(_))
+        ),
+        "H-05: AdvanceClock past wall_now + max_clock_step_secs MUST be rejected"
+    );
+
+    // H-05b: Zero-advance (`epoch_timestamp == cur_ts`) -> rejected with InvalidRequest!
+    let samples_same: Vec<(u8, u64, Vec<u8>)> = [0, 1, 2]
+        .iter()
+        .map(|&i| nodes[i].sign_local_clock_sample(cur_ts).unwrap())
+        .collect();
+    let prop_same = nodes[leader_idx]
+        .build_proposal(
+            0,
+            cur_ts,
+            BftAction::AdvanceClock {
+                epoch_timestamp: cur_ts,
+                samples: samples_same,
+            },
+        )
+        .unwrap();
+    assert!(
+        matches!(
+            nodes[follower_idx].handle_prepare(&prop_same),
+            Err(FedError::InvalidRequest(_))
+        ),
+        "H-05: AdvanceClock with non-strictly-increasing timestamp MUST be rejected"
+    );
+
+    // --- H-04: Replay MUST enforce canonical batch_id, sequence skew, and deterministic hot-signer policy ---
+    let (_mq, _dep_txid, note_in, _, mint_resp) =
+        dist_fund_and_mint_bearer(&nodes, &all, &rpc, cur_ts, 120_000, [0xF1u8; 32], false);
+    let _melt_q = dist_create_and_submit_melt(
+        &nodes,
+        &all,
+        cur_ts,
+        &note_in,
+        mint_resp.new_root,
+        "req_h04_melt",
+        [0xF9u8; 32],
+        50_000,
+        [0xF2u8; 32],
+    );
+    for n in &nodes {
+        n.sync_vault_utxos_from_l1().unwrap();
+    }
+    let valid_batch_act = nodes[0]
+        .build_melt_batch_proposal_action()
+        .unwrap()
+        .unwrap();
+
+    // Helper: forge a quorum-signed BftLogEntry (3-of-4 PrepareQc/PreCommitQc/CommitQc) for replay validation testing.
+    let make_forged_log_entry = |action: BftAction| -> BftLogEntry {
+        let next_seq = nodes[0].bft_replica_state().unwrap().current_epoch_seq + 1;
+        let leader_gid = nodes[0].expected_leader(next_seq, 0);
+        let leader_idx = all
+            .iter()
+            .copied()
+            .find(|&i| nodes[i].quorum().local_guardian_id() == Some(leader_gid))
+            .unwrap();
+        let proposal = nodes[leader_idx].build_proposal(0, cur_ts, action).unwrap();
+        let (a_digest, p_hash) = proposal.digests();
+        let st = nodes[0].load_state().unwrap();
+        let result_epoch_id = st.epoch_id + 1;
+        let root_resp = nodes[0].merkle_root(st.active_tree_id).unwrap();
+        let prepare_votes = [0usize, 1, 2]
+            .iter()
+            .map(|&i| {
+                let mut v = PrepareVote {
+                    federation_id: fed_id,
+                    epoch_seq: next_seq,
+                    view: 0,
+                    proposal_hash: p_hash,
+                    action_digest: a_digest,
+                    voter_id: nodes[i].quorum().local_guardian_id().unwrap(),
+                    sig: Vec::new(),
+                };
+                v.sig = nodes[i]
+                    .quorum()
+                    .sign_local_digest(&v.digest())
+                    .unwrap()
+                    .signature;
+                v
+            })
+            .collect();
+        let precommit_votes = [0usize, 1, 2]
+            .iter()
+            .map(|&i| {
+                let mut v = PreCommitVote {
+                    federation_id: fed_id,
+                    epoch_seq: next_seq,
+                    view: 0,
+                    proposal_hash: p_hash,
+                    action_digest: a_digest,
+                    voter_id: nodes[i].quorum().local_guardian_id().unwrap(),
+                    sig: Vec::new(),
+                };
+                v.sig = nodes[i]
+                    .quorum()
+                    .sign_local_digest(&v.digest())
+                    .unwrap()
+                    .signature;
+                v
+            })
+            .collect();
+        let commit_votes = [0usize, 1, 2]
+            .iter()
+            .map(|&i| {
+                let mut v = CommitVote {
+                    federation_id: fed_id,
+                    epoch_seq: next_seq,
+                    view: 0,
+                    proposal_hash: p_hash,
+                    result_epoch_id,
+                    result_tree_id: st.active_tree_id,
+                    result_leaf_count: root_resp.leaf_count,
+                    result_anchor_root: root_resp.anchor_root,
+                    epoch_timestamp: cur_ts,
+                    voter_id: nodes[i].quorum().local_guardian_id().unwrap(),
+                    commit_sig: Vec::new(),
+                    attestation_sig: Vec::new(),
+                    mint_quote_sig: None,
+                    extra_mint_quote_sigs: Vec::new(),
+                };
+                v.commit_sig = nodes[i]
+                    .quorum()
+                    .sign_local_digest(&v.commit_digest())
+                    .unwrap()
+                    .signature;
+                v.attestation_sig = nodes[i]
+                    .quorum()
+                    .sign_local_digest(&v.attestation().digest())
+                    .unwrap()
+                    .signature;
+                v
+            })
+            .collect();
+        BftLogEntry {
+            epoch_seq: next_seq,
+            proposal,
+            prepare_qc: PrepareQc {
+                federation_id: fed_id,
+                epoch_seq: next_seq,
+                view: 0,
+                proposal_hash: p_hash,
+                action_digest: a_digest,
+                votes: prepare_votes,
+            },
+            pre_commit_qc: PreCommitQc {
+                federation_id: fed_id,
+                epoch_seq: next_seq,
+                view: 0,
+                proposal_hash: p_hash,
+                action_digest: a_digest,
+                votes: precommit_votes,
+            },
+            commit_qc: CommitQc {
+                federation_id: fed_id,
+                epoch_seq: next_seq,
+                view: 0,
+                proposal_hash: p_hash,
+                result_epoch_id,
+                result_tree_id: st.active_tree_id,
+                result_leaf_count: root_resp.leaf_count,
+                result_anchor_root: root_resp.anchor_root,
+                epoch_timestamp: cur_ts,
+                votes: commit_votes,
+            },
+            result_epoch_id,
+            result_anchor_root: root_resp.anchor_root,
+        }
+    };
+
+    // H-04a: Non-canonical batch_id ("mb_evil_batch_0001") MUST be rejected on replay!
+    let mut non_canon_act = valid_batch_act.clone();
+    if let BftAction::ProposeMeltBatch { batch_id, .. } = &mut non_canon_act {
+        *batch_id = "mb_evil_batch_0001".into();
+    }
+    let entry_non_canon = make_forged_log_entry(non_canon_act);
+    assert!(
+        matches!(
+            nodes[3].replay_committed_entry(&entry_non_canon),
+            Err(FedError::InvalidRequest(_))
+        ),
+        "H-04: replay_committed_entry MUST reject non-canonical batch_id"
+    );
+
+    // H-04b: Sequence skew (> MAX_MELT_BATCH_SEQ_SKEW) MUST be rejected on replay!
+    let mut skew_act = valid_batch_act.clone();
+    if let BftAction::ProposeMeltBatch { batch_id, .. } = &mut skew_act {
+        *batch_id = format!("mb_{:016x}", 1 + MAX_MELT_BATCH_SEQ_SKEW + 10);
+    }
+    let entry_skew = make_forged_log_entry(skew_act);
+    assert!(
+        matches!(
+            nodes[3].replay_committed_entry(&entry_skew),
+            Err(FedError::InvalidRequest(_))
+        ),
+        "H-04: replay_committed_entry MUST enforce MAX_MELT_BATCH_SEQ_SKEW"
+    );
+
+    // H-04c: Tripped hot-signer circuit breaker MUST be enforced on replay!
+    {
+        let mut g = nodes[3].inner.lock().unwrap();
+        g.hot_signer.trip("test tripped before replay");
+    }
+    let entry_valid = make_forged_log_entry(valid_batch_act);
+    assert!(
+        matches!(
+            nodes[3].replay_committed_entry(&entry_valid),
+            Err(FedError::CircuitBreakerTripped(_))
+        ),
+        "H-04: replay_committed_entry MUST enforce deterministic hot-signer circuit breaker"
+    );
+}
+
+#[test]
+fn pentest_r4_review_replay_l1_conf_depth_and_clock_regressions() {
+    let rpc = MockScrupleL1Rpc::new(Network::Testnet);
+    let nodes = build_distributed_cluster(
+        Network::Testnet,
+        3,
+        4,
+        rpc.clone(),
+        TestDigestStarkVerifier,
+        None,
+    );
+    let all = [0usize, 1, 2, 3];
+    let ts = nodes[0].info().unwrap().epoch_timestamp;
+    let fed_id = nodes[0].federation_id();
+
+    let next_leader_and_follower = |nodes: &[FederationEngine<_, _>]| -> (usize, usize) {
+        let next_seq = nodes[0].bft_replica_state().unwrap().current_epoch_seq + 1;
+        let leader_gid = nodes[0].expected_leader(next_seq, 0);
+        let leader_idx = all
+            .iter()
+            .copied()
+            .find(|&i| nodes[i].quorum().local_guardian_id() == Some(leader_gid))
+            .unwrap();
+        (leader_idx, (leader_idx + 1) % 4)
+    };
+
+    let make_forged_log_entry =
+        |nodes: &[FederationEngine<_, _>], epoch_ts: u64, action: BftAction| -> BftLogEntry {
+            let next_seq = nodes[0].bft_replica_state().unwrap().current_epoch_seq + 1;
+            let leader_gid = nodes[0].expected_leader(next_seq, 0);
+            let leader_idx = all
+                .iter()
+                .copied()
+                .find(|&i| nodes[i].quorum().local_guardian_id() == Some(leader_gid))
+                .unwrap();
+            let proposal = nodes[leader_idx]
+                .build_proposal(0, epoch_ts, action)
+                .unwrap();
+            let (a_digest, p_hash) = proposal.digests();
+            let st = nodes[0].load_state().unwrap();
+            let result_epoch_id = st.epoch_id + 1;
+            let root_resp = nodes[0].merkle_root(st.active_tree_id).unwrap();
+            let prepare_votes = [0usize, 1, 2]
+                .iter()
+                .map(|&i| {
+                    let mut v = PrepareVote {
+                        federation_id: fed_id,
+                        epoch_seq: next_seq,
+                        view: 0,
+                        proposal_hash: p_hash,
+                        action_digest: a_digest,
+                        voter_id: nodes[i].quorum().local_guardian_id().unwrap(),
+                        sig: Vec::new(),
+                    };
+                    v.sig = nodes[i]
+                        .quorum()
+                        .sign_local_digest(&v.digest())
+                        .unwrap()
+                        .signature;
+                    v
+                })
+                .collect();
+            let precommit_votes = [0usize, 1, 2]
+                .iter()
+                .map(|&i| {
+                    let mut v = PreCommitVote {
+                        federation_id: fed_id,
+                        epoch_seq: next_seq,
+                        view: 0,
+                        proposal_hash: p_hash,
+                        action_digest: a_digest,
+                        voter_id: nodes[i].quorum().local_guardian_id().unwrap(),
+                        sig: Vec::new(),
+                    };
+                    v.sig = nodes[i]
+                        .quorum()
+                        .sign_local_digest(&v.digest())
+                        .unwrap()
+                        .signature;
+                    v
+                })
+                .collect();
+            let commit_votes = [0usize, 1, 2]
+                .iter()
+                .map(|&i| {
+                    let mut v = CommitVote {
+                        federation_id: fed_id,
+                        epoch_seq: next_seq,
+                        view: 0,
+                        proposal_hash: p_hash,
+                        result_epoch_id,
+                        result_tree_id: st.active_tree_id,
+                        result_leaf_count: root_resp.leaf_count,
+                        result_anchor_root: root_resp.anchor_root,
+                        epoch_timestamp: epoch_ts,
+                        voter_id: nodes[i].quorum().local_guardian_id().unwrap(),
+                        commit_sig: Vec::new(),
+                        attestation_sig: Vec::new(),
+                        mint_quote_sig: None,
+                        extra_mint_quote_sigs: Vec::new(),
+                    };
+                    v.commit_sig = nodes[i]
+                        .quorum()
+                        .sign_local_digest(&v.commit_digest())
+                        .unwrap()
+                        .signature;
+                    v.attestation_sig = nodes[i]
+                        .quorum()
+                        .sign_local_digest(&v.attestation().digest())
+                        .unwrap()
+                        .signature;
+                    v
+                })
+                .collect();
+            BftLogEntry {
+                epoch_seq: next_seq,
+                proposal,
+                prepare_qc: PrepareQc {
+                    federation_id: fed_id,
+                    epoch_seq: next_seq,
+                    view: 0,
+                    proposal_hash: p_hash,
+                    action_digest: a_digest,
+                    votes: prepare_votes,
+                },
+                pre_commit_qc: PreCommitQc {
+                    federation_id: fed_id,
+                    epoch_seq: next_seq,
+                    view: 0,
+                    proposal_hash: p_hash,
+                    action_digest: a_digest,
+                    votes: precommit_votes,
+                },
+                commit_qc: CommitQc {
+                    federation_id: fed_id,
+                    epoch_seq: next_seq,
+                    view: 0,
+                    proposal_hash: p_hash,
+                    result_epoch_id,
+                    result_tree_id: st.active_tree_id,
+                    result_leaf_count: root_resp.leaf_count,
+                    result_anchor_root: root_resp.anchor_root,
+                    epoch_timestamp: epoch_ts,
+                    votes: commit_votes,
+                },
+                result_epoch_id,
+                result_anchor_root: root_resp.anchor_root,
+            }
+        };
+
+    // Mine 10 empty blocks first so `chain_height + 1 >= 11`, ensuring inflated confirmation
+    // claims like `confirmations = 6` or `10` are strictly below `chain_height + 1`!
+    rpc.mine_empty_blocks(10);
+
+    // --- Review #1 & #2 (C-01): Replay L1 verification, empty outpoints, and conf-depth equality ---
+    let (claim_pk, _) = test_claim_kp();
+    let create_act = nodes[0]
+        .build_create_mint_quote_action(&MintQuoteRequest {
+            amount_grains: 50_000, // eligible for fast_confirmations (2 confs on testnet)
+            claim_pubkey: *claim_pk,
+        })
+        .unwrap();
+    let quote = match run_bft_round(&nodes, &all, 0, ts, create_act).0 {
+        BftActionOutcome::MintQuote(q) => q,
+        other => panic!("expected MintQuote, got {other:?}"),
+    };
+    let (_, dep_hash) = parse_bech32m_for_network(&quote.address, Network::Testnet).unwrap();
+
+    let sign_dep_obs = |l1_txid: Hash32,
+                        confirmed_grains: u64,
+                        confirmations: u64,
+                        credited_outpoints: Vec<(Hash32, u32)>|
+     -> Vec<DepositObservation> {
+        [0usize, 1, 2]
+            .iter()
+            .map(|&i| {
+                let mut obs = DepositObservation {
+                    federation_id: fed_id,
+                    quote_id: quote.quote_id.clone(),
+                    l1_txid,
+                    confirmed_grains,
+                    confirmations,
+                    credited_outpoints: credited_outpoints.clone(),
+                    guardian_id: nodes[i].quorum().local_guardian_id().unwrap(),
+                    sig: Vec::new(),
+                };
+                obs.sig = nodes[i]
+                    .quorum()
+                    .sign_local_digest(&obs.digest())
+                    .unwrap()
+                    .signature;
+                obs
+            })
+            .collect()
+    };
+
+    // 1a. Replayed ConfirmDeposit with empty credited_outpoints MUST be rejected.
+    let fake_txid = [0x9A; 32];
+    let entry_empty_ops = make_forged_log_entry(
+        &nodes,
+        ts,
+        BftAction::ConfirmDeposit {
+            quote_id: quote.quote_id.clone(),
+            l1_txid: fake_txid,
+            confirmed_grains: 50_000,
+            confirmations: 6,
+            credited_outpoints: Vec::new(),
+            observations: sign_dep_obs(fake_txid, 50_000, 6, Vec::new()),
+        },
+    );
+    assert!(
+        matches!(
+            nodes[3].replay_committed_entry(&entry_empty_ops),
+            Err(FedError::InvalidRequest(_))
+        ),
+        "Review #1: replay_committed_entry MUST reject ConfirmDeposit with empty credited_outpoints"
+    );
+
+    // 1b. Replayed ConfirmDeposit with nonexistent L1 txid MUST be rejected.
+    let entry_fake_dep = make_forged_log_entry(
+        &nodes,
+        ts,
+        BftAction::ConfirmDeposit {
+            quote_id: quote.quote_id.clone(),
+            l1_txid: fake_txid,
+            confirmed_grains: 50_000,
+            confirmations: 6,
+            credited_outpoints: vec![(fake_txid, 0)],
+            observations: sign_dep_obs(fake_txid, 50_000, 6, vec![(fake_txid, 0)]),
+        },
+    );
+    assert!(
+        matches!(
+            nodes[3].replay_committed_entry(&entry_fake_dep),
+            Err(FedError::PolicyViolation(_))
+        ),
+        "Review #1: replay_committed_entry MUST reject forged ConfirmDeposit missing from local L1"
+    );
+
+    // 2a. Real deposit at fast-conf depth (2 confs) with 3 colluding guardians claiming 6 confs
+    //     (<= chain_height + 1) to clear `used_fast_confirmations` -> rejected on BOTH live & replay!
+    let (fast_txid, _) = rpc.credit_confirmed_outputs(vec![Output::new_v2(dep_hash, 50_000)]);
+    rpc.mine_empty_blocks(1); // exactly 2 confs (< 6 standard_confirmations)
+    let inflated_dep_act = BftAction::ConfirmDeposit {
+        quote_id: quote.quote_id.clone(),
+        l1_txid: fast_txid,
+        confirmed_grains: 50_000,
+        confirmations: 6,
+        credited_outpoints: vec![(fast_txid, 0)],
+        observations: sign_dep_obs(fast_txid, 50_000, 6, vec![(fast_txid, 0)]),
+    };
+    let (leader_idx, follower_idx) = next_leader_and_follower(&nodes);
+    let prop_inflated_dep = nodes[leader_idx]
+        .build_proposal(0, ts, inflated_dep_act.clone())
+        .unwrap();
+    assert!(
+        matches!(
+            nodes[follower_idx].handle_prepare(&prop_inflated_dep),
+            Err(FedError::PolicyViolation(_))
+        ),
+        "Review #2: live ConfirmDeposit claiming 6 confs for a 2-conf tx MUST be rejected"
+    );
+    let entry_inflated_dep = make_forged_log_entry(&nodes, ts, inflated_dep_act);
+    assert!(
+        matches!(
+            nodes[3].replay_committed_entry(&entry_inflated_dep),
+            Err(FedError::PolicyViolation(_))
+        ),
+        "Review #2: replayed ConfirmDeposit claiming 6 confs for a 2-conf tx MUST be rejected"
+    );
+
+    // --- Review #1 & #2 (C-02): Replay L1 checks & conf-depth equality on melt batch lifecycle ---
+    let (_mq2, _dep2, note_in, _, mint_resp) =
+        dist_fund_and_mint_bearer(&nodes, &all, &rpc, ts, 120_000, [0x71u8; 32], false);
+    let _melt_q = dist_create_and_submit_melt(
+        &nodes,
+        &all,
+        ts,
+        &note_in,
+        mint_resp.new_root,
+        "req_rev_melt",
+        [0x79u8; 32],
+        50_000,
+        [0x72u8; 32],
+    );
+    for n in &nodes {
+        n.sync_vault_utxos_from_l1().unwrap();
+    }
+    let batch_act = nodes[0]
+        .build_melt_batch_proposal_action()
+        .unwrap()
+        .unwrap();
+    let (batch_id, l1_txid) = match run_bft_round(&nodes, &all, 0, ts, batch_act).0 {
+        BftActionOutcome::MeltBatchProposed { batch_id, l1_txid } => (batch_id, l1_txid),
+        other => panic!("expected MeltBatchProposed, got {other:?}"),
+    };
+    let ps0 = nodes[0].sign_local_melt_batch(&batch_id).unwrap();
+    let ps1 = nodes[1].sign_local_melt_batch(&batch_id).unwrap();
+    let ps2 = nodes[2].sign_local_melt_batch(&batch_id).unwrap();
+    let (_, raw_tx) = nodes[0]
+        .verify_and_assemble_melt_batch(&batch_id, &[ps0, ps1, ps2])
+        .unwrap();
+    rpc.submit_tx(&Transaction::from_bytes(&raw_tx).unwrap(), true)
+        .unwrap();
+    run_bft_round(
+        &nodes,
+        &all,
+        0,
+        ts,
+        BftAction::MarkMeltBroadcast {
+            batch_id: batch_id.clone(),
+            l1_txid,
+        },
+    );
+
+    let sign_tx_obs =
+        |txid: Hash32, confirmed: bool, confirmations: u64| -> Vec<TxConfirmObservation> {
+            [0usize, 1, 2]
+                .iter()
+                .map(|&i| {
+                    let mut obs = TxConfirmObservation {
+                        federation_id: fed_id,
+                        l1_txid: txid,
+                        confirmed,
+                        confirmations,
+                        block_height: if confirmed { Some(12) } else { None },
+                        guardian_id: nodes[i].quorum().local_guardian_id().unwrap(),
+                        sig: Vec::new(),
+                    };
+                    obs.sig = nodes[i]
+                        .quorum()
+                        .sign_local_digest(&obs.digest())
+                        .unwrap()
+                        .signature;
+                    obs
+                })
+                .collect()
+        };
+
+    // 1c. Replayed ConfirmMeltBatch while tx is still in mempool MUST be rejected.
+    let entry_mempool_confirm = make_forged_log_entry(
+        &nodes,
+        ts,
+        BftAction::ConfirmMeltBatch {
+            batch_id: batch_id.clone(),
+            confirmations: 6,
+            observations: sign_tx_obs(l1_txid, true, 6),
+        },
+    );
+    assert!(
+        matches!(
+            nodes[3].replay_committed_entry(&entry_mempool_confirm),
+            Err(FedError::PolicyViolation(_))
+        ),
+        "Review #1: replay_committed_entry MUST reject ConfirmMeltBatch for unconfirmed mempool tx"
+    );
+
+    // Mine the melt batch to exactly 6 confirmations (chain height > 15).
+    rpc.mine_mempool_block();
+    rpc.mine_empty_blocks(5);
+
+    // 2b. Colluding guardians claim confirmations=10 (<= chain_height + 1) for a 6-conf melt batch
+    //     -> rejected on BOTH live handle_prepare AND replay_committed_entry!
+    let inflated_melt_act = BftAction::ConfirmMeltBatch {
+        batch_id: batch_id.clone(),
+        confirmations: 10,
+        observations: sign_tx_obs(l1_txid, true, 10),
+    };
+    let (leader_idx, follower_idx) = next_leader_and_follower(&nodes);
+    let prop_inflated_melt = nodes[leader_idx]
+        .build_proposal(0, ts, inflated_melt_act.clone())
+        .unwrap();
+    assert!(
+        matches!(
+            nodes[follower_idx].handle_prepare(&prop_inflated_melt),
+            Err(FedError::PolicyViolation(_))
+        ),
+        "Review #2: live ConfirmMeltBatch claiming 10 confs for a 6-conf tx MUST be rejected"
+    );
+    let entry_inflated_melt = make_forged_log_entry(&nodes, ts, inflated_melt_act);
+    assert!(
+        matches!(
+            nodes[3].replay_committed_entry(&entry_inflated_melt),
+            Err(FedError::PolicyViolation(_))
+        ),
+        "Review #2: replayed ConfirmMeltBatch claiming 10 confs for a 6-conf tx MUST be rejected"
+    );
+
+    // 1d. Replayed ProposeAntiZombieSweep when original melt tx IS confirmed MUST be rejected.
+    let az_ts = ts + nodes[0].config().l1_policy.melt_timeout_secs + 60;
+    for n in &nodes {
+        n.set_consensus_timestamp_for_test(az_ts).unwrap();
+    }
+    let az_act = nodes[0]
+        .build_anti_zombie_proposal_action(&batch_id, sign_tx_obs(l1_txid, false, 0))
+        .unwrap()
+        .expect("builder constructs anti-zombie sweep");
+    let entry_fake_az = make_forged_log_entry(&nodes, az_ts, az_act);
+    assert!(
+        matches!(
+            nodes[3].replay_committed_entry(&entry_fake_az),
+            Err(FedError::PolicyViolation(_))
+        ),
+        "Review #1: replay_committed_entry MUST reject ProposeAntiZombieSweep for confirmed melt tx"
+    );
+
+    // 1e. Replayed RefundMeltBatch with a nonexistent invalidation txid MUST be rejected.
+    //     First legitimately evict a second melt batch and commit ProposeAntiZombieSweep so the
+    //     batch enters `Invalidating`, then attempt to replay RefundMeltBatch without L1 tx!
+    let (_mq3, _dep3, note_in3, _, mint_resp3) =
+        dist_fund_and_mint_bearer(&nodes, &all, &rpc, az_ts, 120_000, [0x75u8; 32], false);
+    let _melt_q3 = dist_create_and_submit_melt(
+        &nodes,
+        &all,
+        az_ts,
+        &note_in3,
+        mint_resp3.new_root,
+        "req_rev_refund_melt",
+        [0x7Au8; 32],
+        50_000,
+        [0x76u8; 32],
+    );
+    for n in &nodes {
+        n.sync_vault_utxos_from_l1().unwrap();
+    }
+    let batch_act3 = nodes[0]
+        .build_melt_batch_proposal_action()
+        .unwrap()
+        .unwrap();
+    let (batch_id3, l1_txid3) = match run_bft_round(&nodes, &all, 0, az_ts, batch_act3).0 {
+        BftActionOutcome::MeltBatchProposed { batch_id, l1_txid } => (batch_id, l1_txid),
+        other => panic!("expected MeltBatchProposed, got {other:?}"),
+    };
+    let ps3_0 = nodes[0].sign_local_melt_batch(&batch_id3).unwrap();
+    let ps3_1 = nodes[1].sign_local_melt_batch(&batch_id3).unwrap();
+    let ps3_2 = nodes[2].sign_local_melt_batch(&batch_id3).unwrap();
+    let (_, raw_tx3) = nodes[0]
+        .verify_and_assemble_melt_batch(&batch_id3, &[ps3_0, ps3_1, ps3_2])
+        .unwrap();
+    rpc.submit_tx(&Transaction::from_bytes(&raw_tx3).unwrap(), true)
+        .unwrap();
+    run_bft_round(
+        &nodes,
+        &all,
+        0,
+        az_ts,
+        BftAction::MarkMeltBroadcast {
+            batch_id: batch_id3.clone(),
+            l1_txid: l1_txid3,
+        },
+    );
+    assert!(rpc.evict_from_mempool(&l1_txid3));
+    let az_ts3 = az_ts + nodes[0].config().l1_policy.melt_timeout_secs + 60;
+    for n in &nodes {
+        n.set_consensus_timestamp_for_test(az_ts3).unwrap();
+    }
+    let unconf_obs3: Vec<TxConfirmObservation> = [0, 1, 2]
+        .iter()
+        .map(|&i| nodes[i].collect_local_tx_observations(&[l1_txid3]).unwrap()[0].clone())
+        .collect();
+    let az_act3 = nodes[0]
+        .build_anti_zombie_proposal_action(&batch_id3, unconf_obs3)
+        .unwrap()
+        .expect("must build anti-zombie sweep for evicted batch");
+    let inv_txid3 = match run_bft_round(&nodes, &all, 0, az_ts3, az_act3).0 {
+        BftActionOutcome::AntiZombieSweepProposed {
+            invalidation_txid, ..
+        } => invalidation_txid,
+        other => panic!("expected AntiZombieSweepProposed, got {other:?}"),
+    };
+    // Do NOT submit/mine `inv_txid3` on L1 — forge 3 colluding confirmed observations and replay!
+    let entry_fake_refund = make_forged_log_entry(
+        &nodes,
+        az_ts3,
+        BftAction::RefundMeltBatch {
+            batch_id: batch_id3,
+            invalidation_txid: inv_txid3,
+            observations: sign_tx_obs(inv_txid3, true, 6),
+        },
+    );
+    assert!(
+        matches!(
+            nodes[3].replay_committed_entry(&entry_fake_refund),
+            Err(FedError::PolicyViolation(_))
+        ),
+        "Review #1: replay_committed_entry MUST reject RefundMeltBatch when invalidation tx is not confirmed on local L1"
+    );
+
+    // --- Review #4 (H-05): Replayed AdvanceClock MUST enforce monotonicity & wall-clock cap ---
+    let wall_now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let max_step = nodes[0].config().max_clock_step_secs;
+    let cur_ts = wall_now + 100;
+    for n in &nodes {
+        n.set_consensus_timestamp_for_test(cur_ts).unwrap();
+    }
+
+    // 4a. Replay AdvanceClock jumping past `wall_now + max_clock_step_secs` -> PolicyViolation.
+    let too_far = wall_now + max_step + 10;
+    let samples_far: Vec<(u8, u64, Vec<u8>)> = [0, 1, 2]
+        .iter()
+        .map(|&i| nodes[i].sign_local_clock_sample(too_far).unwrap())
+        .collect();
+    let entry_clock_far = make_forged_log_entry(
+        &nodes,
+        too_far,
+        BftAction::AdvanceClock {
+            epoch_timestamp: too_far,
+            samples: samples_far,
+        },
+    );
+    assert!(
+        matches!(
+            nodes[3].replay_committed_entry(&entry_clock_far),
+            Err(FedError::PolicyViolation(_))
+        ),
+        "Review #4: replay_committed_entry MUST reject AdvanceClock past wall_now + max_clock_step_secs"
+    );
+
+    // 4b. Replay AdvanceClock with non-strictly-advancing timestamp -> InvalidRequest.
+    let samples_same: Vec<(u8, u64, Vec<u8>)> = [0, 1, 2]
+        .iter()
+        .map(|&i| nodes[i].sign_local_clock_sample(cur_ts).unwrap())
+        .collect();
+    let entry_clock_same = make_forged_log_entry(
+        &nodes,
+        cur_ts,
+        BftAction::AdvanceClock {
+            epoch_timestamp: cur_ts,
+            samples: samples_same,
+        },
+    );
+    assert!(
+        matches!(
+            nodes[3].replay_committed_entry(&entry_clock_same),
+            Err(FedError::InvalidRequest(_))
+        ),
+        "Review #4: replay_committed_entry MUST reject non-advancing AdvanceClock"
+    );
+
+    // 4c. Replay AdvanceClock from `epoch_timestamp == 0` jumping far into the future -> PolicyViolation.
+    for n in &nodes {
+        let mut g = n.inner.lock().unwrap();
+        let mut st = n.load_state().unwrap();
+        st.epoch_timestamp = 0;
+        g.clock.epoch_timestamp = 0;
+        let wtx = n.storage.begin_write().unwrap();
+        FedStorage::write_fed_state(&wtx, &st).unwrap();
+        wtx.commit().unwrap();
+    }
+    let far_future = wall_now + 86_400 * 30;
+    let samples_zero_jump: Vec<(u8, u64, Vec<u8>)> = [0, 1, 2]
+        .iter()
+        .map(|&i| nodes[i].sign_local_clock_sample(far_future).unwrap())
+        .collect();
+    let entry_zero_jump = make_forged_log_entry(
+        &nodes,
+        far_future,
+        BftAction::AdvanceClock {
+            epoch_timestamp: far_future,
+            samples: samples_zero_jump,
+        },
+    );
+    assert!(
+        matches!(
+            nodes[3].replay_committed_entry(&entry_zero_jump),
+            Err(FedError::PolicyViolation(_))
+        ),
+        "Review #4: replay_committed_entry from epoch_timestamp=0 MUST still enforce wall-clock bound"
     );
 }

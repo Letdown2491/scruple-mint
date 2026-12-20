@@ -3127,3 +3127,287 @@ async fn pentest_round4_peer_auth_replay_cross_peer_and_rate_limit() {
 
     shutdown_cluster(&nodes);
 }
+
+#[tokio::test]
+async fn pentest_r4_c03_h05_peer_sender_binding_and_clock_sample_bounds() {
+    let rpc = MockScrupleL1Rpc::new(Network::Devnet);
+    let tmp = tempfile::tempdir().unwrap();
+    let db_paths = make_db_paths(tmp.path(), "", 4);
+    let (nodes, _, _, _) = spawn_four_server_cluster(rpc, &db_paths).await;
+    let client = TestHttpClient::new();
+
+    // Advance one epoch so we have a live committed epoch_seq >= 1.
+    let leader_idx = current_leader_idx(&nodes).await;
+    let _ = nodes[leader_idx].driver.tick_distributed_clock().await;
+    for n in &nodes {
+        let _ = n.driver.sync_from_peers().await;
+    }
+    let cur_seq = nodes[0]
+        .engine
+        .bft_replica_state()
+        .unwrap()
+        .current_epoch_seq;
+    let next_seq = cur_seq + 1;
+
+    // --- H-05: /internal/v1/bft/clock-sample rejects far-future epoch_seq pre-signing ---
+    let get_clock_sample = |query: &str| {
+        let client = &client;
+        let sender = &nodes[1];
+        let target = &nodes[0];
+        let pq = format!("/internal/v1/bft/clock-sample{query}");
+        async move {
+            let headers = sender
+                .driver
+                .build_peer_auth_headers(target.guardian_id, "GET", &pq, &[])
+                .await
+                .unwrap();
+            client
+                .inner
+                .get(format!("{}{pq}", target.peer_url))
+                .headers(headers)
+                .send()
+                .await
+                .unwrap()
+                .status()
+        }
+    };
+    assert_eq!(
+        get_clock_sample("?epoch_seq=999999").await,
+        400,
+        "H-05: far-future clock-sample epoch_seq MUST be rejected with 400"
+    );
+    assert_eq!(
+        get_clock_sample(&format!("?epoch_seq={}", next_seq + 1)).await,
+        400,
+        "H-05: next_seq + 1 clock-sample MUST be rejected with 400"
+    );
+    assert_eq!(
+        get_clock_sample("?epoch_seq=0").await,
+        200,
+        "H-05: epoch_seq=0 liveness probe MUST remain allowed"
+    );
+    assert_eq!(
+        get_clock_sample(&format!("?epoch_seq={next_seq}")).await,
+        200,
+        "H-05: epoch_seq=next_seq MUST succeed"
+    );
+
+    // --- C-03: /prepare, /pre-commit, /commit, /view-change MUST bind AuthenticatedPeer to payload sender ---
+    let prop_leader_idx = current_leader_idx(&nodes).await;
+    let spoof_sender_idx = (prop_leader_idx + 1) % 4;
+    let target_idx = (prop_leader_idx + 2) % 4;
+    let ts = nodes[prop_leader_idx]
+        .engine
+        .info()
+        .unwrap()
+        .epoch_timestamp;
+    let proposal_from_leader = nodes[prop_leader_idx]
+        .engine
+        .build_proposal(
+            0,
+            ts,
+            BftAction::RotateTree {
+                force: false,
+                gov_cert: None,
+            },
+        )
+        .unwrap();
+    // `spoof_sender_idx` authenticates x-bft-* headers, but payload claims proposer_id == leader!
+    assert_eq!(
+        post_peer_authed(
+            &client,
+            &nodes[spoof_sender_idx],
+            &nodes[target_idx],
+            "/internal/v1/bft/prepare",
+            &proposal_from_leader,
+        )
+        .await
+        .status(),
+        401,
+        "C-03: /prepare with AuthenticatedPeer != proposal.proposer_id MUST return 401"
+    );
+
+    let (a_digest, p_hash) = proposal_from_leader.digests();
+    let precommit_req = PreCommitRequest {
+        proposal: Some(proposal_from_leader.clone()),
+        prepare_qc: PrepareQc {
+            federation_id: nodes[prop_leader_idx].engine.federation_id(),
+            epoch_seq: proposal_from_leader.epoch_seq,
+            view: 0,
+            proposal_hash: p_hash,
+            action_digest: a_digest,
+            votes: Vec::new(),
+        },
+    };
+    assert_eq!(
+        post_peer_authed(
+            &client,
+            &nodes[spoof_sender_idx],
+            &nodes[target_idx],
+            "/internal/v1/bft/pre-commit",
+            &precommit_req,
+        )
+        .await
+        .status(),
+        401,
+        "C-03: /pre-commit with AuthenticatedPeer != proposal.proposer_id MUST return 401"
+    );
+
+    let commit_req = CommitRequest {
+        proposal: Some(proposal_from_leader.clone()),
+        prepare_qc: precommit_req.prepare_qc.clone(),
+        pre_commit_qc: PreCommitQc {
+            federation_id: nodes[prop_leader_idx].engine.federation_id(),
+            epoch_seq: proposal_from_leader.epoch_seq,
+            view: 0,
+            proposal_hash: p_hash,
+            action_digest: a_digest,
+            votes: Vec::new(),
+        },
+    };
+    assert_eq!(
+        post_peer_authed(
+            &client,
+            &nodes[spoof_sender_idx],
+            &nodes[target_idx],
+            "/internal/v1/bft/commit",
+            &commit_req,
+        )
+        .await
+        .status(),
+        401,
+        "C-03: /commit with AuthenticatedPeer != proposal.proposer_id MUST return 401"
+    );
+
+    let vc_from_leader = nodes[prop_leader_idx].engine.build_view_change(1).unwrap();
+    assert_eq!(
+        post_peer_authed(
+            &client,
+            &nodes[spoof_sender_idx],
+            &nodes[target_idx],
+            "/internal/v1/bft/view-change",
+            &vc_from_leader,
+        )
+        .await
+        .status(),
+        401,
+        "C-03: /view-change with AuthenticatedPeer != msg.sender_id MUST return 401"
+    );
+
+    shutdown_cluster(&nodes);
+}
+
+#[tokio::test]
+async fn pentest_r4_review_unauth_spoofed_guardian_id_cannot_dos_honest_peer() {
+    let rpc = MockScrupleL1Rpc::new(Network::Devnet);
+    let tmp = tempfile::tempdir().unwrap();
+    let db_paths = make_db_paths(tmp.path(), "", 4);
+    let (nodes, _, _, _) = spawn_four_server_cluster(rpc, &db_paths).await;
+
+    // Bind a dedicated peer router on nodes[0] with tight per-guardian/per-IP limits:
+    // burst = 3 for both `peer_request` and `peer_auth_failure`.
+    let strict_rl = Arc::new(IpRateLimiter::new(RateLimitConfig {
+        peer_request: BucketPolicy {
+            burst: 3.0,
+            refill_per_sec: 0.001,
+        },
+        peer_auth_failure: BucketPolicy {
+            burst: 3.0,
+            refill_per_sec: 0.001,
+        },
+        ..RateLimitConfig::default()
+    }));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (tx, rx) = watch::channel(false);
+    let router = build_peer_router_with_rate_limit(Arc::clone(&nodes[0].driver), strict_rl);
+    tokio::spawn(async move {
+        let _ = serve_listener(listener, router, rx).await;
+    });
+
+    let victim_gid = nodes[1].guardian_id;
+    let now_ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let pq = "/internal/v1/bft/clock-sample?epoch_seq=0";
+
+    // 1. Unauthenticated attacker on 127.0.0.2 blasts 6 malformed-signature requests claiming
+    //    `x-bft-guardian-id: <victim_gid>`, exhausting 127.0.0.2's IP buckets.
+    let attacker_client = reqwest::Client::builder()
+        .local_address(std::net::IpAddr::V4(std::net::Ipv4Addr::new(127, 0, 0, 2)))
+        .build()
+        .unwrap();
+    let bogus_sig_hex = hex::encode([0xAAu8; 3309]);
+    for i in 0u8..6 {
+        let mut nonce = [0u8; 16];
+        nonce[0] = i + 1;
+        let mut hdrs = reqwest::header::HeaderMap::new();
+        hdrs.insert(HEADER_BFT_GUARDIAN_ID, u16::from(victim_gid).into());
+        hdrs.insert(HEADER_BFT_TIMESTAMP, now_ts.into());
+        hdrs.insert(HEADER_BFT_NONCE, hex::encode(nonce).parse().unwrap());
+        hdrs.insert(HEADER_BFT_SIG, bogus_sig_hex.parse().unwrap());
+        let resp = attacker_client
+            .get(format!("http://{addr}{pq}"))
+            .headers(hdrs)
+            .send()
+            .await
+            .unwrap();
+        assert!(
+            resp.status() == 401 || resp.status() == 429,
+            "spoofed request must be rejected with 401 or 429, got {}",
+            resp.status()
+        );
+    }
+
+    // 2. Honest `nodes[1]` (from 127.0.0.1) sends 3 genuinely signed requests -> ALL 3 MUST
+    //    succeed with 200 OK (proving unauthenticated spoofing did NOT drain victim_gid's bucket!).
+    let honest_client = reqwest::Client::builder()
+        .local_address(std::net::IpAddr::V4(std::net::Ipv4Addr::new(127, 0, 0, 1)))
+        .build()
+        .unwrap();
+    for attempt in 0..3 {
+        let headers = nodes[1]
+            .driver
+            .build_peer_auth_headers(nodes[0].guardian_id, "GET", pq, &[])
+            .await
+            .unwrap();
+        let resp = honest_client
+            .get(format!("http://{addr}{pq}"))
+            .headers(headers)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            resp.status(),
+            200,
+            "Review #3: honest guardian request #{attempt} must NOT be DoSed by spoofed x-bft-guardian-id flood"
+        );
+    }
+
+    // 3. Compromised key rotating to a fresh IP (127.0.0.3) STILL hits 429 on its 4th authenticated
+    //    request because post-auth per-guardian rate limiting IS enforced!
+    let rotated_client = reqwest::Client::builder()
+        .local_address(std::net::IpAddr::V4(std::net::Ipv4Addr::new(127, 0, 0, 3)))
+        .build()
+        .unwrap();
+    let headers = nodes[1]
+        .driver
+        .build_peer_auth_headers(nodes[0].guardian_id, "GET", pq, &[])
+        .await
+        .unwrap();
+    let throttled = rotated_client
+        .get(format!("http://{addr}{pq}"))
+        .headers(headers)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        throttled.status(),
+        429,
+        "post-auth per-guardian rate limit must still throttle a compromised key rotating source IPs"
+    );
+
+    let _ = tx.send(true);
+    shutdown_cluster(&nodes);
+}
