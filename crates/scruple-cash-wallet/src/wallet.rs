@@ -186,12 +186,7 @@ impl Wallet {
         default_soft_cap_grains: Option<u64>,
     ) -> WalletResult<(Self, String)> {
         let store = WalletStore::new(wallet_dir, passphrase);
-        if store.exists() {
-            return Err(WalletError::Storage(format!(
-                "wallet already exists at {}; use open or choose a different --wallet-dir",
-                store.path().display()
-            )));
-        }
+        ensure_no_wallet(&store)?;
         let mnemonic = generate_mnemonic_24()?;
         let phrase = mnemonic.to_string();
         let master_seed = mnemonic_to_master_seed(&mnemonic, "");
@@ -212,6 +207,8 @@ impl Wallet {
     }
 
     /// Initialize a new wallet from an existing 24-word BIP-39 mnemonic (before scanning federations).
+    /// Fails if `wallet_dir` already has a wallet, even one with the same words, because replacing it
+    /// would lose its pending operations.
     pub fn from_mnemonic(
         wallet_dir: impl AsRef<Path>,
         network: Network,
@@ -223,6 +220,7 @@ impl Wallet {
         let normalized = mnemonic.to_string();
         let master_seed = mnemonic_to_master_seed(&mnemonic, "");
         let store = WalletStore::new(wallet_dir, passphrase);
+        ensure_no_wallet(&store)?;
         let cap = default_soft_cap_grains.unwrap_or(DEFAULT_SOFT_BALANCE_CAP_GRAINS);
         let data = WalletData::new(network, normalized, cap);
         store.save(&data)?;
@@ -5302,6 +5300,16 @@ fn validate_swap_fee(swap_fee: u64) -> WalletResult<()> {
     Ok(())
 }
 
+fn ensure_no_wallet(store: &WalletStore) -> WalletResult<()> {
+    if store.exists() {
+        return Err(WalletError::Storage(format!(
+            "wallet already exists at {}; use open or choose a different --wallet-dir",
+            store.path().display()
+        )));
+    }
+    Ok(())
+}
+
 fn evict_oldest_if_over<V, K: Ord>(
     map: &mut BTreeMap<String, V>,
     max_len: usize,
@@ -5775,6 +5783,22 @@ async fn prove_blocking(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn from_mnemonic_never_replaces_an_existing_wallet() {
+        let dir = tempfile::tempdir().unwrap();
+        let (wallet, words) = Wallet::init(dir.path(), Network::Devnet, None, None).unwrap();
+        let path = wallet.store.path().to_path_buf();
+        drop(wallet);
+        let before = std::fs::read(&path).unwrap();
+
+        let other_words = generate_mnemonic_24().unwrap().to_string();
+        for phrase in [&other_words, &words] {
+            let err = Wallet::from_mnemonic(dir.path(), Network::Devnet, phrase, None, None);
+            assert!(matches!(err, Err(WalletError::Storage(_))));
+            assert_eq!(std::fs::read(&path).unwrap(), before);
+        }
+    }
 
     #[test]
     fn privacy_batch_padding_meets_sip0002_rules() {
