@@ -14,6 +14,9 @@ pub enum FfiWalletError {
     #[error("storage error: {detail}")]
     Storage { detail: String },
 
+    #[error("wallet is already open: {wallet_dir}")]
+    WalletInUse { wallet_dir: String },
+
     #[error("wallet encryption/decryption failed: {detail}")]
     Crypto { detail: String },
 
@@ -78,6 +81,7 @@ impl From<WalletError> for FfiWalletError {
                 detail: e.to_string(),
             },
             WalletError::Storage(detail) => Self::Storage { detail },
+            WalletError::WalletInUse(wallet_dir) => Self::WalletInUse { wallet_dir },
             WalletError::Crypto(detail) => Self::Crypto { detail },
             WalletError::NetworkMismatch { expected, actual } => {
                 Self::NetworkMismatch { expected, actual }

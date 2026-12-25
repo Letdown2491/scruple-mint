@@ -30,6 +30,8 @@ import money.scruple.ecash.ffi.walletFromMnemonic
  * - All disk crypto, network I/O, and STARK proving run off the calling thread (safe from Android Main).
  * - [state] exposes a live [StateFlow]<[WalletSnapshot]> automatically refreshed after every mutation.
  * - Single-federation wallets can omit `federationId`; multi-federation wallets can pass it explicitly.
+ * - Only one copy of a wallet can be open at a time. Opening, creating or restoring one that stays
+ *   open somewhere else throws [ScrupleError.WalletInUse] after 5 seconds. Share it, then [close] it.
  * - [watchMintQuote] and [watchMelt] stream real-time deposit & withdrawal progress as Kotlin [Flow]s.
  */
 class ScrupleWallet private constructor(
@@ -505,6 +507,13 @@ class ScrupleWallet private constructor(
         res
     }
 
+    /**
+     * Close this wallet so it can be opened again.
+     *
+     * Wait for running calls to return first. A call that is cut off by closing may throw even
+     * though it worked, and the token of a send would be lost with its result. Also close the wallet
+     * before deleting, moving or replacing its folder.
+     */
     override fun close() {
         ffi.close()
     }
@@ -542,9 +551,8 @@ class ScrupleWallet private constructor(
                 passphrase,
                 defaultSoftCap?.toULong(),
             )
-            val snap = created.wallet.snapshot().toDomain()
             CreatedWallet(
-                wallet = ScrupleWallet(created.wallet, snap),
+                wallet = wrap(created.wallet),
                 mnemonic = created.mnemonic,
             )
         }
@@ -564,8 +572,7 @@ class ScrupleWallet private constructor(
                 passphrase,
                 defaultSoftCap?.toULong(),
             )
-            val snap = ffi.snapshot().toDomain()
-            ScrupleWallet(ffi, snap)
+            wrap(ffi)
         }
 
         /**
@@ -579,10 +586,11 @@ class ScrupleWallet private constructor(
             autoRecover: Boolean = false,
         ): ScrupleWallet = mapFfiErrors {
             val ffi = openWallet(walletDir.absolutePath, network.toFfi(), passphrase)
-            val snap = ffi.snapshot().toDomain()
-            val wallet = ScrupleWallet(ffi, snap)
-            if (autoRecover && snap.hasPendingOperations) {
-                wallet.recoverPending()
+            val wallet = wrap(ffi)
+            closeOnFailure(wallet) {
+                if (autoRecover && wallet.state.value.hasPendingOperations) {
+                    wallet.recoverPending()
+                }
             }
             wallet
         }
@@ -628,11 +636,21 @@ class ScrupleWallet private constructor(
                 federationUrls,
                 gapLimit?.toUInt(),
             )
-            val snap = restored.wallet.snapshot().toDomain()
             RestoredWallet(
-                wallet = ScrupleWallet(restored.wallet, snap),
+                wallet = wrap(restored.wallet),
                 summaries = restored.summaries.map { it.toDomain() },
             )
+        }
+
+        private suspend fun wrap(ffi: FfiWallet): ScrupleWallet =
+            closeOnFailure(ffi) { ScrupleWallet(ffi, ffi.snapshot().toDomain()) }
+
+        /** The caller never gets a wallet that failed to open, so nothing else could close it. */
+        private inline fun <T> closeOnFailure(wallet: AutoCloseable, block: () -> T): T = try {
+            block()
+        } catch (e: Throwable) {
+            wallet.close()
+            throw e
         }
     }
 }

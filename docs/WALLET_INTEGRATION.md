@@ -51,7 +51,11 @@ All examples below target **`Network::Testnet`** (`txsl1p...` v1 single-key, `tx
 #### Rust SDK (`Wallet::init`, `Wallet::open`, `Wallet::restore_from_mnemonic`)
 ```rust
 use scruple_cash_core::Network;
-use scruple_cash_wallet::Wallet;
+use scruple_cash_wallet::{Wallet, WalletStore};
+
+// `Wallet` doesn't lock its folder. Hold this lock for as long as the wallet is open, so nothing
+// else can open it. It's `None` where files can't be locked.
+let _lock = WalletStore::try_lock_wallet_dir("./testnet-wallet")?;
 
 // 1. Initialize a fresh 24-word BIP-39 wallet (optionally ChaCha20-Poly1305 encrypted)
 let (mut wallet, mnemonic_24) = Wallet::init(
@@ -64,6 +68,7 @@ println!("BACK UP OFFLINE: {mnemonic_24}");
 println!("SQIsign L1 pubkey (83 B hex): {}", hex::encode(wallet.sqisign_pubkey()));
 
 // 2. Re-open an existing wallet (enforces active Network match)
+drop(wallet); // Never keep two copies open. The older one would save over the newer one.
 let mut wallet = Wallet::open(
     "./testnet-wallet",
     Network::Testnet,
