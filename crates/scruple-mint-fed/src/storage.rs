@@ -67,6 +67,12 @@ pub const MELT_IDEMPOTENCY_TABLE: TableDefinition<&str, &[u8]> =
     TableDefinition::new("MELT_IDEMPOTENCY_TABLE");
 pub const RECOVERY_HINTS_TABLE: TableDefinition<(u32, &[u8]), &[u8]> =
     TableDefinition::new("RECOVERY_HINTS_TABLE");
+/// Later hints whose tag is already in `RECOVERY_HINTS_TABLE`, keyed `(tree_id, tag, leaf_index)`.
+/// Two wallets on the same mnemonic can use the same tag, and so can anyone who has seen it.
+pub const REPEATED_RECOVERY_HINTS_TABLE: TableDefinition<(u32, &[u8], u32), &[u8]> =
+    TableDefinition::new("REPEATED_RECOVERY_HINTS_TABLE");
+/// Most repeated hints kept per tag and tree, so repeated tags can't make restore responses huge.
+pub const MAX_REPEATED_HINTS_PER_TAG: usize = 4;
 pub const VAULT_UTXOS_TABLE: TableDefinition<&str, &[u8]> =
     TableDefinition::new("VAULT_UTXOS_TABLE");
 pub const FED_META_TABLE: TableDefinition<&str, &[u8]> = TableDefinition::new("FED_META_TABLE");
@@ -740,6 +746,7 @@ impl FedStorage {
             wtx.open_table(SWAP_IDEMPOTENCY_EXPIRY_TABLE).db_err()?;
             wtx.open_table(MELT_IDEMPOTENCY_TABLE).db_err()?;
             wtx.open_table(RECOVERY_HINTS_TABLE).db_err()?;
+            wtx.open_table(REPEATED_RECOVERY_HINTS_TABLE).db_err()?;
             wtx.open_table(VAULT_UTXOS_TABLE).db_err()?;
             wtx.open_table(FED_META_TABLE).db_err()?;
             wtx.open_table(BFT_LOG_TABLE).db_err()?;
@@ -1539,11 +1546,25 @@ impl FedStorage {
                 let (_, tag) = k.value();
                 keys.push(tag.to_vec());
             }
-            let count = keys.len();
             for tag in &keys {
                 tbl.remove((tree_id, tag.as_slice())).db_err()?;
             }
-            count
+            let mut repeated = wtx.open_table(REPEATED_RECOVERY_HINTS_TABLE).db_err()?;
+            let mut repeated_keys: Vec<(Vec<u8>, u32)> = Vec::new();
+            for item in repeated
+                .range((tree_id, &[][..], 0)..=(tree_id, &[0xffu8; 16][..], u32::MAX))
+                .db_err()?
+            {
+                let (k, _) = item.db_err()?;
+                let (_, tag, leaf_index) = k.value();
+                repeated_keys.push((tag.to_vec(), leaf_index));
+            }
+            for (tag, leaf_index) in &repeated_keys {
+                repeated
+                    .remove((tree_id, tag.as_slice(), *leaf_index))
+                    .db_err()?;
+            }
+            keys.len() + repeated_keys.len()
         };
 
         Ok((pruned_nodes, pruned_nfs, pruned_hints, nf_digest))
@@ -2321,20 +2342,35 @@ impl FedStorage {
 
     // --- Recovery Hints (`RECOVERY_HINTS_TABLE`) ---
 
+    /// Store recovery hints without ever replacing one, because a replaced hint would hide its note
+    /// from every later restore.
     pub fn write_recovery_hints_in_wtx(
         wtx: &WriteTransaction,
         tree_id: u32,
         entries: &[(u32, RecoveryHintEnvelope)],
     ) -> FedResult<()> {
         let mut tbl = wtx.open_table(RECOVERY_HINTS_TABLE).db_err()?;
+        let mut repeated = wtx.open_table(REPEATED_RECOVERY_HINTS_TABLE).db_err()?;
         for (leaf_index, hint) in entries {
             let rec = StoredRecoveryHint {
                 leaf_index: *leaf_index,
                 ciphertext: hint.ciphertext.clone(),
             };
             let bytes = encode_json(&rec, "recovery hint")?;
-            tbl.insert((tree_id, hint.tag.as_slice()), bytes.as_slice())
-                .db_err()?;
+            let tag = hint.tag.as_slice();
+            if tbl.get((tree_id, tag)).db_err()?.is_none() {
+                tbl.insert((tree_id, tag), bytes.as_slice()).db_err()?;
+                continue;
+            }
+            let kept = repeated
+                .range((tree_id, tag, 0)..=(tree_id, tag, u32::MAX))
+                .db_err()?
+                .count();
+            if kept < MAX_REPEATED_HINTS_PER_TAG {
+                repeated
+                    .insert((tree_id, tag, *leaf_index), bytes.as_slice())
+                    .db_err()?;
+            }
         }
         Ok(())
     }
@@ -2351,17 +2387,30 @@ impl FedStorage {
             }
         }
         let tbl = rtx.open_table(RECOVERY_HINTS_TABLE).db_err()?;
+        let repeated = rtx.open_table(REPEATED_RECOVERY_HINTS_TABLE).db_err()?;
         let mut out = Vec::new();
-        for tag in hint_tags {
+        // A tag listed twice in one request gets one answer.
+        for tag in hint_tags.iter().collect::<BTreeSet<_>>() {
             for &tree_id in &live_tree_ids {
-                if let Some(guard) = tbl.get((tree_id, tag.as_slice())).db_err()? {
-                    let rec: StoredRecoveryHint = decode_json(guard.value(), "recovery hint")?;
+                let mut push = |bytes: &[u8]| -> FedResult<()> {
+                    let rec: StoredRecoveryHint = decode_json(bytes, "recovery hint")?;
                     out.push(RestoreHintEntry {
                         tag: *tag,
                         tree_id,
                         leaf_index: rec.leaf_index,
                         ciphertext: rec.ciphertext,
                     });
+                    Ok(())
+                };
+                let Some(first) = tbl.get((tree_id, tag.as_slice())).db_err()? else {
+                    continue;
+                };
+                push(first.value())?;
+                for item in repeated
+                    .range((tree_id, tag.as_slice(), 0)..=(tree_id, tag.as_slice(), u32::MAX))
+                    .db_err()?
+                {
+                    push(item.db_err()?.1.value())?;
                 }
             }
         }

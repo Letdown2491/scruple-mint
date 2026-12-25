@@ -9425,3 +9425,52 @@ fn pentest_r4_review_replay_l1_conf_depth_and_clock_regressions() {
         "Review #4: replay_committed_entry from epoch_timestamp=0 MUST still enforce wall-clock bound"
     );
 }
+
+#[test]
+fn recovery_hints_are_never_replaced_by_a_later_note_with_the_same_tag() {
+    use crate::storage::MAX_REPEATED_HINTS_PER_TAG;
+
+    let fx = build_fixture(
+        Network::Testnet,
+        3,
+        4,
+        FedStorage::in_memory().unwrap(),
+        TestDigestStarkVerifier,
+        |_| {},
+    );
+    let storage = &fx.engine.storage;
+    let mine = encrypt_recovery_hint(&[0x31u8; 32], 100_000, &BEARER_LOCK_HASH).unwrap();
+    // Anyone who has seen the tag can put it on a note of their own.
+    let mut theirs = encrypt_recovery_hint(&[0x32u8; 32], 5, &BEARER_LOCK_HASH).unwrap();
+    theirs.tag = mine.tag;
+
+    let write = |leaf: u32, hint: &RecoveryHintEnvelope| {
+        let wtx = storage.begin_write().unwrap();
+        FedStorage::write_recovery_hints_in_wtx(&wtx, 0, &[(leaf, hint.clone())]).unwrap();
+        wtx.commit().unwrap();
+    };
+    write(7, &mine);
+    write(8, &theirs);
+    let found = storage
+        .lookup_recovery_hints(&[mine.tag, mine.tag])
+        .unwrap();
+    let leaves: Vec<u32> = found.iter().map(|h| h.leaf_index).collect();
+    assert_eq!(leaves, [7, 8]);
+    assert_eq!(found[0].ciphertext, mine.ciphertext);
+
+    for leaf in 9..20 {
+        write(leaf, &theirs);
+    }
+    let found = storage.lookup_recovery_hints(&[mine.tag]).unwrap();
+    assert_eq!(found.len(), 1 + MAX_REPEATED_HINTS_PER_TAG);
+    assert_eq!(found[0].ciphertext, mine.ciphertext);
+
+    let wtx = storage.begin_write().unwrap();
+    let (_, _, pruned_hints, _) = FedStorage::prune_tree_partitions_in_wtx(&wtx, 0).unwrap();
+    wtx.commit().unwrap();
+    assert_eq!(pruned_hints, 1 + MAX_REPEATED_HINTS_PER_TAG);
+    assert!(storage
+        .lookup_recovery_hints(&[mine.tag])
+        .unwrap()
+        .is_empty());
+}
