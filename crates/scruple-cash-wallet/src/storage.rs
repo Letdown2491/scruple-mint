@@ -5,8 +5,8 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
-use std::fs::{self, File, OpenOptions};
-use std::io::Write;
+use std::fs::{self, File, OpenOptions, TryLockError};
+use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -507,6 +507,13 @@ impl fmt::Debug for WalletStore {
     }
 }
 
+fn lock_error(lock_path: &Path, e: std::io::Error) -> WalletError {
+    WalletError::Storage(format!(
+        "failed to lock wallet file {}: {e}",
+        lock_path.display()
+    ))
+}
+
 impl WalletStore {
     pub fn new(wallet_dir: impl AsRef<Path>, passphrase: Option<String>) -> Self {
         Self {
@@ -524,10 +531,31 @@ impl WalletStore {
         self.path.is_file()
     }
 
-    /// Acquire an exclusive advisory lock on `<wallet_dir>/wallet.lock` to serialize concurrent
-    /// `scruple-cash` CLI processes touching the same wallet directory (#5).
+    /// Acquire an exclusive advisory lock on `<wallet_dir>/wallet.lock`, waiting for as long as
+    /// another process or open wallet holds it (#5). Dropping the returned file releases it.
     pub fn lock_wallet_dir(wallet_dir: impl AsRef<Path>) -> WalletResult<File> {
+        let (file, lock_path) = Self::open_lock_file(wallet_dir.as_ref())?;
+        file.lock().map_err(|e| lock_error(&lock_path, e))?;
+        Ok(file)
+    }
+
+    /// Like [`WalletStore::lock_wallet_dir`], but fails with [`WalletError::WalletInUse`] instead of
+    /// waiting. Returns `None` where files can't be locked, such as on Android when built with a
+    /// Rust version before 1.98.
+    pub fn try_lock_wallet_dir(wallet_dir: impl AsRef<Path>) -> WalletResult<Option<File>> {
         let dir = wallet_dir.as_ref();
+        let (file, lock_path) = Self::open_lock_file(dir)?;
+        match file.try_lock() {
+            Ok(()) => Ok(Some(file)),
+            Err(TryLockError::WouldBlock) => {
+                Err(WalletError::WalletInUse(dir.display().to_string()))
+            }
+            Err(TryLockError::Error(e)) if e.kind() == ErrorKind::Unsupported => Ok(None),
+            Err(TryLockError::Error(e)) => Err(lock_error(&lock_path, e)),
+        }
+    }
+
+    fn open_lock_file(dir: &Path) -> WalletResult<(File, PathBuf)> {
         fs::create_dir_all(dir).map_err(|e| WalletError::Storage(e.to_string()))?;
         let lock_path = dir.join("wallet.lock");
         let file = OpenOptions::new()
@@ -542,13 +570,7 @@ impl WalletStore {
                     lock_path.display()
                 ))
             })?;
-        file.lock().map_err(|e| {
-            WalletError::Storage(format!(
-                "failed to lock wallet file {}: {e}",
-                lock_path.display()
-            ))
-        })?;
-        Ok(file)
+        Ok((file, lock_path))
     }
 
     pub fn save(&self, data: &WalletData) -> WalletResult<()> {
@@ -868,5 +890,22 @@ mod tests {
 
         let verify_store = WalletStore::new(dir.path(), Some("session-cache-passphrase".into()));
         assert_eq!(verify_store.load().unwrap().counters.peek(&fed, 0), 2);
+    }
+
+    #[test]
+    fn try_lock_fails_only_while_the_wallet_dir_is_locked() {
+        let dir = tempfile::tempdir().unwrap();
+        let held = WalletStore::try_lock_wallet_dir(dir.path()).unwrap();
+        assert!(held.is_some());
+        assert!(matches!(
+            WalletStore::try_lock_wallet_dir(dir.path()),
+            Err(WalletError::WalletInUse(_))
+        ));
+        drop(held);
+        // The same lock as the `scruple-cash` command takes.
+        let held = WalletStore::lock_wallet_dir(dir.path()).unwrap();
+        assert!(WalletStore::try_lock_wallet_dir(dir.path()).is_err());
+        drop(held);
+        assert!(WalletStore::try_lock_wallet_dir(dir.path()).is_ok());
     }
 }

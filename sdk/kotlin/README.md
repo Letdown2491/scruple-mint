@@ -25,7 +25,8 @@ import kotlinx.coroutines.flow.collect
 import money.scruple.ecash.*
 import money.scruple.ecash.android.ScrupleAndroidWallet
 
-// 1. Open or create a Keystore-encrypted wallet in one line (safe on Main dispatcher)
+// 1. Open or create a Keystore-encrypted wallet in one line (safe on Main dispatcher).
+//    Do this once and share the wallet, because only one copy can be open at a time.
 val startup = ScrupleAndroidWallet.openOrCreate(
     context = appContext,
     network = ScrupleNetwork.TESTNET,
@@ -129,7 +130,8 @@ dependencies {
 
 - **`Grains` value class**: Exact 64-bit integer arithmetic (`1 XSL = 100,000,000 grains`, `DUST_FLOOR = 5,000 grains`), extension syntax (`50_000.grains`, `"0.25".xsl`), zero floating-point rounding bugs.
 - **Single- & Multi-Federation Ergonomics**: Omit `federationId` when your wallet has joined one federation; pass `federationId` explicitly for multi-federation apps.
-- **Typed Error Handling**: Catch `ScrupleError` and match exhaustively on `InsufficientBalance`, `SoftBalanceCapExceeded`, `NetworkMismatch`, `CryptoError`, `ApiError`, `TransportError`, `InvalidFederation`, `InvalidAttestation`, etc.
+- **One Open Copy per Wallet**: A second copy would save its own older state over the first one's and could erase money, so opening a wallet that stays open somewhere else throws `WalletInUse` after 5 seconds. Keep one `ScrupleWallet` for your whole app, for example in your `Application` class, instead of opening one per screen. Call `close()` once its calls have returned, and always before deleting or moving its folder. On Android the lock needs a native library built with Rust 1.98 or newer. Older versions can't lock files there, so they open the wallet without this protection.
+- **Typed Error Handling**: Catch `ScrupleError` and match exhaustively on `InsufficientBalance`, `SoftBalanceCapExceeded`, `NetworkMismatch`, `CryptoError`, `WalletInUse`, `ApiError`, `TransportError`, `InvalidFederation`, `InvalidAttestation`, etc.
 - **Post-Quantum Locks & HTLCs**: `sendP2pk(...)`, `createHtlcInvoice(...)`, `createHtlcNote(...)`, `claimHtlc(...)`, `refundHtlc(...)`.
 - **Automatic Crash Recovery**: Write-ahead records for sends, receives, mints, and melts are resumed automatically via `recoverPending()` (or `autoRecover = true` on `open` / `openOrCreate`).
 - **Finished Sends Survive a Crash**: `state.value.completedSends` keeps each finished token until you call `confirmSend(requestId)`, so it isn't lost if the app is killed before storing it. Store the token, then confirm. After a restart, call `recoverPending()`, then store and confirm what's still listed. If a send throws, call `refresh()` and check `pendingSends` and `completedSends` before trying again. Only the newest 64 are kept.

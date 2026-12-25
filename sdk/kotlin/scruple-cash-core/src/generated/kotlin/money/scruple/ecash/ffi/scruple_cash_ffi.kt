@@ -1215,7 +1215,7 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if (lib.uniffi_scruple_cash_ffi_checksum_func_inspect_token() != 49781.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_scruple_cash_ffi_checksum_func_open_wallet() != 17209.toShort()) {
+    if (lib.uniffi_scruple_cash_ffi_checksum_func_open_wallet() != 42875.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_scruple_cash_ffi_checksum_func_restore_wallet() != 10492.toShort()) {
@@ -4680,6 +4680,14 @@ sealed class FfiWalletException: kotlin.Exception() {
             get() = "detail=${ `detail` }"
     }
     
+    class WalletInUse(
+        
+        val `walletDir`: kotlin.String
+        ) : FfiWalletException() {
+        override val message
+            get() = "walletDir=${ `walletDir` }"
+    }
+    
     class Crypto(
         
         val `detail`: kotlin.String
@@ -4831,53 +4839,56 @@ public object FfiConverterTypeFfiWalletError : FfiConverterRustBuffer<FfiWalletE
             3 -> FfiWalletException.Storage(
                 FfiConverterString.read(buf),
                 )
-            4 -> FfiWalletException.Crypto(
+            4 -> FfiWalletException.WalletInUse(
                 FfiConverterString.read(buf),
                 )
-            5 -> FfiWalletException.NetworkMismatch(
+            5 -> FfiWalletException.Crypto(
+                FfiConverterString.read(buf),
+                )
+            6 -> FfiWalletException.NetworkMismatch(
                 FfiConverterString.read(buf),
                 FfiConverterString.read(buf),
                 )
-            6 -> FfiWalletException.UnknownFederation(
+            7 -> FfiWalletException.UnknownFederation(
                 FfiConverterString.read(buf),
                 )
-            7 -> FfiWalletException.InvalidFederation(
+            8 -> FfiWalletException.InvalidFederation(
                 FfiConverterString.read(buf),
                 )
-            8 -> FfiWalletException.InvalidAttestation(
+            9 -> FfiWalletException.InvalidAttestation(
                 FfiConverterString.read(buf),
                 )
-            9 -> FfiWalletException.InvalidResponse(
+            10 -> FfiWalletException.InvalidResponse(
                 FfiConverterString.read(buf),
                 )
-            10 -> FfiWalletException.InvalidSubtree(
+            11 -> FfiWalletException.InvalidSubtree(
                 FfiConverterString.read(buf),
                 )
-            11 -> FfiWalletException.SoftBalanceCapExceeded(
+            12 -> FfiWalletException.SoftBalanceCapExceeded(
                 FfiConverterString.read(buf),
                 FfiConverterULong.read(buf),
                 FfiConverterULong.read(buf),
                 FfiConverterULong.read(buf),
                 )
-            12 -> FfiWalletException.InsufficientBalance(
+            13 -> FfiWalletException.InsufficientBalance(
                 FfiConverterULong.read(buf),
                 FfiConverterULong.read(buf),
                 )
-            13 -> FfiWalletException.InvalidArgument(
+            14 -> FfiWalletException.InvalidArgument(
                 FfiConverterString.read(buf),
                 )
-            14 -> FfiWalletException.Htlc(
+            15 -> FfiWalletException.Htlc(
                 FfiConverterString.read(buf),
                 )
-            15 -> FfiWalletException.Transport(
+            16 -> FfiWalletException.Transport(
                 FfiConverterString.read(buf),
                 )
-            16 -> FfiWalletException.Api(
+            17 -> FfiWalletException.Api(
                 FfiConverterUShort.read(buf),
                 FfiConverterUInt.read(buf),
                 FfiConverterString.read(buf),
                 )
-            17 -> FfiWalletException.Timeout(
+            18 -> FfiWalletException.Timeout(
                 FfiConverterString.read(buf),
                 )
             else -> throw RuntimeException("invalid error enum value, something is very wrong!!")
@@ -4900,6 +4911,11 @@ public object FfiConverterTypeFfiWalletError : FfiConverterRustBuffer<FfiWalletE
                 // Add the size for the Int that specifies the variant plus the size needed for all fields
                 4UL
                 + FfiConverterString.allocationSize(value.`detail`)
+            )
+            is FfiWalletException.WalletInUse -> (
+                // Add the size for the Int that specifies the variant plus the size needed for all fields
+                4UL
+                + FfiConverterString.allocationSize(value.`walletDir`)
             )
             is FfiWalletException.Crypto -> (
                 // Add the size for the Int that specifies the variant plus the size needed for all fields
@@ -4998,44 +5014,49 @@ public object FfiConverterTypeFfiWalletError : FfiConverterRustBuffer<FfiWalletE
                 FfiConverterString.write(value.`detail`, buf)
                 Unit
             }
-            is FfiWalletException.Crypto -> {
+            is FfiWalletException.WalletInUse -> {
                 buf.putInt(4)
+                FfiConverterString.write(value.`walletDir`, buf)
+                Unit
+            }
+            is FfiWalletException.Crypto -> {
+                buf.putInt(5)
                 FfiConverterString.write(value.`detail`, buf)
                 Unit
             }
             is FfiWalletException.NetworkMismatch -> {
-                buf.putInt(5)
+                buf.putInt(6)
                 FfiConverterString.write(value.`expected`, buf)
                 FfiConverterString.write(value.`actual`, buf)
                 Unit
             }
             is FfiWalletException.UnknownFederation -> {
-                buf.putInt(6)
+                buf.putInt(7)
                 FfiConverterString.write(value.`federationId`, buf)
                 Unit
             }
             is FfiWalletException.InvalidFederation -> {
-                buf.putInt(7)
-                FfiConverterString.write(value.`detail`, buf)
-                Unit
-            }
-            is FfiWalletException.InvalidAttestation -> {
                 buf.putInt(8)
                 FfiConverterString.write(value.`detail`, buf)
                 Unit
             }
-            is FfiWalletException.InvalidResponse -> {
+            is FfiWalletException.InvalidAttestation -> {
                 buf.putInt(9)
                 FfiConverterString.write(value.`detail`, buf)
                 Unit
             }
-            is FfiWalletException.InvalidSubtree -> {
+            is FfiWalletException.InvalidResponse -> {
                 buf.putInt(10)
                 FfiConverterString.write(value.`detail`, buf)
                 Unit
             }
-            is FfiWalletException.SoftBalanceCapExceeded -> {
+            is FfiWalletException.InvalidSubtree -> {
                 buf.putInt(11)
+                FfiConverterString.write(value.`detail`, buf)
+                Unit
+            }
+            is FfiWalletException.SoftBalanceCapExceeded -> {
+                buf.putInt(12)
                 FfiConverterString.write(value.`federationId`, buf)
                 FfiConverterULong.write(value.`currentGrains`, buf)
                 FfiConverterULong.write(value.`incomingGrains`, buf)
@@ -5043,35 +5064,35 @@ public object FfiConverterTypeFfiWalletError : FfiConverterRustBuffer<FfiWalletE
                 Unit
             }
             is FfiWalletException.InsufficientBalance -> {
-                buf.putInt(12)
+                buf.putInt(13)
                 FfiConverterULong.write(value.`needed`, buf)
                 FfiConverterULong.write(value.`available`, buf)
                 Unit
             }
             is FfiWalletException.InvalidArgument -> {
-                buf.putInt(13)
-                FfiConverterString.write(value.`detail`, buf)
-                Unit
-            }
-            is FfiWalletException.Htlc -> {
                 buf.putInt(14)
                 FfiConverterString.write(value.`detail`, buf)
                 Unit
             }
-            is FfiWalletException.Transport -> {
+            is FfiWalletException.Htlc -> {
                 buf.putInt(15)
                 FfiConverterString.write(value.`detail`, buf)
                 Unit
             }
-            is FfiWalletException.Api -> {
+            is FfiWalletException.Transport -> {
                 buf.putInt(16)
+                FfiConverterString.write(value.`detail`, buf)
+                Unit
+            }
+            is FfiWalletException.Api -> {
+                buf.putInt(17)
                 FfiConverterUShort.write(value.`status`, buf)
                 FfiConverterUInt.write(value.`code`, buf)
                 FfiConverterString.write(value.`detail`, buf)
                 Unit
             }
             is FfiWalletException.Timeout -> {
-                buf.putInt(17)
+                buf.putInt(18)
                 FfiConverterString.write(value.`detail`, buf)
                 Unit
             }
@@ -5725,6 +5746,7 @@ public object FfiConverterMapUIntUInt: FfiConverterRustBuffer<Map<kotlin.UInt, k
 
         /**
          * Open an existing persisted wallet and verify that its network matches `expected_network`.
+         * Only one copy can be open at a time. Fails with `WalletInUse` if another one stays open.
          */
     @Throws(FfiWalletException::class)
     @Suppress("ASSIGNED_BUT_NEVER_ACCESSED_VARIABLE")

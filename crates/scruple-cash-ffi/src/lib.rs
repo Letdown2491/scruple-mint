@@ -77,4 +77,57 @@ mod tests {
         // Offline token inspection rejects garbage
         assert!(inspect_token("not-a-token".into()).is_err());
     }
+
+    #[tokio::test]
+    async fn a_wallet_can_only_be_open_once() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let wallet_dir = dir.path().join("wallet").to_string_lossy().to_string();
+        let open = || open_wallet(wallet_dir.clone(), FfiNetwork::Devnet, None);
+
+        // Opening a wallet that isn't there leaves nothing behind.
+        assert!(matches!(open().await, Err(FfiWalletError::Storage { .. })));
+        let bad_words = wallet_from_mnemonic(
+            wallet_dir.clone(),
+            FfiNetwork::Devnet,
+            "not a mnemonic".into(),
+            None,
+            None,
+        );
+        assert!(bad_words.await.is_err());
+        assert!(!std::path::Path::new(&wallet_dir).exists());
+
+        let first = create_wallet(wallet_dir.clone(), FfiNetwork::Devnet, None, None)
+            .await
+            .expect("create_wallet");
+        let words = first.mnemonic.clone();
+        let (opened, imported, restored) = tokio::join!(
+            open(),
+            wallet_from_mnemonic(
+                wallet_dir.clone(),
+                FfiNetwork::Devnet,
+                words.clone(),
+                None,
+                None
+            ),
+            restore_wallet(
+                wallet_dir.clone(),
+                FfiNetwork::Devnet,
+                words,
+                None,
+                vec![],
+                None
+            ),
+        );
+        assert!(matches!(opened, Err(FfiWalletError::WalletInUse { .. })));
+        assert!(matches!(imported, Err(FfiWalletError::WalletInUse { .. })));
+        assert!(matches!(restored, Err(FfiWalletError::WalletInUse { .. })));
+
+        // One that closes a moment later is waited for.
+        let (second, ()) = tokio::join!(open(), async {
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            drop(first);
+        });
+        let second = second.expect("open after close");
+        assert_eq!(second.network(), FfiNetwork::Devnet);
+    }
 }
