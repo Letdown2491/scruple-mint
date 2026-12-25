@@ -18,7 +18,7 @@ import money.scruple.ecash.ScrupleWallet
  *   (unless a custom [passphrase] is passed or [useKeystoreEncryption] is disabled).
  * - Resumes interrupted writes/sends/receives/melts on open when [autoRecover] is `true`.
  *
- * Example in a ViewModel / Compose app:
+ * Example, run once per app, because only one copy of a wallet can be open at a time:
  * ```kotlin
  * val result = ScrupleAndroidWallet.openOrCreate(context, ScrupleNetwork.TESTNET)
  * val wallet = result.wallet

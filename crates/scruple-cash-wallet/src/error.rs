@@ -16,6 +16,9 @@ pub enum WalletError {
     #[error("storage error: {0}")]
     Storage(String),
 
+    #[error("wallet is already open: {0}")]
+    WalletInUse(String),
+
     #[error("wallet encryption/decryption failed: {0}")]
     Crypto(String),
 

@@ -62,6 +62,22 @@ class ScrupleWalletSdkTest {
     }
 
     @Test
+    fun walletCanOnlyBeOpenOnce() = runTest {
+        val walletDir = Files.createTempDirectory("scruple-kotlin-sdk-lock").toFile()
+        try {
+            val first = ScrupleWallet.create(walletDir, ScrupleNetwork.DEVNET).wallet
+            val error = assertFailsWith<ScrupleError.WalletInUse> {
+                ScrupleWallet.open(walletDir, ScrupleNetwork.DEVNET)
+            }
+            assertEquals(walletDir.absolutePath, error.walletDir)
+            first.close()
+            ScrupleWallet.open(walletDir, ScrupleNetwork.DEVNET).close()
+        } finally {
+            walletDir.deleteRecursively()
+        }
+    }
+
+    @Test
     fun walletLifecycleEncryptionReactiveStateAndHtlcInvoice() = runTest {
         val walletDir = Files.createTempDirectory("scruple-kotlin-sdk-test").toFile()
         try {

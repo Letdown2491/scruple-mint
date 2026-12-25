@@ -245,8 +245,15 @@ async fn main() -> ExitCode {
 
 async fn run(cli: Cli) -> Result<(), String> {
     let network: Network = cli.network.into();
-    // Serialize concurrent `scruple-cash` CLI invocations targeting the same `--wallet-dir` (#5).
-    let _wallet_lock = WalletStore::lock_wallet_dir(&cli.wallet_dir).map_err(|e| e.to_string())?;
+    // Only one process may use a `--wallet-dir` at a time, including apps built on the FFI (#5).
+    let _wallet_lock = match WalletStore::try_lock_wallet_dir(&cli.wallet_dir) {
+        Err(scruple_cash_wallet::WalletError::WalletInUse(dir)) => {
+            eprintln!("Waiting for the wallet at {dir}, which is open somewhere else...");
+            WalletStore::lock_wallet_dir(&cli.wallet_dir).map(Some)
+        }
+        result => result,
+    }
+    .map_err(|e| e.to_string())?;
 
     match cli.command {
         Commands::Init { soft_cap } => {
