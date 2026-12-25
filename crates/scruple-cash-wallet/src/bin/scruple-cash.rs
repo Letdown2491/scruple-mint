@@ -1,5 +1,6 @@
 //! `scruple-cash` — Multi-Federation Post-Quantum Scruple eCash Wallet CLI (SIP-0002).
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Duration;
@@ -7,7 +8,7 @@ use std::time::Duration;
 use clap::{Parser, Subcommand, ValueEnum};
 
 use scruple_cash_core::{Hash32, MeltSpeed, Network, PK_LEN};
-use scruple_cash_wallet::{Wallet, WalletStore};
+use scruple_cash_wallet::{CompletedSendRecord, SendResult, Wallet, WalletStore};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 enum CliNetwork {
@@ -170,7 +171,8 @@ enum Commands {
         #[arg(long)]
         quote_id: String,
     },
-    /// Resume and reconcile any interrupted write-ahead sends, melts, receives, or mints.
+    /// Resume and reconcile any interrupted write-ahead sends, melts, receives, or mints, and print
+    /// the token of any finished send that was cut off before it was printed.
     RecoverPending,
     /// Migrate unspent notes from retired Merkle trees into the federation's active tree.
     Migrate {
@@ -231,6 +233,32 @@ fn print_json<T: serde::Serialize>(val: &T) -> Result<(), String> {
         serde_json::to_string_pretty(val).map_err(|e| e.to_string())?
     );
     Ok(())
+}
+
+/// Forgets a finished send once its token has been printed. Only warns on failure, because the send
+/// worked, and a script that saw an error might pay again.
+fn confirm_printed(wallet: &mut Wallet, request_id: &str) {
+    if let Err(e) = wallet.confirm_send(request_id) {
+        eprintln!("Warning: the token was sent, but recover-pending will print it again: {e}");
+    }
+}
+
+/// Adds sends that finished earlier but were cut off before printing their token. Everything already
+/// in `recovered` stays, because the wallet keeps only the newest finished sends.
+fn add_unconfirmed_sends(
+    recovered: &mut Vec<SendResult>,
+    completed: &BTreeMap<String, CompletedSendRecord>,
+) {
+    let just_recovered: BTreeSet<String> = recovered
+        .iter()
+        .map(|sent| sent.swap.request_id.clone())
+        .collect();
+    recovered.extend(
+        completed
+            .iter()
+            .filter(|(request_id, _)| !just_recovered.contains(*request_id))
+            .map(|(_, done)| done.result.clone()),
+    );
 }
 
 #[tokio::main]
@@ -378,7 +406,9 @@ async fn run(cli: Cli) -> Result<(), String> {
                 .send(&fid, amount, &memo)
                 .await
                 .map_err(|e| e.to_string())?;
-            print_json(&res)
+            print_json(&res)?;
+            confirm_printed(&mut wallet, &res.swap.request_id);
+            Ok(())
         }
         Commands::Receive { token } => {
             let (note, swap) = wallet.receive(&token).await.map_err(|e| e.to_string())?;
@@ -413,8 +443,13 @@ async fn run(cli: Cli) -> Result<(), String> {
             print_json(&quote)
         }
         Commands::RecoverPending => {
-            let summary = wallet.recover_pending().await.map_err(|e| e.to_string())?;
-            print_json(&summary)
+            let mut summary = wallet.recover_pending().await.map_err(|e| e.to_string())?;
+            add_unconfirmed_sends(&mut summary.recovered_sends, &wallet.data().completed_sends);
+            print_json(&summary)?;
+            for sent in &summary.recovered_sends {
+                confirm_printed(&mut wallet, &sent.swap.request_id);
+            }
+            Ok(())
         }
         Commands::Migrate { fed_id } => {
             let fid = parse_hex_array::<32>(&fed_id, "fed_id")?;
@@ -478,7 +513,9 @@ async fn run(cli: Cli) -> Result<(), String> {
                     "token": send_res.token,
                     "amount_grains": send_res.amount_grains,
                     "lock": lock,
-                }))
+                }))?;
+                confirm_printed(&mut wallet, &send_res.swap.request_id);
+                Ok(())
             }
         }
         Commands::HtlcClaim { token, preimage } => {
@@ -512,5 +549,51 @@ async fn run(cli: Cli) -> Result<(), String> {
             println!("{}", hex::encode(wallet.sqisign_pubkey()));
             Ok(())
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use scruple_cash_core::SwapResponse;
+
+    fn sent(request_id: &str) -> SendResult {
+        SendResult {
+            token: format!("token-{request_id}"),
+            amount_grains: 1,
+            fee_grains: 1,
+            change_grains: 0,
+            swap: SwapResponse {
+                request_id: request_id.to_string(),
+                out_tree_id: 0,
+                leaf_indices: vec![0],
+                new_root: [0; 32],
+                epoch_id: 0,
+                epoch_timestamp: 0,
+                guardian_sigs: Vec::new(),
+            },
+        }
+    }
+
+    #[test]
+    fn recover_pending_prints_every_token_once() {
+        // "evicted" was just recovered, but the wallet no longer keeps it. "earlier" finished in a
+        // run that was cut off before printing it.
+        let mut recovered = vec![sent("evicted"), sent("kept")];
+        let completed = ["kept", "earlier"]
+            .into_iter()
+            .map(|id| {
+                let record = CompletedSendRecord {
+                    result: sent(id),
+                    recorded_seq: 0,
+                };
+                (id.to_string(), record)
+            })
+            .collect();
+
+        add_unconfirmed_sends(&mut recovered, &completed);
+
+        let tokens: Vec<&str> = recovered.iter().map(|s| s.token.as_str()).collect();
+        assert_eq!(tokens, ["token-evicted", "token-kept", "token-earlier"]);
     }
 }

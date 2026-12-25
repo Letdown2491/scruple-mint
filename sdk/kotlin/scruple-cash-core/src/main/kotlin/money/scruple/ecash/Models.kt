@@ -241,7 +241,10 @@ data class SendReceipt(
     val fee: Grains,
     val change: Grains,
     val swap: SwapReceipt,
-)
+) {
+    /** Leaves out the token, because anyone who reads it in a log could spend it. */
+    override fun toString() = "SendReceipt(amount=$amount, fee=$fee, change=$change, swap=$swap)"
+}
 
 data class ReceiveReceipt(
     val note: WalletNote,
@@ -330,6 +333,8 @@ data class WalletSnapshot(
     val pendingSends: List<PendingSend>,
     val pendingReceives: List<PendingReceive>,
     val pendingMelts: List<PendingMelt>,
+    /** Finished sends that [ScrupleWallet.confirmSend] hasn't confirmed yet. */
+    val completedSends: List<SendReceipt> = emptyList(),
 ) {
     val hasJoinedFederations: Boolean get() = federations.isNotEmpty()
     val hasRetiredNotes: Boolean get() = totalRetiredTree.isPositive
@@ -679,6 +684,7 @@ internal fun FfiWalletSnapshot.toDomain() = WalletSnapshot(
     pendingSends = pendingSends.map { it.toDomain() },
     pendingReceives = pendingReceives.map { it.toDomain() },
     pendingMelts = pendingMelts.map { it.toDomain() },
+    completedSends = completedSends.map { it.toDomain() },
 )
 
 internal fun FfiRecoverySummary.toDomain() = RecoverySummary(

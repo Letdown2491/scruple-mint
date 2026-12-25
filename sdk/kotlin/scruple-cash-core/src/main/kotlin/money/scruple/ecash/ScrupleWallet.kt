@@ -330,11 +330,30 @@ class ScrupleWallet private constructor(
         res
     }
 
-    /** Resume an interrupted write-ahead send by its `requestId`. */
+    /**
+     * Resume an interrupted write-ahead send by its `requestId`. A send that already finished
+     * returns the same token again until [confirmSend].
+     */
     suspend fun resumePendingSend(requestId: String): SendReceipt = mapFfiErrors {
         val res = ffi.resumePendingSend(requestId).toDomain()
         refresh()
         res
+    }
+
+    /**
+     * Forget a finished send once its token is stored safely. Pass `receipt.swap.requestId`.
+     *
+     * Until then the token stays in [WalletSnapshot.completedSends], so it isn't lost if the app is
+     * killed before storing it. Only the newest 64 are kept, and a token dropped before it was stored
+     * is lost. Returns `false` if there was nothing to forget.
+     *
+     * If a send throws, call [refresh] and check [WalletSnapshot.pendingSends] and
+     * [WalletSnapshot.completedSends] before trying again, because the money may already have left.
+     */
+    suspend fun confirmSend(requestId: String): Boolean = mapFfiErrors {
+        val wasKept = ffi.confirmSend(requestId)
+        refresh()
+        wasKept
     }
 
     /**

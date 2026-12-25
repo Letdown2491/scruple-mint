@@ -811,6 +811,8 @@ internal interface UniffiForeignFutureCompleteVoid : com.sun.jna.Callback {
 
 
 
+
+
 // For large crates we prevent `MethodTooLargeException` (see #2340)
 // N.B. the name of the extension is very misleading, since it is 
 // rather `InterfaceTooLargeException`, caused by too many methods 
@@ -861,6 +863,8 @@ fun uniffi_scruple_cash_ffi_checksum_method_ffiwallet_attested_epoch_timestamp(
 fun uniffi_scruple_cash_ffi_checksum_method_ffiwallet_balance_for_federation(
 ): Short
 fun uniffi_scruple_cash_ffi_checksum_method_ffiwallet_balances(
+): Short
+fun uniffi_scruple_cash_ffi_checksum_method_ffiwallet_confirm_send(
 ): Short
 fun uniffi_scruple_cash_ffi_checksum_method_ffiwallet_execute_pending_melt(
 ): Short
@@ -974,6 +978,8 @@ fun uniffi_scruple_cash_ffi_fn_method_ffiwallet_attested_epoch_timestamp(`ptr`: 
 fun uniffi_scruple_cash_ffi_fn_method_ffiwallet_balance_for_federation(`ptr`: Pointer,`federationId`: RustBuffer.ByValue,
 ): Long
 fun uniffi_scruple_cash_ffi_fn_method_ffiwallet_balances(`ptr`: Pointer,
+): Long
+fun uniffi_scruple_cash_ffi_fn_method_ffiwallet_confirm_send(`ptr`: Pointer,`requestId`: RustBuffer.ByValue,
 ): Long
 fun uniffi_scruple_cash_ffi_fn_method_ffiwallet_execute_pending_melt(`ptr`: Pointer,`quoteId`: RustBuffer.ByValue,
 ): Long
@@ -1239,6 +1245,9 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if (lib.uniffi_scruple_cash_ffi_checksum_method_ffiwallet_balances() != 25623.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
+    if (lib.uniffi_scruple_cash_ffi_checksum_method_ffiwallet_confirm_send() != 50323.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if (lib.uniffi_scruple_cash_ffi_checksum_method_ffiwallet_execute_pending_melt() != 51702.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
@@ -1293,7 +1302,7 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if (lib.uniffi_scruple_cash_ffi_checksum_method_ffiwallet_restore_federation() != 15213.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_scruple_cash_ffi_checksum_method_ffiwallet_resume_pending_send() != 40412.toShort()) {
+    if (lib.uniffi_scruple_cash_ffi_checksum_method_ffiwallet_resume_pending_send() != 39676.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_scruple_cash_ffi_checksum_method_ffiwallet_send() != 11603.toShort()) {
@@ -1814,6 +1823,12 @@ public interface FfiWalletInterface {
     suspend fun `balances`(): List<FfiFederationBalance>
     
     /**
+     * Forget a finished send once its token is stored safely. Returns `false` if there was
+     * nothing to forget. Only the newest 64 unconfirmed sends are kept.
+     */
+    suspend fun `confirmSend`(`requestId`: kotlin.String): kotlin.Boolean
+    
+    /**
      * Execute/retry an unsubmitted write-ahead pending melt by its `quote_id`.
      */
     suspend fun `executePendingMelt`(`quoteId`: kotlin.String): FfiMeltSubmission
@@ -1914,7 +1929,8 @@ public interface FfiWalletInterface {
     suspend fun `restoreFederation`(`federationId`: kotlin.String, `gapLimit`: kotlin.UInt?): FfiRestoreSummary
     
     /**
-     * Resume an interrupted write-ahead send by its `request_id`.
+     * Resume an interrupted write-ahead send by its `request_id`. A send that already finished
+     * returns the same token again until `confirm_send`.
      */
     suspend fun `resumePendingSend`(`requestId`: kotlin.String): FfiSendResult
     
@@ -2119,6 +2135,31 @@ open class FfiWallet: Disposable, AutoCloseable, FfiWalletInterface
         { FfiConverterSequenceTypeFfiFederationBalance.lift(it) },
         // Error FFI converter
         UniffiNullRustCallStatusErrorHandler,
+    )
+    }
+
+    
+    /**
+     * Forget a finished send once its token is stored safely. Returns `false` if there was
+     * nothing to forget. Only the newest 64 unconfirmed sends are kept.
+     */
+    @Throws(FfiWalletException::class)
+    @Suppress("ASSIGNED_BUT_NEVER_ACCESSED_VARIABLE")
+    override suspend fun `confirmSend`(`requestId`: kotlin.String) : kotlin.Boolean {
+        return uniffiRustCallAsync(
+        callWithPointer { thisPtr ->
+            UniffiLib.INSTANCE.uniffi_scruple_cash_ffi_fn_method_ffiwallet_confirm_send(
+                thisPtr,
+                FfiConverterString.lower(`requestId`),
+            )
+        },
+        { future, callback, continuation -> UniffiLib.INSTANCE.ffi_scruple_cash_ffi_rust_future_poll_i8(future, callback, continuation) },
+        { future, continuation -> UniffiLib.INSTANCE.ffi_scruple_cash_ffi_rust_future_complete_i8(future, continuation) },
+        { future -> UniffiLib.INSTANCE.ffi_scruple_cash_ffi_rust_future_free_i8(future) },
+        // lift function
+        { FfiConverterBoolean.lift(it) },
+        // Error FFI converter
+        FfiWalletException.ErrorHandler,
     )
     }
 
@@ -2556,7 +2597,8 @@ open class FfiWallet: Disposable, AutoCloseable, FfiWalletInterface
 
     
     /**
-     * Resume an interrupted write-ahead send by its `request_id`.
+     * Resume an interrupted write-ahead send by its `request_id`. A send that already finished
+     * returns the same token again until `confirm_send`.
      */
     @Throws(FfiWalletException::class)
     @Suppress("ASSIGNED_BUT_NEVER_ACCESSED_VARIABLE")
@@ -4151,7 +4193,8 @@ data class FfiWalletSnapshot (
     val `pendingMints`: List<FfiMintQuote>, 
     val `pendingSends`: List<FfiPendingSend>, 
     val `pendingReceives`: List<FfiPendingReceive>, 
-    val `pendingMelts`: List<FfiPendingMelt>
+    val `pendingMelts`: List<FfiPendingMelt>, 
+    val `completedSends`: List<FfiSendResult>
 ) {
     
     companion object
@@ -4176,6 +4219,7 @@ public object FfiConverterTypeFfiWalletSnapshot: FfiConverterRustBuffer<FfiWalle
             FfiConverterSequenceTypeFfiPendingSend.read(buf),
             FfiConverterSequenceTypeFfiPendingReceive.read(buf),
             FfiConverterSequenceTypeFfiPendingMelt.read(buf),
+            FfiConverterSequenceTypeFfiSendResult.read(buf),
         )
     }
 
@@ -4192,7 +4236,8 @@ public object FfiConverterTypeFfiWalletSnapshot: FfiConverterRustBuffer<FfiWalle
             FfiConverterSequenceTypeFfiMintQuote.allocationSize(value.`pendingMints`) +
             FfiConverterSequenceTypeFfiPendingSend.allocationSize(value.`pendingSends`) +
             FfiConverterSequenceTypeFfiPendingReceive.allocationSize(value.`pendingReceives`) +
-            FfiConverterSequenceTypeFfiPendingMelt.allocationSize(value.`pendingMelts`)
+            FfiConverterSequenceTypeFfiPendingMelt.allocationSize(value.`pendingMelts`) +
+            FfiConverterSequenceTypeFfiSendResult.allocationSize(value.`completedSends`)
     )
 
     override fun write(value: FfiWalletSnapshot, buf: ByteBuffer) {
@@ -4209,6 +4254,7 @@ public object FfiConverterTypeFfiWalletSnapshot: FfiConverterRustBuffer<FfiWalle
             FfiConverterSequenceTypeFfiPendingSend.write(value.`pendingSends`, buf)
             FfiConverterSequenceTypeFfiPendingReceive.write(value.`pendingReceives`, buf)
             FfiConverterSequenceTypeFfiPendingMelt.write(value.`pendingMelts`, buf)
+            FfiConverterSequenceTypeFfiSendResult.write(value.`completedSends`, buf)
     }
 }
 

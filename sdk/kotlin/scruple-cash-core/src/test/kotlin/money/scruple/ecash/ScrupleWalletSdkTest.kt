@@ -88,6 +88,8 @@ class ScrupleWalletSdkTest {
             assertEquals(ScrupleNetwork.DEVNET, initialSnap.network)
             assertEquals(Grains.ZERO, initialSnap.totalUnspent)
             assertFalse(initialSnap.hasJoinedFederations)
+            assertTrue(initialSnap.completedSends.isEmpty())
+            assertFalse(wallet.confirmSend("unknown"))
             assertEquals(wallet.sqisignPubkeyHex, initialSnap.sqisignPubkeyHex)
 
             // Default federation resolution fails clearly before joining any federation
@@ -155,5 +157,13 @@ class ScrupleWalletSdkTest {
         } finally {
             walletDir.deleteRecursively()
         }
+    }
+
+    @Test
+    fun sendReceiptDoesNotPrintItsToken() {
+        val swap = SwapReceipt("send_1", 0, listOf(0), "00", 0, 0)
+        val receipt = SendReceipt("scashAsecret", Grains.of(1), Grains.of(1), Grains.ZERO, swap)
+        assertFalse(receipt.toString().contains("scashAsecret"))
+        assertTrue(receipt.toString().contains("send_1"))
     }
 }

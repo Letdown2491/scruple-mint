@@ -1218,6 +1218,65 @@ async fn restore_across_retired_and_active_trees_with_spent_notes_and_cross_tree
 }
 
 // ---------------------------------------------------------------------------
+// 5b. The process dies after `send()` completes, but before the app stores the token.
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn finished_send_token_survives_a_crash_before_the_app_stores_it() {
+    let fed = spawn_single_proxy_fed(
+        Network::Devnet,
+        62,
+        ScrupleCashZkVerifier,
+        fault_interceptor(Arc::new(Mutex::new(None))),
+    )
+    .await;
+    let fed_id = fed.fed_id;
+    let alice_dir = tempfile::tempdir().unwrap();
+    let bob_dir = tempfile::tempdir().unwrap();
+
+    let (mut alice, _) =
+        Wallet::init(alice_dir.path(), Network::Devnet, None, Some(1_000_000)).unwrap();
+    alice
+        .join_federation(std::slice::from_ref(&fed.base_url), None)
+        .await
+        .unwrap();
+    let q = alice.mint_quote(&fed_id, 200_000).await.unwrap();
+    confirm_deposit(&fed.rpc, &fed.engine, &q.address, 200_000);
+    alice.mint(&fed_id, &q.quote_id).await.unwrap();
+
+    // Only the request id is known after the crash. The token went down with the process.
+    let sent = alice.send(&fed_id, 40_000, "lost-token").await.unwrap();
+    let request_id = sent.swap.request_id.clone();
+    drop(alice);
+
+    let mut alice = Wallet::open(alice_dir.path(), Network::Devnet, None).unwrap();
+    assert_eq!(alice.balance_for_federation(&fed_id), 159_999);
+    let again = alice.resume_pending_send(&request_id).await.unwrap();
+    assert_eq!(again.token, sent.token);
+    assert_eq!(alice.balance_for_federation(&fed_id), 159_999);
+
+    let (mut bob, _) =
+        Wallet::init(bob_dir.path(), Network::Devnet, None, Some(1_000_000)).unwrap();
+    bob.join_federation(std::slice::from_ref(&fed.base_url), None)
+        .await
+        .unwrap();
+    bob.receive(&again.token).await.unwrap();
+    assert_eq!(bob.balance_for_federation(&fed_id), 39_999);
+
+    // It's listed until the app confirms it, and confirming survives a reopen.
+    assert_eq!(
+        alice.data().completed_sends[&request_id].result.token,
+        sent.token
+    );
+    assert!(alice.confirm_send(&request_id).unwrap());
+    assert!(!alice.confirm_send(&request_id).unwrap());
+    drop(alice);
+    let mut alice = Wallet::open(alice_dir.path(), Network::Devnet, None).unwrap();
+    assert!(alice.data().completed_sends.is_empty());
+    assert!(alice.resume_pending_send(&request_id).await.is_err());
+}
+
+// ---------------------------------------------------------------------------
 // 6. C1 + C2 + C4 + H4: Fault-injecting HTTP proxy drops committed responses
 //    for mint, send, and melt -> Argon2id wallet reopen + recover_pending()
 //    recovers funds with zero loss + Path-B refund restored & SPENT cleanly!
@@ -1305,6 +1364,13 @@ async fn fault_injecting_http_proxy_wal_recovery_for_mint_send_melt_and_path_b_s
 
     // Bob MUST be able to genuinely redeem the recovered `scashA...` bearer token!
     let recovered_token = &rec_send.recovered_sends[0].token;
+    // The token is kept until confirmed here too.
+    assert_eq!(
+        alice.data().completed_sends[&rec_send.recovered_sends[0].swap.request_id]
+            .result
+            .token,
+        *recovered_token
+    );
     bob.receive(recovered_token).await.unwrap();
     assert_eq!(bob.balance_for_federation(&fed_id), 39_999);
 

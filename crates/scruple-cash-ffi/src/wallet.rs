@@ -73,6 +73,11 @@ fn build_snapshot(wallet: &Wallet, sqisign_pubkey_hex: &str) -> FfiWalletSnapsho
     let pending_mints: Vec<FfiMintQuote> =
         data.pending_mint_quotes.values().map(Into::into).collect();
     let pending_sends: Vec<FfiPendingSend> = data.pending_sends.values().map(Into::into).collect();
+    let completed_sends: Vec<FfiSendResult> = data
+        .completed_sends
+        .values()
+        .map(|done| done.result.clone().into())
+        .collect();
     let pending_receives: Vec<FfiPendingReceive> =
         data.pending_receives.values().map(Into::into).collect();
     let pending_melts: Vec<FfiPendingMelt> = data.pending_melts.values().map(Into::into).collect();
@@ -91,6 +96,7 @@ fn build_snapshot(wallet: &Wallet, sqisign_pubkey_hex: &str) -> FfiWalletSnapsho
         pending_sends,
         pending_receives,
         pending_melts,
+        completed_sends,
     }
 }
 
@@ -367,11 +373,19 @@ impl FfiWallet {
         Ok(res.into())
     }
 
-    /// Resume an interrupted write-ahead send by its `request_id`.
+    /// Resume an interrupted write-ahead send by its `request_id`. A send that already finished
+    /// returns the same token again until `confirm_send`.
     pub async fn resume_pending_send(&self, request_id: String) -> FfiResult<FfiSendResult> {
         let mut w = self.inner.lock().await;
         let res = w.resume_pending_send(&request_id).await?;
         Ok(res.into())
+    }
+
+    /// Forget a finished send once its token is stored safely. Returns `false` if there was
+    /// nothing to forget. Only the newest 64 unconfirmed sends are kept.
+    pub async fn confirm_send(&self, request_id: String) -> FfiResult<bool> {
+        let mut w = self.inner.lock().await;
+        Ok(w.confirm_send(&request_id)?)
     }
 
     /// Receive an incoming `scashA...` token with mandatory swap-on-receipt into a fresh
