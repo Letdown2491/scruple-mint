@@ -118,6 +118,8 @@ hint_nonce_i = BLAKE3("scruple-ecash-hint-v1"   || 0x03 || secret_i)[0..12]
   ]
 }
 ```
+One tag can return several hints, because two wallets can share a mnemonic and anyone who has seen a tag can reuse it. Try them all, and ignore any that don't decrypt. Guardians keep the first hint and up to 4 later ones per tag. Import only one note per nullifier, because only one can be spent.
+
 Decrypt each `ciphertext` locally to `u64_le(amount) || lock_hash_32` (`40` B plaintext), recompute `note_id`, `cm`, and `nf`, then verify spent status with **`POST /v1/checkstate`** (max `1,024` nullifiers; pad with random 32-byte decoys to min `32` and multiples of `32`, shuffle, and split across guardians):
 ```json
 // Request
@@ -652,6 +654,7 @@ Before shipping any wallet integration, verify every item below:
 
 - [ ] **Mandatory Swap-on-Receipt:** Immediately swap every incoming `scashA...` bearer note into a receiver-HD-derived note with an encrypted recovery hint; visibly warn users if any offline token is still un-swapped.
 - [ ] **Persist Before Broadcast (Idempotency & Nonce Safety):** Durably persist monotonic HD counter allocations and `(request_id, hd_counter)` retry records **before** sending `/v1/mint/xsl`, `/v1/swap`, or `/v1/melt/xsl`. Never reset HD counters to `0` after restore (`next = max + 1 + 16`).
+- [ ] **One Mnemonic in Several Wallets:** Two wallets on the same mnemonic derive the same secrets from the same counters, and two equal notes with one secret share a nullifier, so only one can ever be spent. Before using a counter, look up its `hint_tag` with `/v1/restore` and skip it if a hint decrypts, as the Rust and Kotlin SDKs do. Look up only the next counter, because many upcoming tags in one request would let guardians link the wallet's future notes. Every guardian you ask can match that tag to the note once it commits, so use Tor if your IP address matters. **Don't treat this as full protection:** a hint only exists once its note commits. If one wallet has reserved a counter for a request that hasn't gone through yet, or for a withdrawal's change or refund, the other can't see it, even days later. Finish or recover pending operations in one wallet before using the other.
 - [ ] **Strict BFT Quorum & Attestation Verification:** Reject any federation violating `3M > 2N` (unless explicit `1-of-1` `single_node_dev`), verify `compute_federation_id`, verify `info.network == active_network`, verify `quote.claim_pubkey` matches the per-quote SQIsign key you submitted on `POST /v1/mint/quote/xsl`, and verify `>= M` distinct ML-DSA-65 guardian signatures on every mint quote, root, mint, and swap response.
 - [ ] **1,024-Leaf Privacy Subtree Sync:** Cache note Merkle paths at mint/swap time and refresh via `GET /v1/merkle/subtree/{tree_id}/{leaf_index / 1024}` (confirming the subtree's `anchor_root` matches an ML-DSA-65 attested root). Never query `/v1/merkle/path/{tree_id}/{leaf_index}` immediately before spending from the same guardian/IP.
 - [ ] **Padded, Shuffled, Split Privacy Queries:** Pad every `/v1/checkstate` batch with random 32-byte decoys to min `32` and multiples of `32`; pad every `/v1/restore` batch with random 16-byte decoys to multiples of `64`; uniformly shuffle and distribute batches across all $N$ guardians (and/or distinct Tor circuits).

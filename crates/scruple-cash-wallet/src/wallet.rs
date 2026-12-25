@@ -1379,14 +1379,58 @@ impl Wallet {
         None
     }
 
-    fn allocate_and_persist_mint_counter(
+    /// Allocate the next HD counter that no other wallet on the same mnemonic has used, because two
+    /// notes from one counter share their secret, and can share their nullifier too.
+    ///
+    /// Asks about the next counter only, since a guardian that saw many upcoming tags could link this
+    /// wallet's future notes. If that one is taken, it looks 8 ahead at a time to catch up.
+    async fn allocate_unused_counter(
+        &mut self,
+        fed_id: &Hash32,
+        tree_id: u32,
+    ) -> WalletResult<u32> {
+        let info = self.federation_info(fed_id)?;
+        let client = self.client_for(fed_id)?;
+        let mut window = 1u32;
+        loop {
+            let start = self.data.counters.peek(fed_id, tree_id);
+            let secrets: BTreeMap<HintTag, (u32, Zeroizing<Hash32>)> = (start
+                ..start.saturating_add(window))
+                .map(|c| {
+                    let secret = derive_note_secret(&self.master_seed, fed_id, tree_id, c);
+                    (scruple_cash_core::derive_hint_tag(&secret), (c, secret))
+                })
+                .collect();
+            let tags: Vec<HintTag> = secrets.keys().copied().collect();
+            // Only a hint that decrypts counts, so nobody else can make this wallet skip counters.
+            let last_used = fetch_hints_union(&client, &info, &tags)
+                .await?
+                .iter()
+                .filter(|entry| entry.tree_id == tree_id)
+                .filter_map(|entry| {
+                    let (counter, secret) = secrets.get(&entry.tag)?;
+                    decrypt_recovery_hint(secret, &entry.ciphertext).ok()?;
+                    Some(*counter)
+                })
+                .max();
+            let Some(last_used) = last_used else {
+                return Ok(self.data.counters.allocate_next(fed_id, tree_id)?);
+            };
+            self.data
+                .counters
+                .advance_to_at_least(fed_id, tree_id, last_used.saturating_add(1));
+            window = 8;
+        }
+    }
+
+    async fn allocate_and_persist_mint_counter(
         &mut self,
         fed_id: &Hash32,
         quote: &MintQuote,
         tree_id: u32,
         claim_key_index: Option<u32>,
     ) -> WalletResult<u32> {
-        let counter = self.data.counters.allocate_next(fed_id, tree_id)?;
+        let counter = self.allocate_unused_counter(fed_id, tree_id).await?;
         self.data
             .pending_mint_quotes
             .entry(quote.quote_id.clone())
@@ -1482,12 +1526,14 @@ impl Wallet {
             Some(prev) => prev,
             None => {
                 let tid = info.trees.active_tree_id;
-                let c = self.allocate_and_persist_mint_counter(
-                    fed_id,
-                    &quote,
-                    tid,
-                    resolved_claim_key_index,
-                )?;
+                let c = self
+                    .allocate_and_persist_mint_counter(
+                        fed_id,
+                        &quote,
+                        tid,
+                        resolved_claim_key_index,
+                    )
+                    .await?;
                 (tid, c)
             }
         };
@@ -1509,12 +1555,14 @@ impl Wallet {
                 // H6: Original attempt never committed before tree rotation — re-allocate on new
                 // `active_tree_id`, persist, and retry cleanly!
                 tree_id = info.trees.active_tree_id;
-                counter = self.allocate_and_persist_mint_counter(
-                    fed_id,
-                    &quote,
-                    tree_id,
-                    resolved_claim_key_index,
-                )?;
+                counter = self
+                    .allocate_and_persist_mint_counter(
+                        fed_id,
+                        &quote,
+                        tree_id,
+                        resolved_claim_key_index,
+                    )
+                    .await?;
                 let (retry_req, retry_derived) = self.build_mint_request(
                     fed_id,
                     quote_id,
@@ -1890,7 +1938,7 @@ impl Wallet {
         let mut change_counter = None;
 
         if change_grains > 0 {
-            let cc = self.data.counters.allocate_next(fed_id, out_tree_id)?;
+            let cc = self.allocate_unused_counter(fed_id, out_tree_id).await?;
             let derived = self.derive_hd_output(fed_id, out_tree_id, cc, change_grains)?;
             out_commitments.push(derived.commitment);
             recovery_hints.push(derived.recovery_hint);
@@ -2219,7 +2267,7 @@ impl Wallet {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn allocate_and_persist_pending_receive(
+    async fn allocate_and_persist_pending_receive(
         &mut self,
         fed_id: &Hash32,
         out_tree_id: u32,
@@ -2230,7 +2278,7 @@ impl Wallet {
         out_amount: u64,
         mode: &PendingReceiveMode,
     ) -> WalletResult<(u32, String)> {
-        let counter = self.data.counters.allocate_next(fed_id, out_tree_id)?;
+        let counter = self.allocate_unused_counter(fed_id, out_tree_id).await?;
         let request_id =
             derive_receive_request_id(&self.master_seed, fed_id, out_tree_id, counter, nf0);
         let derived = self.derive_hd_output(fed_id, out_tree_id, counter, out_amount)?;
@@ -2553,16 +2601,18 @@ impl Wallet {
             )
         } else {
             let out_tid = info.trees.active_tree_id;
-            let (counter, req_id) = self.allocate_and_persist_pending_receive(
-                &fed_id,
-                out_tid,
-                &nullifiers[0],
-                &pending_rx_key,
-                token_str,
-                swap_fee,
-                out_amount,
-                &persisted_mode,
-            )?;
+            let (counter, req_id) = self
+                .allocate_and_persist_pending_receive(
+                    &fed_id,
+                    out_tid,
+                    &nullifiers[0],
+                    &pending_rx_key,
+                    token_str,
+                    swap_fee,
+                    out_amount,
+                    &persisted_mode,
+                )
+                .await?;
             (out_tid, counter, req_id, swap_fee, out_amount)
         };
 
@@ -2683,16 +2733,18 @@ impl Wallet {
                 out_tree_id = info.trees.active_tree_id;
                 effective_swap_fee = swap_fee;
                 effective_out_amount = out_amount;
-                let (counter, req_id) = self.allocate_and_persist_pending_receive(
-                    &fed_id,
-                    out_tree_id,
-                    &nullifiers[0],
-                    &pending_rx_key,
-                    token_str,
-                    effective_swap_fee,
-                    effective_out_amount,
-                    &persisted_mode,
-                )?;
+                let (counter, req_id) = self
+                    .allocate_and_persist_pending_receive(
+                        &fed_id,
+                        out_tree_id,
+                        &nullifiers[0],
+                        &pending_rx_key,
+                        token_str,
+                        effective_swap_fee,
+                        effective_out_amount,
+                        &persisted_mode,
+                    )
+                    .await?;
                 rx_counter = counter;
                 request_id = req_id;
                 attempt_swap(
@@ -2887,7 +2939,7 @@ impl Wallet {
         let mut pending_change_notes = Vec::new();
 
         if change_grains > 0 {
-            let change_counter = self.data.counters.allocate_next(fed_id, out_tree_id)?;
+            let change_counter = self.allocate_unused_counter(fed_id, out_tree_id).await?;
             let derived =
                 self.derive_hd_output(fed_id, out_tree_id, change_counter, change_grains)?;
             out_commitments.push(derived.commitment);
@@ -2906,7 +2958,7 @@ impl Wallet {
         // for the exact Path-B refund note amount (`melt_amount`) and commit it into `bind_digest`!
         let (refund_note_id_opt, refund_lock_hash_opt, refund_recovery_hint, pending_refund_note) =
             if use_refund_note {
-                let rf_counter = self.data.counters.allocate_next(fed_id, out_tree_id)?;
+                let rf_counter = self.allocate_unused_counter(fed_id, out_tree_id).await?;
                 let derived =
                     self.derive_hd_output(fed_id, out_tree_id, rf_counter, melt_amount)?;
                 (
@@ -4102,29 +4154,20 @@ impl Wallet {
     ) -> WalletResult<RestoreSummary> {
         let info = self.sync_federation(fed_id).await?;
         let client = self.client_for(fed_id)?;
-        let num_guardians = client.urls().len();
-        let threshold = info.custody.threshold as usize;
-        let min_restore_guardians = if num_guardians == 1 {
-            1
-        } else {
-            (info.custody.guardians_total as usize)
-                .saturating_sub(threshold)
-                .saturating_add(1)
-                .max(1)
-        };
-
         let mut tree_ids: Vec<u32> = info.trees.retired_trees.iter().map(|t| t.tree_id).collect();
         if !tree_ids.contains(&info.trees.active_tree_id) {
             tree_ids.push(info.trees.active_tree_id);
         }
         tree_ids.sort_unstable();
 
-        let mut existing_cms: BTreeSet<(u32, u32)> = self
+        // Two leaves can hold the same note if two wallets on one mnemonic made it. Only one can be
+        // spent, so keep one per nullifier.
+        let mut known_nullifiers: BTreeSet<Hash32> = self
             .data
             .notes
             .iter()
             .filter(|n| n.fed_id == *fed_id)
-            .map(|n| (n.tree_id, n.leaf_index))
+            .filter_map(|n| n.nullifier().ok())
             .collect();
 
         let mut total_hints_found = 0usize;
@@ -4153,63 +4196,7 @@ impl Wallet {
                     real_tags.push(tag);
                 }
 
-                // H9: Query `/v1/restore` across >= (N - M + 1) distinct guardians (up to M)
-                // with independent padded/shuffled decoy batches and union decrypted hints!
-                let mut union_hints = Vec::new();
-                if num_guardians == 1 {
-                    let padded_tags = build_padded_restore_batch(&real_tags);
-                    let resp = client
-                        .restore_at(
-                            &RestoreRequest {
-                                hint_tags: padded_tags,
-                            },
-                            0,
-                        )
-                        .await?;
-                    union_hints.extend(resp.hints);
-                } else {
-                    // Independent freshly-shuffled decoy batch per guardian (§8.5).
-                    let mut set = spawn_guardian_fanout(&client, |c, idx| {
-                        let padded_tags = build_padded_restore_batch(&real_tags);
-                        async move {
-                            c.restore_at(
-                                &RestoreRequest {
-                                    hint_tags: padded_tags,
-                                },
-                                idx,
-                            )
-                            .await
-                        }
-                    });
-                    let mut responded = 0usize;
-                    let mut last_err: Option<WalletError> = None;
-                    while let Some(joined) = set.join_next().await {
-                        match joined {
-                            Ok(Ok(resp)) => {
-                                responded += 1;
-                                union_hints.extend(resp.hints);
-                                if responded >= threshold {
-                                    break;
-                                }
-                            }
-                            Ok(Err(e)) => {
-                                last_err = Some(e);
-                            }
-                            Err(e) => {
-                                last_err = Some(WalletError::Transport(format!(
-                                    "restore task join error: {e}"
-                                )));
-                            }
-                        }
-                    }
-                    if responded < min_restore_guardians {
-                        return Err(last_err.unwrap_or_else(|| {
-                            WalletError::Transport(format!(
-                                "insufficient guardians responded to /v1/restore ({responded} < required {min_restore_guardians})"
-                            ))
-                        }));
-                    }
-                }
+                let union_hints = fetch_hints_union(&client, &info, &real_tags).await?;
 
                 let mut matched_counters = BTreeSet::new();
                 for entry in union_hints {
@@ -4279,7 +4266,7 @@ impl Wallet {
                 let mut verified_buckets: BTreeMap<u32, MerkleSubtreeResponse> = BTreeMap::new();
                 let mut tree_known_root: Option<VerifiedMerkleRoot> = None;
 
-                for ((counter, secret, leaf_index, amount, lock_hash, _nf), nf_state) in
+                for ((counter, secret, leaf_index, amount, lock_hash, nf), nf_state) in
                     candidates.into_iter().zip(states)
                 {
                     // H9: Only skip a recovered candidate when >= M guardians agree it is
@@ -4294,7 +4281,7 @@ impl Wallet {
                     ) {
                         continue;
                     }
-                    if existing_cms.contains(&(tree_id, leaf_index)) {
+                    if known_nullifiers.contains(&nf) {
                         continue;
                     }
                     let Ok(cm) = compute_commitment(
@@ -4343,7 +4330,7 @@ impl Wallet {
                             }
                         },
                     };
-                    existing_cms.insert((tree_id, leaf_index));
+                    known_nullifiers.insert(nf);
                     let _ = self.insert_unspent_note_if_absent(
                         *fed_id,
                         tree_id,
@@ -4469,7 +4456,7 @@ impl Wallet {
                     .prepare_input_witnesses(fed_id, in_tree_id, &batch)
                     .await?;
 
-                let counter = self.data.counters.allocate_next(fed_id, active_tree_id)?;
+                let counter = self.allocate_unused_counter(fed_id, active_tree_id).await?;
                 self.save()?;
                 let derived = self.derive_hd_output(fed_id, active_tree_id, counter, out_amount)?;
 
@@ -5263,6 +5250,83 @@ fn evict_oldest_if_over<V, K: Ord>(
             None => break,
         }
     }
+}
+
+/// Ask enough guardians for the recovery hints under `real_tags` that a single one can't hide any.
+async fn fetch_hints_union(
+    client: &FederationClient,
+    info: &FederationInfo,
+    real_tags: &[HintTag],
+) -> WalletResult<Vec<scruple_cash_core::RestoreHintEntry>> {
+    let num_guardians = client.urls().len();
+    let threshold = info.custody.threshold as usize;
+    let min_restore_guardians = if num_guardians == 1 {
+        1
+    } else {
+        (info.custody.guardians_total as usize)
+            .saturating_sub(threshold)
+            .saturating_add(1)
+            .max(1)
+    };
+
+    // H9: Query `/v1/restore` across >= (N - M + 1) distinct guardians (up to M)
+    // with independent padded/shuffled decoy batches and union decrypted hints!
+    let mut union_hints = Vec::new();
+    if num_guardians == 1 {
+        let padded_tags = build_padded_restore_batch(real_tags);
+        let resp = client
+            .restore_at(
+                &RestoreRequest {
+                    hint_tags: padded_tags,
+                },
+                0,
+            )
+            .await?;
+        union_hints.extend(resp.hints);
+    } else {
+        // Independent freshly-shuffled decoy batch per guardian (§8.5).
+        let mut set = spawn_guardian_fanout(client, |c, idx| {
+            let padded_tags = build_padded_restore_batch(real_tags);
+            async move {
+                c.restore_at(
+                    &RestoreRequest {
+                        hint_tags: padded_tags,
+                    },
+                    idx,
+                )
+                .await
+            }
+        });
+        let mut responded = 0usize;
+        let mut last_err: Option<WalletError> = None;
+        while let Some(joined) = set.join_next().await {
+            match joined {
+                Ok(Ok(resp)) => {
+                    responded += 1;
+                    union_hints.extend(resp.hints);
+                    if responded >= threshold {
+                        break;
+                    }
+                }
+                Ok(Err(e)) => {
+                    last_err = Some(e);
+                }
+                Err(e) => {
+                    last_err = Some(WalletError::Transport(format!(
+                        "restore task join error: {e}"
+                    )));
+                }
+            }
+        }
+        if responded < min_restore_guardians {
+            return Err(last_err.unwrap_or_else(|| {
+                WalletError::Transport(format!(
+                    "insufficient guardians responded to /v1/restore ({responded} < required {min_restore_guardians})"
+                ))
+            }));
+        }
+    }
+    Ok(union_hints)
 }
 
 async fn fetch_attested_latest_root_with_client(
