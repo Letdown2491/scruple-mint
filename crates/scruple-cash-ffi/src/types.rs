@@ -670,6 +670,7 @@ pub struct FfiWalletSnapshot {
     pub pending_sends: Vec<FfiPendingSend>,
     pub pending_receives: Vec<FfiPendingReceive>,
     pub pending_melts: Vec<FfiPendingMelt>,
+    pub completed_sends: Vec<FfiSendResult>,
 }
 
 // ---------------------------------------------------------------------------

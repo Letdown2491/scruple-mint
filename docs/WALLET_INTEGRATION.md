@@ -349,7 +349,10 @@ After minting, verify the ML-DSA-65 `guardian_sigs` (`leaf_count = max(leaf_indi
 let send_res = wallet.send(&fed_id, 50_000, "coffee").await?;
 println!("Send this token to recipient: {}", send_res.token);
 println!("Fee: {} grains, Change: {} grains", send_res.fee_grains, send_res.change_grains);
+// Once the token is stored safely, the wallet can forget it.
+wallet.confirm_send(&send_res.swap.request_id)?;
 ```
+The wallet keeps each finished token in `wallet.data().completed_sends` until `confirm_send`, so a crash before your app stores it can't lose it. On startup, call `recover_pending()`, then store and confirm anything still listed there. Only the newest 64 are kept. Keep the token in your app until it is claimed, because `htlc_refund` needs it to take back an expired P2PK or HTLC payment.
 
 #### Direct HTTP/JSON (`GET /v1/merkle/subtree/{tree_id}/{bucket_index}` + `POST /v1/swap`)
 

@@ -59,6 +59,7 @@ wallet.watchMintQuote(quote.quoteId).collect { progress ->
 // 5. Send a portable `scashA...` bearer note (off-thread STARK proof)
 val sent = wallet.send(amount = 25_000.grains, memo = "coffee")
 shareQrOrClipboard(sent.token) // "scashA..."
+wallet.confirmSend(sent.swap.requestId) // once the token is stored safely
 
 // 6. Inspect & receive an incoming `scashA...` token (mandatory swap-on-receipt!)
 val preview = ScrupleToken.inspect(scannedQr) // offline checksum + amount check
@@ -131,4 +132,5 @@ dependencies {
 - **Typed Error Handling**: Catch `ScrupleError` and match exhaustively on `InsufficientBalance`, `SoftBalanceCapExceeded`, `NetworkMismatch`, `CryptoError`, `ApiError`, `TransportError`, `InvalidFederation`, `InvalidAttestation`, etc.
 - **Post-Quantum Locks & HTLCs**: `sendP2pk(...)`, `createHtlcInvoice(...)`, `createHtlcNote(...)`, `claimHtlc(...)`, `refundHtlc(...)`.
 - **Automatic Crash Recovery**: Write-ahead records for sends, receives, mints, and melts are resumed automatically via `recoverPending()` (or `autoRecover = true` on `open` / `openOrCreate`).
+- **Finished Sends Survive a Crash**: `state.value.completedSends` keeps each finished token until you call `confirmSend(requestId)`, so it isn't lost if the app is killed before storing it. Store the token, then confirm. After a restart, call `recoverPending()`, then store and confirm what's still listed. If a send throws, call `refresh()` and check `pendingSends` and `completedSends` before trying again. Only the newest 64 are kept.
 - **24-Word Seed Restore**: `ScrupleWallet.restore(...)` / `ScrupleAndroidWallet.restore(...)` scans retired and active trees using privacy-padded `/v1/restore` + `/v1/checkstate` while preserving monotonic HD counters.

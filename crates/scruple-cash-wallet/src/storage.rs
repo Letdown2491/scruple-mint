@@ -26,6 +26,7 @@ use scruple_cash_core::{
 };
 
 use crate::error::{WalletError, WalletResult};
+use crate::wallet::SendResult;
 
 /// Default wallet data filename inside `--wallet-dir`.
 pub const WALLET_STATE_FILE: &str = "wallet.json";
@@ -314,6 +315,16 @@ pub struct CompletedReceiveRecord {
     pub recorded_seq: u64,
 }
 
+/// A finished send whose token the app hasn't confirmed storing yet. Written in the same save that
+/// removes its `PendingSendRecord`, so a crash before the app stores the token can't lose it. Only the
+/// newest 64 are kept.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CompletedSendRecord {
+    pub result: SendResult,
+    #[serde(default)]
+    pub recorded_seq: u64,
+}
+
 /// Complete serializable multi-federation wallet database.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WalletData {
@@ -336,6 +347,9 @@ pub struct WalletData {
     /// In-flight write-ahead sends keyed by `request_id`.
     #[serde(default)]
     pub pending_sends: BTreeMap<String, PendingSendRecord>,
+    /// Finished sends keyed by `request_id`, kept until `Wallet::confirm_send` or 64 newer ones.
+    #[serde(default)]
+    pub completed_sends: BTreeMap<String, CompletedSendRecord>,
     /// Active / recent L1 melts keyed by `quote_id`.
     #[serde(default)]
     pub pending_melts: BTreeMap<String, PendingMeltRecord>,
@@ -368,6 +382,7 @@ impl WalletData {
             pending_mint_quotes: BTreeMap::new(),
             recent_issued_mint_quotes: BTreeMap::new(),
             pending_sends: BTreeMap::new(),
+            completed_sends: BTreeMap::new(),
             pending_melts: BTreeMap::new(),
             pending_receives: BTreeMap::new(),
             completed_receives: BTreeMap::new(),

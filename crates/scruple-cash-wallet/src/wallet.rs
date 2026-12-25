@@ -29,8 +29,8 @@ use scruple_cash_core::{
     MintRequest, MintResponse, MonotonicCounterTracker, Network, NullifierState, P2pkWitness,
     RecoveryHintEnvelope, RestoreRequest, SwapRequest, SwapResponse, TokenV1, TreeState,
     ADDR_VERSION_MULTISIG_SQISIGN_L1, BEARER_LOCK_HASH, DEFAULT_RESTORE_GAP_LIMIT, DUST_FLOOR,
-    MAX_CHECKSTATE_BATCH, MAX_RESTORE_BATCH, MAX_SWAP_INPUTS, PK_LEN, SUITE_PQ_STARK_BLAKE3,
-    TOKEN_VERSION_V1,
+    MAX_CHECKSTATE_BATCH, MAX_MEMO_LEN, MAX_RESTORE_BATCH, MAX_SWAP_INPUTS, MAX_URL_LEN, PK_LEN,
+    SUITE_PQ_STARK_BLAKE3, TOKEN_VERSION_V1,
 };
 use scruple_cash_zk::{
     prove_swap_melt, InputNoteWitness, OutputNoteWitness, SwapMeltPublicInputs, SwapMeltWitness,
@@ -45,10 +45,10 @@ use crate::attest::{
 use crate::client::{build_http_client, build_privacy_http_client, FederationClient};
 use crate::error::{WalletError, WalletResult};
 use crate::storage::{
-    CompletedReceiveRecord, FederationRecord, HtlcSecretRecord, IssuedMintQuoteRef,
-    PendingMeltRecord, PendingMintQuoteRecord, PendingOutputNote, PendingReceiveMode,
-    PendingReceiveRecord, PendingSendRecord, WalletData, WalletNote, WalletNoteState, WalletStore,
-    DEFAULT_SOFT_BALANCE_CAP_GRAINS,
+    CompletedReceiveRecord, CompletedSendRecord, FederationRecord, HtlcSecretRecord,
+    IssuedMintQuoteRef, PendingMeltRecord, PendingMintQuoteRecord, PendingOutputNote,
+    PendingReceiveMode, PendingReceiveRecord, PendingSendRecord, WalletData, WalletNote,
+    WalletNoteState, WalletStore, DEFAULT_SOFT_BALANCE_CAP_GRAINS,
 };
 
 /// 1,024-leaf privacy subtree bucket height (`2^10 = 1,024`) per SIP-0002 §6.1 / §8.5.
@@ -100,7 +100,8 @@ pub struct FederationBalance {
     pub guardian_urls: Vec<String>,
 }
 
-/// Result of a `Wallet::send` operation.
+/// Result of a `Wallet::send` operation. Also saved in the wallet file until `Wallet::confirm_send`,
+/// so new fields need `#[serde(default)]`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SendResult {
     pub token: String,
@@ -1849,6 +1850,25 @@ impl Wallet {
                 "send amount must be >= 1 grain".into(),
             ));
         }
+        // The token can't be encoded with a longer memo or URL, and by then the swap has committed.
+        if memo.len() > MAX_MEMO_LEN {
+            return Err(WalletError::InvalidArgument(format!(
+                "memo length {} exceeds max {MAX_MEMO_LEN} bytes",
+                memo.len()
+            )));
+        }
+        let gateway_url = self
+            .federation_rec(fed_id)
+            .ok()
+            .and_then(|r| r.guardian_urls.first())
+            .cloned()
+            .unwrap_or_default();
+        if gateway_url.len() > MAX_URL_LEN {
+            return Err(WalletError::InvalidArgument(format!(
+                "guardian URL length {} exceeds max {MAX_URL_LEN} bytes",
+                gateway_url.len()
+            )));
+        }
         // M13 + C9: reconcile stale local note states & sync federation concurrently in 1 RTT!
         let (info, root_resp) = match pre_synced {
             Some(pair) => pair,
@@ -1919,12 +1939,6 @@ impl Wallet {
 
         let request_id = random_request_id("swap_send");
         let bind_digest = compute_swap_bind_digest(&request_id, &recovery_hints);
-        let gateway_url = self
-            .federation_rec(fed_id)
-            .ok()
-            .and_then(|r| r.guardian_urls.first())
-            .cloned()
-            .unwrap_or_default();
 
         // C1: WAL persist-before-broadcast — durably persist `PendingSendRecord` & mark inputs
         // `PendingSend` BEFORE proving or calling `client.swap(...)`!
@@ -1966,9 +1980,50 @@ impl Wallet {
     /// Execute or idempotently resume a write-ahead `PendingSendRecord` by `request_id`, reusing
     /// the exact persisted `request_id`, `recipient_secret`, `change_counter`, `out_commitments`,
     /// `bind_digest`, and `recovery_hints` so a lost HTTP response never strands funds or tokens.
+    /// A send that already finished returns the same result again until `confirm_send`.
     pub async fn resume_pending_send(&mut self, request_id: &str) -> WalletResult<SendResult> {
+        if let Some(done) = self.data.completed_sends.get(request_id) {
+            return Ok(done.result.clone());
+        }
         self.resume_pending_send_with_context(request_id, None)
             .await
+    }
+
+    /// Forget a finished send once its token is stored safely elsewhere. The `request_id` is in
+    /// `SendResult::swap`. Returns `false` if there was nothing to forget.
+    ///
+    /// Until then the token stays in `WalletData::completed_sends`, so a crash between `send`
+    /// returning and the app storing the token can't lose it. Only the newest 64 are kept, so
+    /// apps that never confirm don't grow the wallet file forever. A token that is dropped before
+    /// the app stored it is lost, so confirm each send as soon as its token is safe.
+    pub fn confirm_send(&mut self, request_id: &str) -> WalletResult<bool> {
+        let Some(done) = self.data.completed_sends.remove(request_id) else {
+            return Ok(false);
+        };
+        if let Err(e) = self.save() {
+            // It's still on disk, so keep it here too. Then a retry can forget it.
+            self.data
+                .completed_sends
+                .insert(request_id.to_string(), done);
+            return Err(e);
+        }
+        Ok(true)
+    }
+
+    fn record_completed_send(&mut self, request_id: &str, result: SendResult) {
+        const MAX_COMPLETED_SENDS: usize = 64;
+        let recorded_seq = self.data.next_local_seq;
+        self.data.next_local_seq = self.data.next_local_seq.saturating_add(1);
+        self.data.completed_sends.insert(
+            request_id.to_string(),
+            CompletedSendRecord {
+                result,
+                recorded_seq,
+            },
+        );
+        evict_oldest_if_over(&mut self.data.completed_sends, MAX_COMPLETED_SENDS, |v| {
+            v.recorded_seq
+        });
     }
 
     async fn resume_pending_send_with_context(
@@ -2137,8 +2192,30 @@ impl Wallet {
                 None
             };
 
+        let token_v1 = TokenV1 {
+            version: TOKEN_VERSION_V1,
+            suite_id: rec.suite_id,
+            fed_id,
+            gateway_url: rec.gateway_url,
+            memo: rec.memo,
+            notes: vec![CompactNote {
+                tree_id: rec.out_tree_id,
+                leaf_index: recip_leaf,
+                amount: rec.recipient_amount,
+                secret: rec.recipient_secret,
+                lock_desc: rec.recipient_lock_desc,
+            }],
+        };
+        let result = SendResult {
+            token: token_v1.encode_string()?,
+            amount_grains: rec.recipient_amount,
+            fee_grains: rec.fee_grains,
+            change_grains: rec.change_amount,
+            swap: swap_resp,
+        };
+
         // All subtree verifications succeeded — now atomically mark inputs Spent, record change,
-        // and remove `PendingSendRecord`.
+        // and replace `PendingSendRecord` with the finished token until `confirm_send`.
         self.set_notes_state(&rec.input_note_ids, WalletNoteState::Spent);
         if let Some((cc, change_secret, change_leaf, change_path, change_root)) =
             verified_change_note
@@ -2157,31 +2234,10 @@ impl Wallet {
         }
 
         self.data.pending_sends.remove(request_id);
+        self.record_completed_send(request_id, result.clone());
         self.save()?;
 
-        let token_v1 = TokenV1 {
-            version: TOKEN_VERSION_V1,
-            suite_id: rec.suite_id,
-            fed_id,
-            gateway_url: rec.gateway_url,
-            memo: rec.memo,
-            notes: vec![CompactNote {
-                tree_id: rec.out_tree_id,
-                leaf_index: recip_leaf,
-                amount: rec.recipient_amount,
-                secret: rec.recipient_secret,
-                lock_desc: rec.recipient_lock_desc,
-            }],
-        };
-        let token = token_v1.encode_string()?;
-
-        Ok(SendResult {
-            token,
-            amount_grains: rec.recipient_amount,
-            fee_grains: rec.fee_grains,
-            change_grains: rec.change_amount,
-            swap: swap_resp,
-        })
+        Ok(result)
     }
 
     // -----------------------------------------------------------------------
@@ -6020,5 +6076,95 @@ mod tests {
             .resolve_mint_claim_secret(&fed_id, &dummy_quote(pk500), Some(500))
             .expect("explicit claim_key_index hint must resolve index 500 in O(1)");
         assert_eq!(found500, Some(500));
+    }
+
+    fn dummy_send(id: &str) -> SendResult {
+        SendResult {
+            token: format!("token-{id}"),
+            amount_grains: 1,
+            fee_grains: 1,
+            change_grains: 0,
+            swap: SwapResponse {
+                request_id: id.to_string(),
+                out_tree_id: 0,
+                leaf_indices: vec![0],
+                new_root: [0; 32],
+                epoch_id: 0,
+                epoch_timestamp: 0,
+                guardian_sigs: Vec::new(),
+            },
+        }
+    }
+
+    #[test]
+    fn unconfirmed_sends_keep_only_the_newest_64_across_a_reopen() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut wallet, _) = Wallet::init(dir.path(), Network::Devnet, None, None).unwrap();
+        // Ids count down, so dropping by id instead of by age would keep the wrong ones.
+        let ids: Vec<String> = (0..70).rev().map(|i| format!("send_{i:02}")).collect();
+        for id in &ids {
+            wallet.record_completed_send(id, dummy_send(id));
+        }
+        wallet.save().unwrap();
+        drop(wallet);
+
+        let wallet = Wallet::open(dir.path(), Network::Devnet, None).unwrap();
+        let kept = &wallet.data().completed_sends;
+        assert_eq!(kept.len(), 64);
+        assert!(ids[..6].iter().all(|id| !kept.contains_key(id)));
+        assert!(ids[6..]
+            .iter()
+            .all(|id| kept[id].result.token == format!("token-{id}")));
+    }
+
+    #[test]
+    fn failed_confirm_keeps_the_token_so_it_can_be_retried() {
+        let dir = tempfile::tempdir().unwrap();
+        let wallet_dir = dir.path().join("wallet");
+        let (mut wallet, _) = Wallet::init(&wallet_dir, Network::Devnet, None, None).unwrap();
+        wallet.record_completed_send("send_1", dummy_send("send_1"));
+
+        // A file where the wallet folder belongs makes every save fail, even as root.
+        std::fs::remove_dir_all(&wallet_dir).unwrap();
+        std::fs::write(&wallet_dir, b"").unwrap();
+        assert!(wallet.confirm_send("send_1").is_err());
+        assert!(wallet.data().completed_sends.contains_key("send_1"));
+
+        std::fs::remove_file(&wallet_dir).unwrap();
+        assert!(wallet.confirm_send("send_1").unwrap());
+        assert!(!wallet.confirm_send("send_1").unwrap());
+    }
+
+    #[test]
+    fn wallet_file_without_completed_sends_still_opens() {
+        let dir = tempfile::tempdir().unwrap();
+        drop(Wallet::init(dir.path(), Network::Devnet, None, None).unwrap());
+        let path = dir.path().join(crate::storage::WALLET_STATE_FILE);
+        let current = std::fs::read_to_string(&path).unwrap();
+        let old: String = current
+            .lines()
+            .filter(|line| !line.contains("\"completed_sends\""))
+            .collect();
+        assert_ne!(old.len(), current.lines().map(str::len).sum::<usize>());
+        std::fs::write(&path, old).unwrap();
+
+        let wallet = Wallet::open(dir.path(), Network::Devnet, None).unwrap();
+        assert!(wallet.data().completed_sends.is_empty());
+    }
+
+    #[tokio::test]
+    async fn send_rejects_a_memo_too_long_for_a_token_before_starting() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut wallet, _) = Wallet::init(dir.path(), Network::Devnet, None, None).unwrap();
+        let memo = "m".repeat(MAX_MEMO_LEN + 1);
+        let err = wallet.send(&[0x42; 32], 10_000, &memo).await.unwrap_err();
+        assert!(err.to_string().contains("memo length 257"), "{err}");
+        // The longest memo gets past the check, and fails only because no federation is joined.
+        let err = wallet
+            .send(&[0x42; 32], 10_000, &memo[1..])
+            .await
+            .unwrap_err();
+        assert!(matches!(err, WalletError::UnknownFederation(_)), "{err}");
+        assert!(wallet.data().pending_sends.is_empty());
     }
 }
