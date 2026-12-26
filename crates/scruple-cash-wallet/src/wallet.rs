@@ -330,9 +330,10 @@ impl Wallet {
     ) -> WalletResult<Self> {
         let mnemonic = parse_mnemonic_24(mnemonic_phrase)?;
         let normalized = mnemonic.to_string();
-        let master_seed = mnemonic_to_master_seed(&mnemonic, "");
+        // Check before deriving the seed, so a refused import never computes it.
         let store = WalletStore::new(wallet_dir, passphrase);
         ensure_no_wallet(&store)?;
+        let master_seed = mnemonic_to_master_seed(&mnemonic, "");
         let cap = default_soft_cap_grains.unwrap_or(DEFAULT_SOFT_BALANCE_CAP_GRAINS);
         let data = WalletData::new(network, normalized, cap);
         store.save(&data)?;
@@ -5922,14 +5923,20 @@ fn validate_swap_fee(swap_fee: u64) -> WalletResult<()> {
     Ok(())
 }
 
+/// Refuse to create a wallet where anything already sits at the wallet file's path, including a
+/// broken symlink, and report a real error, such as a denied permission, instead of hiding it.
 fn ensure_no_wallet(store: &WalletStore) -> WalletResult<()> {
-    if store.exists() {
-        return Err(WalletError::Storage(format!(
+    match std::fs::symlink_metadata(store.path()) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(WalletError::Storage(format!(
+            "cannot check for an existing wallet at {}: {e}",
+            store.path().display()
+        ))),
+        Ok(_) => Err(WalletError::Storage(format!(
             "wallet already exists at {}; use open or choose a different --wallet-dir",
             store.path().display()
-        )));
+        ))),
     }
-    Ok(())
 }
 
 fn evict_oldest_if_over<V, K: Ord>(
@@ -6441,6 +6448,27 @@ mod tests {
             assert!(matches!(err, Err(WalletError::Storage(_))));
             assert_eq!(std::fs::read(&path).unwrap(), before);
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn new_wallets_refuse_a_broken_symlink_at_the_wallet_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let (wallet, words) = Wallet::init(dir.path(), Network::Devnet, None, None).unwrap();
+        let path = wallet.store.path().to_path_buf();
+        drop(wallet);
+        std::fs::remove_file(&path).unwrap();
+        std::os::unix::fs::symlink(dir.path().join("missing"), &path).unwrap();
+
+        let err = Wallet::from_mnemonic(dir.path(), Network::Devnet, &words, None, None);
+        assert!(matches!(err, Err(WalletError::Storage(_))));
+        let err = Wallet::init(dir.path(), Network::Devnet, None, None);
+        assert!(matches!(err, Err(WalletError::Storage(_))));
+        assert!(std::fs::symlink_metadata(&path)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert!(!dir.path().join("missing").exists());
     }
 
     #[test]

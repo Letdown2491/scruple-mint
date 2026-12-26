@@ -549,7 +549,12 @@ class ScrupleWallet private constructor(
             )
         }
 
-        /** Initialize a new wallet from an existing 24-word BIP-39 mnemonic without scanning federations yet. */
+        /**
+         * Initialize a new wallet from an existing 24-word BIP-39 mnemonic without scanning federations yet.
+         *
+         * Fails if [walletDir] already has a wallet, even one with the same words, because replacing it
+         * would lose its pending operations. Delete the old wallet first to replace it on purpose.
+         */
         suspend fun fromMnemonic(
             walletDir: File,
             network: ScrupleNetwork,
