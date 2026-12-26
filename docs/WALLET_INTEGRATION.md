@@ -54,8 +54,8 @@ use scruple_cash_core::Network;
 use scruple_cash_wallet::{Wallet, WalletStore};
 
 // `Wallet` doesn't lock its folder. Hold this lock for as long as the wallet is open, so nothing
-// else can open it. It's `None` where files can't be locked.
-let _lock = WalletStore::try_lock_wallet_dir("./testnet-wallet")?;
+// else can open it. `true` creates the folder if it's missing.
+let _lock = WalletStore::try_lock_wallet_dir("./testnet-wallet", true)?;
 
 // 1. Initialize a fresh 24-word BIP-39 wallet (optionally ChaCha20-Poly1305 encrypted)
 let (mut wallet, mnemonic_24) = Wallet::init(

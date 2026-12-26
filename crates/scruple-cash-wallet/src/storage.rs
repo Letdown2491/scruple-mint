@@ -3,12 +3,12 @@
 //! `PendingReceive`, `PendingMint`), `fsync`-hardened atomic on-disk writes, and Argon2id +
 //! ChaCha20-Poly1305 passphrase encryption.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 
 use argon2::{Algorithm, Argon2, Params, Version};
 use chacha20poly1305::aead::{Aead, KeyInit};
@@ -29,6 +29,8 @@ use crate::error::{WalletError, WalletResult};
 
 /// Default wallet data filename inside `--wallet-dir`.
 pub const WALLET_STATE_FILE: &str = "wallet.json";
+/// Lock file that keeps a wallet folder to one user at a time (see [`WalletDirLock`]).
+pub const WALLET_LOCK_FILE: &str = "wallet.lock";
 
 /// Default per-federation soft balance cap (100 XSL = 10,000,000,000 grains) per SIP-0002 §2.
 pub const DEFAULT_SOFT_BALANCE_CAP_GRAINS: u64 = 10_000_000_000;
@@ -545,11 +547,194 @@ impl fmt::Debug for WalletStore {
     }
 }
 
-fn lock_error(lock_path: &Path, e: std::io::Error) -> WalletError {
-    WalletError::Storage(format!(
-        "failed to lock wallet file {}: {e}",
-        lock_path.display()
-    ))
+/// Wallet folders this process has open, so a second open in the same process is refused even
+/// where the system can't lock files.
+static OPEN_WALLET_DIRS: LazyLock<Mutex<HashSet<PathBuf>>> =
+    LazyLock::new(|| Mutex::new(HashSet::new()));
+
+fn open_wallet_dirs() -> std::sync::MutexGuard<'static, HashSet<PathBuf>> {
+    OPEN_WALLET_DIRS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Keeps a wallet folder to one user at a time while it is held.
+///
+/// Each open wallet keeps all of its state in memory and saves all of it on every change, so two
+/// copies would save over each other. The lock combines `<wallet_dir>/wallet.lock`, which keeps
+/// out other processes, with a list of the folders this process has open, which keeps out a
+/// second copy in this process even where the system can't lock files.
+pub struct WalletDirLock {
+    dir: PathBuf,
+    // Dropping the file releases the OS lock, after `Drop` has left the process list.
+    file: Option<File>,
+    created_dir: bool,
+    created_file: bool,
+}
+
+impl fmt::Debug for WalletDirLock {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WalletDirLock")
+            .field("dir", &self.dir)
+            .field("locks_other_processes", &self.file.is_some())
+            .finish()
+    }
+}
+
+impl WalletDirLock {
+    fn acquire(dir: &Path, create: bool, wait: bool) -> WalletResult<Self> {
+        let storage = |what: &str, e: std::io::Error| {
+            WalletError::Storage(format!("{what} {}: {e}", dir.display()))
+        };
+        let created_dir = match fs::symlink_metadata(dir) {
+            Ok(_) => false,
+            Err(e) if e.kind() == ErrorKind::NotFound && !create => {
+                return Err(WalletError::Storage(format!(
+                    "no wallet at {}",
+                    dir.display()
+                )));
+            }
+            Err(e) if e.kind() == ErrorKind::NotFound => {
+                create_private_dir(dir).map_err(|e| storage("failed to create wallet folder", e))?
+            }
+            Err(e) => return Err(storage("failed to open wallet folder", e)),
+        };
+        let canonical = match fs::canonicalize(dir) {
+            Ok(path) => path,
+            Err(e) => {
+                if created_dir {
+                    let _ = fs::remove_dir(dir);
+                }
+                return Err(storage("failed to open wallet folder", e));
+            }
+        };
+        if !open_wallet_dirs().insert(canonical.clone()) {
+            return Err(WalletError::WalletInUse(dir.display().to_string()));
+        }
+        // From here on, dropping `lock` leaves the process list.
+        let mut lock = Self {
+            dir: canonical,
+            file: None,
+            created_dir,
+            created_file: false,
+        };
+        match lock.lock_file(wait) {
+            Ok(()) => Ok(lock),
+            Err(e) => {
+                let in_use = matches!(e, WalletError::WalletInUse(_));
+                if !in_use {
+                    lock.discard_if_unused();
+                }
+                Err(match e {
+                    WalletError::WalletInUse(_) => {
+                        WalletError::WalletInUse(dir.display().to_string())
+                    }
+                    other => other,
+                })
+            }
+        }
+    }
+
+    fn lock_file(&mut self, wait: bool) -> WalletResult<()> {
+        let path = self.dir.join(WALLET_LOCK_FILE);
+        let err = |e: std::io::Error| {
+            WalletError::Storage(format!(
+                "failed to lock wallet file {}: {e}",
+                path.display()
+            ))
+        };
+        if fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_symlink()) {
+            return Err(WalletError::Storage(format!(
+                "refusing to use {}: it is a symlink",
+                path.display()
+            )));
+        }
+        let file = match lock_file_options(true).open(&path) {
+            Ok(file) => {
+                self.created_file = true;
+                file
+            }
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => {
+                lock_file_options(false).open(&path).map_err(err)?
+            }
+            Err(e) => return Err(err(e)),
+        };
+        let locked = if wait {
+            file.lock().map_err(TryLockError::Error)
+        } else {
+            file.try_lock()
+        };
+        match locked {
+            Ok(()) => self.file = Some(file),
+            Err(TryLockError::WouldBlock) => {
+                return Err(WalletError::WalletInUse(self.dir.display().to_string()));
+            }
+            // Without OS locks, the process list still keeps out a second copy in this process.
+            // Waiting callers want other processes kept out too, so they fail instead.
+            Err(TryLockError::Error(e)) if e.kind() == ErrorKind::Unsupported && !wait => {}
+            Err(TryLockError::Error(e)) => return Err(err(e)),
+        }
+        Ok(())
+    }
+
+    /// Whether other processes are kept out as well as this one. False where the system can't
+    /// lock files.
+    pub fn locks_other_processes(&self) -> bool {
+        self.file.is_some()
+    }
+
+    /// Release the lock after creating, importing or restoring a wallet failed, and remove what
+    /// taking it created, the lock file and an empty new folder, unless a wallet was saved there.
+    pub fn discard_if_unused(self) {
+        let wallet_saved = fs::symlink_metadata(self.dir.join(WALLET_STATE_FILE)).is_ok();
+        if !wallet_saved {
+            if self.created_file {
+                let _ = fs::remove_file(self.dir.join(WALLET_LOCK_FILE));
+            }
+            if self.created_dir {
+                // Fails, as it should, if anything else is in the folder.
+                let _ = fs::remove_dir(&self.dir);
+            }
+        }
+    }
+}
+
+impl Drop for WalletDirLock {
+    fn drop(&mut self) {
+        open_wallet_dirs().remove(&self.dir);
+    }
+}
+
+/// Create `dir` readable only by its owner, with any missing parents. Returns whether `dir`
+/// itself was created here rather than by someone else at the same moment.
+fn create_private_dir(dir: &Path) -> std::io::Result<bool> {
+    if let Some(parent) = dir.parent().filter(|p| !p.as_os_str().is_empty()) {
+        fs::create_dir_all(parent)?;
+    }
+    let mut builder = fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    match builder.create(dir) {
+        Ok(()) => Ok(true),
+        Err(e) if e.kind() == ErrorKind::AlreadyExists => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+/// Options for opening the lock file: owner-only, and never through a symlink, so another user
+/// can't hold the lock on it or point it somewhere else.
+fn lock_file_options(create_new: bool) -> OpenOptions {
+    let mut opts = OpenOptions::new();
+    opts.read(true).write(true).create_new(create_new);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+    }
+    opts
 }
 
 impl WalletStore {
@@ -569,46 +754,24 @@ impl WalletStore {
         self.path.is_file()
     }
 
-    /// Acquire an exclusive advisory lock on `<wallet_dir>/wallet.lock`, waiting for as long as
-    /// another process or open wallet holds it (#5). Dropping the returned file releases it.
-    pub fn lock_wallet_dir(wallet_dir: impl AsRef<Path>) -> WalletResult<File> {
-        let (file, lock_path) = Self::open_lock_file(wallet_dir.as_ref())?;
-        file.lock().map_err(|e| lock_error(&lock_path, e))?;
-        Ok(file)
+    /// Lock `wallet_dir` for this process, waiting for as long as another process holds it (#5).
+    ///
+    /// Creates the folder if needed. Fails where the system can't lock files, because then other
+    /// processes couldn't be kept out.
+    pub fn lock_wallet_dir(wallet_dir: impl AsRef<Path>) -> WalletResult<WalletDirLock> {
+        WalletDirLock::acquire(wallet_dir.as_ref(), true, true)
     }
 
-    /// Like [`WalletStore::lock_wallet_dir`], but fails with [`WalletError::WalletInUse`] instead of
-    /// waiting. Returns `None` where files can't be locked, such as on Android when built with a
-    /// Rust version before 1.98.
-    pub fn try_lock_wallet_dir(wallet_dir: impl AsRef<Path>) -> WalletResult<Option<File>> {
-        let dir = wallet_dir.as_ref();
-        let (file, lock_path) = Self::open_lock_file(dir)?;
-        match file.try_lock() {
-            Ok(()) => Ok(Some(file)),
-            Err(TryLockError::WouldBlock) => {
-                Err(WalletError::WalletInUse(dir.display().to_string()))
-            }
-            Err(TryLockError::Error(e)) if e.kind() == ErrorKind::Unsupported => Ok(None),
-            Err(TryLockError::Error(e)) => Err(lock_error(&lock_path, e)),
-        }
-    }
-
-    fn open_lock_file(dir: &Path) -> WalletResult<(File, PathBuf)> {
-        fs::create_dir_all(dir).map_err(|e| WalletError::Storage(e.to_string()))?;
-        let lock_path = dir.join("wallet.lock");
-        let file = OpenOptions::new()
-            .create(true)
-            .read(true)
-            .write(true)
-            .truncate(false)
-            .open(&lock_path)
-            .map_err(|e| {
-                WalletError::Storage(format!(
-                    "failed to open wallet lock file {}: {e}",
-                    lock_path.display()
-                ))
-            })?;
-        Ok((file, lock_path))
+    /// Like [`WalletStore::lock_wallet_dir`], but fails with [`WalletError::WalletInUse`] instead
+    /// of waiting, and never fails just because the system can't lock files: the lock then keeps
+    /// out only other users in this process (see [`WalletDirLock::locks_other_processes`]).
+    ///
+    /// With `create` false, a missing folder is an error rather than created.
+    pub fn try_lock_wallet_dir(
+        wallet_dir: impl AsRef<Path>,
+        create: bool,
+    ) -> WalletResult<WalletDirLock> {
+        WalletDirLock::acquire(wallet_dir.as_ref(), create, false)
     }
 
     pub fn save(&self, data: &WalletData) -> WalletResult<()> {
@@ -986,17 +1149,70 @@ mod tests {
     #[test]
     fn try_lock_fails_only_while_the_wallet_dir_is_locked() {
         let dir = tempfile::tempdir().unwrap();
-        let held = WalletStore::try_lock_wallet_dir(dir.path()).unwrap();
-        assert!(held.is_some());
+        let held = WalletStore::try_lock_wallet_dir(dir.path(), true).unwrap();
+        assert!(held.locks_other_processes());
         assert!(matches!(
-            WalletStore::try_lock_wallet_dir(dir.path()),
+            WalletStore::try_lock_wallet_dir(dir.path(), true),
+            Err(WalletError::WalletInUse(_))
+        ));
+        // Another spelling of the same folder is the same wallet.
+        let other_spelling = dir.path().join(".").join("x").join("..");
+        fs::create_dir(dir.path().join("x")).unwrap();
+        assert!(matches!(
+            WalletStore::try_lock_wallet_dir(&other_spelling, true),
             Err(WalletError::WalletInUse(_))
         ));
         drop(held);
         // The same lock as the `scruple-cash` command takes.
         let held = WalletStore::lock_wallet_dir(dir.path()).unwrap();
-        assert!(WalletStore::try_lock_wallet_dir(dir.path()).is_err());
+        assert!(WalletStore::try_lock_wallet_dir(dir.path(), true).is_err());
         drop(held);
-        assert!(WalletStore::try_lock_wallet_dir(dir.path()).is_ok());
+        assert!(WalletStore::try_lock_wallet_dir(dir.path(), true).is_ok());
+    }
+
+    #[test]
+    fn a_failed_lock_or_unused_wallet_leaves_nothing_behind() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("wallet");
+
+        // Without `create`, a missing folder is an error and stays missing.
+        let err = WalletStore::try_lock_wallet_dir(&dir, false).unwrap_err();
+        assert!(err.to_string().contains("no wallet at"), "{err}");
+        assert!(!dir.exists());
+
+        // A lock taken for a wallet that was never saved removes what it created.
+        WalletStore::try_lock_wallet_dir(&dir, true)
+            .unwrap()
+            .discard_if_unused();
+        assert!(!dir.exists());
+
+        // Once a wallet is saved, discarding the lock keeps the folder and the wallet.
+        let lock = WalletStore::try_lock_wallet_dir(&dir, true).unwrap();
+        fs::write(dir.join(WALLET_STATE_FILE), b"{}").unwrap();
+        lock.discard_if_unused();
+        assert!(dir.join(WALLET_STATE_FILE).exists());
+        assert!(WalletStore::try_lock_wallet_dir(&dir, false).is_ok());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_lock_file_is_private_and_never_a_symlink() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("wallet");
+        let lock = WalletStore::try_lock_wallet_dir(&dir, true).unwrap();
+        let mode = |p: &Path| fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&dir), 0o700);
+        assert_eq!(mode(&dir.join(WALLET_LOCK_FILE)), 0o600);
+        drop(lock);
+
+        // A symlink where the lock file goes is refused, and its target is never created.
+        fs::remove_file(dir.join(WALLET_LOCK_FILE)).unwrap();
+        let target = root.path().join("elsewhere");
+        std::os::unix::fs::symlink(&target, dir.join(WALLET_LOCK_FILE)).unwrap();
+        let err = WalletStore::try_lock_wallet_dir(&dir, false).unwrap_err();
+        assert!(err.to_string().contains("symlink"), "{err}");
+        assert!(!target.exists());
+        assert!(WalletStore::lock_wallet_dir(&dir).is_err());
     }
 }

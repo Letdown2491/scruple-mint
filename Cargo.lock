@@ -1497,6 +1497,7 @@ dependencies = [
  "clap",
  "fips204",
  "hex",
+ "libc",
  "rand 0.8.8",
  "reqwest",
  "scruple-cash-core",

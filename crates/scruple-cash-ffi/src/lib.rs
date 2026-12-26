@@ -164,12 +164,40 @@ mod tests {
         assert!(matches!(imported, Err(FfiWalletError::WalletInUse { .. })));
         assert!(matches!(restored, Err(FfiWalletError::WalletInUse { .. })));
 
-        // One that closes a moment later is waited for.
+        // Creating a wallet over one that is open fails the same way.
+        let created_again = create_wallet(wallet_dir.clone(), FfiNetwork::Devnet, None, None).await;
+        assert!(matches!(
+            created_again,
+            Err(FfiWalletError::WalletInUse { .. })
+        ));
+
+        // A closed copy stays locked while a running call still holds it, and opening waits.
+        let running_call = std::sync::Arc::clone(&first.wallet);
+        drop(first);
         let (second, ()) = tokio::join!(open(), async {
             tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-            drop(first);
+            drop(running_call);
         });
         let second = second.expect("open after close");
         assert_eq!(second.network(), FfiNetwork::Devnet);
+        drop(second);
+
+        // A restore that fails at the network keeps the wallet it saved, and releases the lock.
+        let words = generate_mnemonic().expect("mnemonic");
+        let restore_dir = dir.path().join("restored").to_string_lossy().to_string();
+        let failed = restore_wallet(
+            restore_dir.clone(),
+            FfiNetwork::Devnet,
+            words,
+            None,
+            vec!["http://127.0.0.1:9".into()],
+            None,
+        )
+        .await;
+        assert!(failed.is_err());
+        let reopened = open_wallet(restore_dir, FfiNetwork::Devnet, None)
+            .await
+            .expect("open after failed restore");
+        assert_eq!(reopened.network(), FfiNetwork::Devnet);
     }
 }

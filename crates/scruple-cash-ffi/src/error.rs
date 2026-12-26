@@ -14,9 +14,6 @@ pub enum FfiWalletError {
     #[error("storage error: {detail}")]
     Storage { detail: String },
 
-    #[error("wallet is already open: {wallet_dir}")]
-    WalletInUse { wallet_dir: String },
-
     #[error("wallet encryption/decryption failed: {detail}")]
     Crypto { detail: String },
 
@@ -69,6 +66,10 @@ pub enum FfiWalletError {
 
     #[error("timeout: {detail}")]
     Timeout { detail: String },
+
+    // Last, so the error codes Kotlin already knows keep their values.
+    #[error("wallet is already open: {wallet_dir}")]
+    WalletInUse { wallet_dir: String },
 }
 
 impl From<WalletError> for FfiWalletError {

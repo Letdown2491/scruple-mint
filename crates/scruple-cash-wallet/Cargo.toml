@@ -24,6 +24,9 @@ thiserror.workspace = true
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync"] }
 zeroize.workspace = true
 
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [dev-dependencies]
 scruple-mint-api.workspace = true
 scruple-mint-fed.workspace = true
