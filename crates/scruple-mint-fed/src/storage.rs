@@ -673,6 +673,34 @@ impl std::fmt::Debug for FedStorage {
     }
 }
 
+/// A read-only look at an existing on-disk database, for checking it from outside the engine.
+///
+/// Unlike [`FedStorage::open`] it never creates the file or its tables. While it is held, redb's
+/// file lock keeps any daemon from opening the same database.
+pub struct FedStorageProbe {
+    db: Database,
+}
+
+impl FedStorageProbe {
+    /// Open the existing database at `path`. Fails if it is missing or another process has it open.
+    pub fn open(path: impl AsRef<Path>) -> FedResult<Self> {
+        Ok(Self {
+            db: Database::open(path).db_err()?,
+        })
+    }
+
+    /// The state an engine wrote when it first started on this database, or `None` if none has.
+    pub fn federation_state(&self) -> FedResult<Option<StoredFederationState>> {
+        let rtx = self.db.begin_read().db_err()?;
+        let tbl = match rtx.open_table(FED_META_TABLE) {
+            Ok(tbl) => tbl,
+            Err(redb::TableError::TableDoesNotExist(_)) => return Ok(None),
+            Err(e) => return Err(FedError::Storage(e.to_string())),
+        };
+        FedStorage::get_json_from_table(&tbl, META_KEY_STATE, "fed state")
+    }
+}
+
 impl FedStorage {
     /// Open or create a persistent on-disk `redb` database at `path`.
     pub fn open(path: impl AsRef<Path>) -> FedResult<Self> {

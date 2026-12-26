@@ -15,7 +15,7 @@ use tokio::sync::watch;
 
 use common::{
     build_test_melt_request, build_test_swap_request, fund_address_on_rpc, make_db_paths,
-    mark_federation_used, spawn_mock_router, test_claim_keypair, TestHttpClient,
+    spawn_mock_router, test_claim_keypair, TestHttpClient,
 };
 use scruple_cash_core::{
     compute_commitment, compute_htlc_sha256_digest, compute_mint_quote_attestation_digest_for,
@@ -31,16 +31,16 @@ use scruple_cash_core::{
 use scruple_mint_api::{
     assemble_federation_dir, build_peer_router, build_peer_router_with_rate_limit, build_router,
     combine_governance_bundles_dir, combine_refill_offline, export_distributed_cold_refill_dir,
-    finalize_and_broadcast_refill, init_guardian_dir, inspect_refill_input, load_federation_auto,
-    peer_auth_header_digest, peer_body_hash, serve_listener, sign_governance_action_dir,
-    sign_refill_offline, submit_governance_bundle_dir, ApiConfig, ApiState,
-    AssembleFederationParams, BucketPolicy, CommitRequest, DistributedBftDriver,
+    finalize_and_broadcast_refill, init_federation_dir, init_guardian_dir, inspect_refill_input,
+    load_federation_auto, peer_auth_header_digest, peer_body_hash, serve_listener,
+    sign_governance_action_dir, sign_refill_offline, submit_governance_bundle_dir, ApiConfig,
+    ApiState, AssembleFederationParams, BucketPolicy, CommitRequest, DistributedBftDriver,
     DistributedDepositReport, DistributedMeltReport, FinalizeCommitQcRequest, ForwardActionRequest,
-    InitGuardianParams, IpRateLimiter, MeltSigRequest, PolicyOverrides, RateLimitConfig,
-    RefillCheck, RefillOutputRole, TxObsRequest, ViewChangeResponse, DEFAULT_CLOCK_MAX_LAG_SECS,
-    DEFAULT_COLD_SIGN_MAX_SCAN_INDEX, DEFAULT_MAX_REFILL_FEE_GRAINS, FEDERATION_CONFIG_FILE,
-    HEADER_BFT_GUARDIAN_ID, HEADER_BFT_NONCE, HEADER_BFT_SIG, HEADER_BFT_TIMESTAMP,
-    LOCAL_GUARDIAN_KEY_FILE, PEER_REPLAY_WINDOW_SECS,
+    InitFederationParams, InitGuardianParams, IpRateLimiter, MeltSigRequest, PolicyOverrides,
+    RateLimitConfig, RefillCheck, RefillOutputRole, TxObsRequest, ViewChangeResponse,
+    DEFAULT_CLOCK_MAX_LAG_SECS, DEFAULT_COLD_SIGN_MAX_SCAN_INDEX, DEFAULT_MAX_REFILL_FEE_GRAINS,
+    FEDERATION_CONFIG_FILE, HEADER_BFT_GUARDIAN_ID, HEADER_BFT_NONCE, HEADER_BFT_SIG,
+    HEADER_BFT_TIMESTAMP, LOCAL_GUARDIAN_KEY_FILE, PEER_REPLAY_WINDOW_SECS,
 };
 use scruple_mint_fed::{
     build_single_guardian_setup, generate_local_guardian_keys_from_seeds, BftAction,
@@ -410,10 +410,8 @@ async fn fund_mint_and_submit_melt(
     (melt_q, mresp)
 }
 
-#[test]
-fn distributed_force_keeps_its_own_database_and_refuses_to_orphan_a_used_one() {
-    let root = tempfile::tempdir().unwrap();
-    let guardian_params = |gid: u8, force: bool| InitGuardianParams {
+fn force_test_guardian(gid: u8, force: bool) -> InitGuardianParams {
+    InitGuardianParams {
         network: Network::Testnet,
         guardian_id: gid,
         name: format!("guardian-{gid}"),
@@ -422,8 +420,11 @@ fn distributed_force_keeps_its_own_database_and_refuses_to_orphan_a_used_one() {
         cold_hd_count: 16,
         hot_hd_count: 16,
         force,
-    };
-    let assemble_params = |confs: Option<u64>, force: bool| AssembleFederationParams {
+    }
+}
+
+fn force_test_assembly(confs: Option<u64>, force: bool) -> AssembleFederationParams {
+    AssembleFederationParams {
         network: Network::Testnet,
         threshold: 3,
         hot_pool_cap_grains: 50_000_000_000,
@@ -431,21 +432,55 @@ fn distributed_force_keeps_its_own_database_and_refuses_to_orphan_a_used_one() {
         hot_daily_rate_limit_grains: 25_000_000_000,
         standard_confirmations: confs,
         max_total_deposits_grains: None,
+        enable_sha256_htlc: true,
         force,
-    };
+    }
+}
+
+#[test]
+fn distributed_force_replaces_only_a_federation_that_never_started() {
+    let root = tempfile::tempdir().unwrap();
     let mut bundle_paths = Vec::new();
     for gid in 1u8..=4 {
         let pub_out = root.path().join(format!("g{gid}.pub.json"));
         init_guardian_dir(
             &root.path().join(format!("g{gid}")),
             &pub_out,
-            guardian_params(gid, false),
+            force_test_guardian(gid, false),
         )
         .unwrap();
         bundle_paths.push(pub_out);
     }
+
+    // `init-guardian --force` before assembly keeps the old key and the old public bundle.
+    let g2 = root.path().join("g2");
+    let old_key = std::fs::read(g2.join(LOCAL_GUARDIAN_KEY_FILE)).unwrap();
+    let old_bundle = std::fs::read(&bundle_paths[1]).unwrap();
+    let out = init_guardian_dir(&g2, &bundle_paths[1], force_test_guardian(2, true)).unwrap();
+    let replaced = out.replaced_files_dir.expect("old files moved aside");
+    assert_eq!(
+        std::fs::read(replaced.join(LOCAL_GUARDIAN_KEY_FILE)).unwrap(),
+        old_key
+    );
+    assert_eq!(
+        std::fs::read(replaced.join("public-out-g2.pub.json")).unwrap(),
+        old_bundle
+    );
+    assert_ne!(std::fs::read(&bundle_paths[1]).unwrap(), old_bundle);
+
+    // Re-assembling before the federation starts replaces both its config and its database.
     let g1 = root.path().join("g1");
-    let first = assemble_federation_dir(&g1, &bundle_paths, assemble_params(None, false)).unwrap();
+    let first =
+        assemble_federation_dir(&g1, &bundle_paths, force_test_assembly(None, false)).unwrap();
+    let second =
+        assemble_federation_dir(&g1, &bundle_paths, force_test_assembly(Some(12), true)).unwrap();
+    assert_eq!(second.federation_id, first.federation_id);
+    let replaced = second.replaced_files_dir.expect("old files moved aside");
+    assert!(replaced.join(FEDERATION_CONFIG_FILE).exists());
+    assert!(replaced.join("federation.redb").exists());
+
+    // Once it has started, neither re-assembly nor a new guardian key may replace it, even with
+    // the same guardians, and the database stays exactly as it was.
     drop(
         load_federation_auto(
             &g1,
@@ -455,42 +490,59 @@ fn distributed_force_keeps_its_own_database_and_refuses_to_orphan_a_used_one() {
         )
         .unwrap(),
     );
-    mark_federation_used(&g1);
-
-    // Re-assembling the same federation with a new policy keeps its database and state.
-    let second =
-        assemble_federation_dir(&g1, &bundle_paths, assemble_params(Some(12), true)).unwrap();
-    assert_eq!(second.federation_id, first.federation_id);
-    let replaced = second
-        .replaced_files_dir
-        .expect("old federation.json moved aside");
-    assert!(replaced.join(FEDERATION_CONFIG_FILE).exists());
-    assert!(!replaced.join("federation.redb").exists());
-    let loaded = load_federation_auto(
-        &g1,
-        MockScrupleL1Rpc::new(Network::Testnet),
-        Some(Network::Testnet),
-        None,
-    )
-    .unwrap();
-    assert_eq!(
-        loaded
-            .engine
-            .solvency_snapshot()
-            .unwrap()
-            .total_minted_grains,
-        1_000
-    );
-    drop(loaded);
-
-    // A new guardian key would orphan the funds of the federation assembled here.
+    let db_before = std::fs::read(g1.join("federation.redb")).unwrap();
     let key_before = std::fs::read(g1.join(LOCAL_GUARDIAN_KEY_FILE)).unwrap();
-    let err = init_guardian_dir(&g1, &bundle_paths[0], guardian_params(1, true)).unwrap_err();
+    let err = assemble_federation_dir(&g1, &bundle_paths, force_test_assembly(Some(24), true))
+        .unwrap_err();
     assert!(err.to_string().contains("refusing --force"), "{err}");
+    let err = init_guardian_dir(&g1, &bundle_paths[0], force_test_guardian(1, true)).unwrap_err();
+    assert!(err.to_string().contains("refusing --force"), "{err}");
+    assert_eq!(
+        std::fs::read(g1.join("federation.redb")).unwrap(),
+        db_before
+    );
     assert_eq!(
         std::fs::read(g1.join(LOCAL_GUARDIAN_KEY_FILE)).unwrap(),
         key_before
     );
+}
+
+#[test]
+fn init_guardian_without_force_refuses_a_single_host_dir() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("mint");
+    init_federation_dir(
+        &dir,
+        InitFederationParams {
+            network: Network::Testnet,
+            mode: scruple_cash_core::CustodyMode::SingleNodeDev,
+            threshold: 1,
+            guardians_total: 1,
+            base_url: "http://127.0.0.1:3338".into(),
+            hot_pool_cap_grains: 50_000_000_000,
+            hot_hourly_rate_limit_grains: 5_000_000_000,
+            hot_daily_rate_limit_grains: 25_000_000_000,
+            standard_confirmations: None,
+            max_total_deposits_grains: None,
+            cold_pool_size: 8,
+            enable_sha256_htlc: true,
+            force: false,
+        },
+    )
+    .unwrap();
+    let cfg_before = std::fs::read(dir.join(FEDERATION_CONFIG_FILE)).unwrap();
+    let err = init_guardian_dir(
+        &dir,
+        &root.path().join("g1.pub.json"),
+        force_test_guardian(1, false),
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("refusing to overwrite"), "{err}");
+    assert_eq!(
+        std::fs::read(dir.join(FEDERATION_CONFIG_FILE)).unwrap(),
+        cfg_before
+    );
+    assert!(!dir.join(LOCAL_GUARDIAN_KEY_FILE).exists());
 }
 
 #[test]

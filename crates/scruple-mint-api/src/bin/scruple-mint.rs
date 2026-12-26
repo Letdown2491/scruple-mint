@@ -161,7 +161,9 @@ enum Commands {
         /// federation.json (fresh federations default to enabling 0x03).
         #[arg(long, default_value_t = false)]
         disable_sha256_htlc: bool,
-        /// Explicitly allow overwriting an existing federation.json / guardian_keys.json.
+        /// Replace an existing federation in the data directory with a new one.
+        /// Old files move to a replaced-<unix time>/ folder in the data directory, and a
+        /// federation that has been started is never replaced.
         #[arg(long, default_value_t = false)]
         force: bool,
     },
@@ -189,7 +191,9 @@ enum Commands {
         /// Number of pre-derived Hot Payout Pool pubkey slots to generate.
         #[arg(long, default_value_t = DEFAULT_HOT_HD_COUNT)]
         hot_hd_count: u32,
-        /// Explicitly allow overwriting an existing local_guardian_key.json or --public-out file.
+        /// Replace an existing guardian key, federation or --public-out file.
+        /// Old files move to a replaced-<unix time>/ folder in the data directory, and a
+        /// federation that has been started is never replaced.
         #[arg(long, default_value_t = false)]
         force: bool,
     },
@@ -209,7 +213,9 @@ enum Commands {
         /// federation.json (fresh federations default to enabling 0x03).
         #[arg(long, default_value_t = false)]
         disable_sha256_htlc: bool,
-        /// Explicitly allow overwriting an existing federation.json.
+        /// Replace an existing federation.json and database with a fresh assembly.
+        /// Old files move to a replaced-<unix time>/ folder in the data directory, and a
+        /// federation that has been started is never replaced.
         #[arg(long, default_value_t = false)]
         force: bool,
     },

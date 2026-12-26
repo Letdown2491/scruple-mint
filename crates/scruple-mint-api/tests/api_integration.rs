@@ -10,8 +10,8 @@ use tokio::net::TcpListener;
 use tokio::sync::watch;
 
 use common::{
-    build_test_melt_request, build_test_swap_request, fund_address_on_rpc, mark_federation_used,
-    sign_test_mint_request, test_claim_keypair, TestHttpClient,
+    build_test_melt_request, build_test_swap_request, fund_address_on_rpc, sign_test_mint_request,
+    test_claim_keypair, TestHttpClient,
 };
 use scruple_cash_core::{
     compute_commitment, compute_melt_bind_digest, compute_note_id, compute_nullifier,
@@ -609,8 +609,21 @@ async fn background_l1_sync_advances_consensus_clock_monotonically() {
     bg.join().await;
 }
 
+fn count_replaced_dirs(dir: &std::path::Path) -> usize {
+    std::fs::read_dir(dir)
+        .unwrap()
+        .filter(|e| {
+            e.as_ref()
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .starts_with("replaced-")
+        })
+        .count()
+}
+
 #[test]
-fn init_federation_force_moves_old_files_aside_and_refuses_when_in_use() {
+fn init_federation_force_replaces_only_a_federation_that_never_started() {
     let dir = tempfile::tempdir().unwrap();
     let mut params = default_init_params(
         Network::Devnet,
@@ -627,15 +640,12 @@ fn init_federation_force_moves_old_files_aside_and_refuses_when_in_use() {
             Some(Network::Devnet),
             None,
         )
-        .unwrap()
     };
     let first = init_federation_dir(dir.path(), params.clone()).unwrap();
     assert!(first.replaced_files_dir.is_none());
-    // Start it once so `federation.redb` holds its state, as `serve` would.
-    drop(load(dir.path()));
     let old_keys = std::fs::read(dir.path().join("guardian_keys.json")).unwrap();
 
-    // An unused federation can be replaced, and its files are kept rather than overwritten.
+    // Before it has started, `--force` replaces it and keeps the old files.
     params.force = true;
     let second = init_federation_dir(dir.path(), params.clone()).unwrap();
     assert_ne!(second.federation_id, first.federation_id);
@@ -650,23 +660,59 @@ fn init_federation_force_moves_old_files_aside_and_refuses_when_in_use() {
     );
     assert!(replaced.join("federation.json").exists());
     assert!(replaced.join("federation.redb").exists());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&replaced).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o700);
+    }
 
-    // The new federation gets a fresh database, so it loads instead of tripping over the old one.
-    let engine = load(dir.path());
+    // Starting it, as `serve` would, writes its state. While it runs, `--force` says to stop it.
+    let engine = load(dir.path()).unwrap();
     assert_eq!(hex::encode(engine.federation_id()), second.federation_id);
+    let err = init_federation_dir(dir.path(), params.clone()).unwrap_err();
+    assert!(
+        err.to_string().contains("stop `scruple-mint serve`"),
+        "{err}"
+    );
     drop(engine);
 
-    // Once the federation has minted, `--force` refuses and leaves every file where it was.
-    mark_federation_used(dir.path());
+    // Once it has started, `--force` refuses and changes nothing, the database included.
+    let db_before = std::fs::read(dir.path().join("federation.redb")).unwrap();
     let keys_before = std::fs::read(dir.path().join("guardian_keys.json")).unwrap();
     let err = init_federation_dir(dir.path(), params).unwrap_err();
     assert!(err.to_string().contains("refusing --force"), "{err}");
     assert_eq!(
+        std::fs::read(dir.path().join("federation.redb")).unwrap(),
+        db_before
+    );
+    assert_eq!(
         std::fs::read(dir.path().join("guardian_keys.json")).unwrap(),
         keys_before
     );
-    let engine = load(dir.path());
+    assert_eq!(count_replaced_dirs(dir.path()), 1);
+    let engine = load(dir.path()).unwrap();
     assert_eq!(hex::encode(engine.federation_id()), second.federation_id);
+}
+
+#[test]
+fn init_federation_without_force_refuses_a_distributed_guardian_dir() {
+    let dir = tempfile::tempdir().unwrap();
+    let key_path = dir.path().join("local_guardian_key.json");
+    std::fs::write(&key_path, b"guardian key").unwrap();
+    let params = default_init_params(
+        Network::Devnet,
+        CustodyMode::SingleNodeDev,
+        1,
+        1,
+        "http://127.0.0.1:3338",
+        8,
+    );
+    let err = init_federation_dir(dir.path(), params).unwrap_err();
+    assert!(err.to_string().contains("refusing to overwrite"), "{err}");
+    assert_eq!(std::fs::read(&key_path).unwrap(), b"guardian key");
+    assert!(!dir.path().join("federation.json").exists());
+    assert_eq!(count_replaced_dirs(dir.path()), 0);
 }
 
 #[test]

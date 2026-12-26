@@ -19,7 +19,7 @@ use scruple_cash_core::{
 };
 use scruple_mint_fed::{
     build_single_guardian_setup, generate_local_guardian_keys, transpose_pubkey_batches, FedError,
-    FedResult, FedStorage, FederationConfig, FederationEngine, GuardianBftKeypair,
+    FedResult, FedStorage, FedStorageProbe, FederationConfig, FederationEngine, GuardianBftKeypair,
     GuardianPublicBundle, GuardianQuorum, HotSignerPolicy, LocalGuardianSecretFile,
     ScrupleCashZkVerifier, ScrupleL1Rpc, VaultKeyManager, COLD_VAULT_ACCOUNT, HOT_POOL_ACCOUNT,
 };
@@ -28,6 +28,14 @@ pub const FEDERATION_CONFIG_FILE: &str = "federation.json";
 pub const GUARDIAN_KEYS_FILE: &str = "guardian_keys.json";
 pub const LOCAL_GUARDIAN_KEY_FILE: &str = "local_guardian_key.json";
 pub const STATE_DB_FILE: &str = "federation.redb";
+
+/// Every file a data directory can hold, in single-host or distributed mode.
+const FEDERATION_FILES: [&str; 4] = [
+    FEDERATION_CONFIG_FILE,
+    GUARDIAN_KEYS_FILE,
+    LOCAL_GUARDIAN_KEY_FILE,
+    STATE_DB_FILE,
+];
 
 /// Parameters for initializing a fresh federation data directory.
 #[derive(Debug, Clone)]
@@ -415,81 +423,154 @@ fn write_file_atomic(path: &Path, bytes: &[u8], secret: bool) -> FedResult<()> {
     Ok(())
 }
 
-/// Before `--force` replaces a federation in `data_dir`, check that its `federation.redb` can go.
-///
-/// Returns whether the database must be moved aside. It stays only when it already belongs to
-/// `keep_federation_id`, which is how `assemble-federation --force` changes policy without losing
-/// state. A database for any other federation is refused if that federation ever handed out a
-/// deposit address, recorded a vault UTXO or melt batch, or minted anything: its keys may still
-/// guard funds, and replacing them would leave those funds with no keys on disk.
-fn check_federation_replaceable(
+/// Refuse to touch any of `names` in `data_dir`, or `extra`, unless `force` is set.
+fn refuse_existing_without_force(
     data_dir: &Path,
-    keep_federation_id: Option<Hash32>,
-) -> FedResult<bool> {
+    names: &[&str],
+    extra: Option<&Path>,
+    force: bool,
+) -> FedResult<()> {
+    if force {
+        return Ok(());
+    }
+    let mut found: Vec<PathBuf> = names
+        .iter()
+        .map(|n| data_dir.join(n))
+        .filter(|p| p.exists())
+        .collect();
+    found.extend(extra.filter(|p| p.exists()).map(Path::to_path_buf));
+    if found.is_empty() {
+        return Ok(());
+    }
+    let list: Vec<String> = found.iter().map(|p| p.display().to_string()).collect();
+    Err(FedError::Conflict(format!(
+        "refusing to overwrite existing federation files ({}); pass --force to move them aside \
+         and start again",
+        list.join(", ")
+    )))
+}
+
+/// Check that the database in `data_dir`, if there is one, may be replaced, and keep it locked.
+///
+/// A database that an engine has ever started on is refused: from then on its keys may guard
+/// deposits and its guardian may have voted, and nothing short of a migration can safely retire
+/// it. Holding the returned probe keeps any daemon from opening the database until the new files
+/// are in place.
+fn lock_replaceable_db(data_dir: &Path) -> FedResult<Option<FedStorageProbe>> {
     let db_path = data_dir.join(STATE_DB_FILE);
     if !db_path.exists() {
-        return Ok(false);
+        return Ok(None);
     }
-    let storage = FedStorage::open(&db_path).map_err(|e| {
+    let probe = FedStorageProbe::open(&db_path).map_err(|e| {
         FedError::Conflict(format!(
             "cannot open {} to check it before replacing it (stop `scruple-mint serve` first): {e}",
             db_path.display()
         ))
     })?;
-    let state = storage.load_fed_state()?;
-    if let (Some(state), Some(keep)) = (&state, keep_federation_id) {
-        if state.federation_id == keep {
-            return Ok(false);
-        }
-    }
-    let minted = state.as_ref().is_some_and(|s| s.total_minted_grains > 0);
-    if minted
-        || !storage.list_all_deposits()?.is_empty()
-        || !storage.list_vault_utxos()?.is_empty()
-        || !storage.list_melt_batches()?.is_empty()
-    {
-        let fed_id = state
-            .map(|s| hex::encode(s.federation_id))
-            .unwrap_or_else(|| "unknown".into());
+    if let Some(state) = probe.federation_state()? {
         return Err(FedError::Conflict(format!(
-            "refusing --force: federation {fed_id} in {} has handed out deposit addresses or holds \
-             funds, and replacing its keys would orphan them. Migrate to a new federation instead, \
+            "refusing --force: federation {} in {} has already been started, so its keys may \
+             guard funds and its guardians may have voted. Migrate to a new federation instead, \
              or move its files out of the directory yourself if you are sure nothing is at stake",
+            hex::encode(state.federation_id),
             data_dir.display()
         )));
     }
-    Ok(true)
+    Ok(Some(probe))
 }
 
-/// Move whichever of `names` exist in `data_dir` into a new `replaced-<unix time>/` folder inside
-/// it (mode `0700`), so `--force` never destroys keys. Returns the folder, or `None` if none of
-/// the files existed.
-fn move_aside(data_dir: &Path, names: &[&str]) -> FedResult<Option<PathBuf>> {
-    let existing: Vec<&str> = names
+/// New files written beside their final paths, so nothing is moved aside until every one of
+/// them is safely on disk. Any not yet committed are removed when this is dropped.
+#[derive(Default)]
+struct StagedFiles {
+    files: Vec<(PathBuf, PathBuf)>,
+}
+
+impl StagedFiles {
+    fn add(&mut self, path: &Path, bytes: &[u8], secret: bool) -> FedResult<()> {
+        let mut name = path.file_name().unwrap_or_default().to_os_string();
+        name.push(".new");
+        let staged = path.with_file_name(name);
+        write_file_atomic(&staged, bytes, secret)?;
+        self.files.push((staged, path.to_path_buf()));
+        Ok(())
+    }
+
+    fn commit(mut self) -> FedResult<()> {
+        for (staged, path) in std::mem::take(&mut self.files) {
+            fs::rename(&staged, &path).map_err(|e| {
+                FedError::Storage(format!("moving {} into place: {e}", path.display()))
+            })?;
+            #[cfg(unix)]
+            if let Some(parent) = path.parent() {
+                if let Ok(dir) = File::open(parent) {
+                    let _ = dir.sync_all();
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Drop for StagedFiles {
+    fn drop(&mut self) {
+        for (staged, _) in &self.files {
+            let _ = fs::remove_file(staged);
+        }
+    }
+}
+
+/// Move whichever of `names` exist in `data_dir`, and `extra` if it exists, into a new
+/// `replaced-<unix time>/` folder inside `data_dir` (mode `0700`), so `--force` never destroys
+/// keys. Returns the folder, or `None` if there was nothing to move.
+fn move_aside(data_dir: &Path, names: &[&str], extra: Option<&Path>) -> FedResult<Option<PathBuf>> {
+    let mut moves: Vec<(PathBuf, String)> = names
         .iter()
-        .copied()
-        .filter(|n| data_dir.join(n).exists())
+        .map(|n| (data_dir.join(n), (*n).to_string()))
+        .filter(|(p, _)| p.exists())
         .collect();
-    if existing.is_empty() {
+    if let Some(extra) = extra.filter(|p| p.exists()) {
+        let name = extra.file_name().unwrap_or_default().to_string_lossy();
+        moves.push((extra.to_path_buf(), format!("public-out-{name}")));
+    }
+    if moves.is_empty() {
         return Ok(None);
     }
+
     let stamp = unix_now();
-    let mut dest = data_dir.join(format!("replaced-{stamp}"));
-    let mut n = 1;
-    while dest.exists() {
-        dest = data_dir.join(format!("replaced-{stamp}-{n}"));
-        n += 1;
-    }
-    fs::create_dir(&dest).map_err(|e| FedError::Storage(e.to_string()))?;
+    let mut builder = fs::DirBuilder::new();
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&dest, fs::Permissions::from_mode(0o700))
-            .map_err(|e| FedError::Storage(e.to_string()))?;
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
     }
-    for name in existing {
-        fs::rename(data_dir.join(name), dest.join(name))
-            .map_err(|e| FedError::Storage(format!("moving {name} aside: {e}")))?;
+    let mut attempt = 0u32;
+    let dest = loop {
+        let dest = if attempt == 0 {
+            data_dir.join(format!("replaced-{stamp}"))
+        } else {
+            data_dir.join(format!("replaced-{stamp}-{attempt}"))
+        };
+        match builder.create(&dest) {
+            Ok(()) => break dest,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => attempt += 1,
+            Err(e) => {
+                return Err(FedError::Storage(format!(
+                    "creating {}: {e}",
+                    dest.display()
+                )))
+            }
+        }
+    };
+
+    for (from, name) in moves {
+        let to = dest.join(&name);
+        if fs::rename(&from, &to).is_err() {
+            // `--public-out` may sit on another filesystem, where rename cannot reach.
+            fs::copy(&from, &to)
+                .and_then(|_| fs::remove_file(&from))
+                .map_err(|e| FedError::Storage(format!("moving {} aside: {e}", from.display())))?;
+        }
     }
     #[cfg(unix)]
     for dir in [&dest, &data_dir.to_path_buf()] {
@@ -508,17 +589,11 @@ pub fn init_federation_dir(
     params: InitFederationParams,
 ) -> FedResult<InitFederationOutput> {
     validate_federation_quorum(params.mode, params.threshold, params.guardians_total)?;
-    // M4: Refuse to clobber existing federation keys/config unless `--force` is explicitly set.
-    let cfg_path = data_dir.join(FEDERATION_CONFIG_FILE);
-    let keys_path = data_dir.join(GUARDIAN_KEYS_FILE);
-    if !params.force && (cfg_path.exists() || keys_path.exists()) {
-        return Err(FedError::Conflict(format!(
-            "refusing to overwrite existing federation files in {} (pass --force to re-initialize)",
-            data_dir.display()
-        )));
-    }
-    // New keys always make a new federation, so the old database can never be reused.
-    check_federation_replaceable(data_dir, None)?;
+    // M4: Refuse to clobber existing federation keys/config unless `--force` is explicitly set,
+    // and even then never replace a federation that has started. Checked again under the lock
+    // below; this first check only saves generating keys that would be refused.
+    refuse_existing_without_force(data_dir, &FEDERATION_FILES, None, params.force)?;
+    drop(lock_replaceable_db(data_dir)?);
     fs::create_dir_all(data_dir).map_err(|e| FedError::Storage(e.to_string()))?;
 
     let mut descriptors = Vec::with_capacity(params.guardians_total as usize);
@@ -630,16 +705,17 @@ pub fn init_federation_dir(
         serde_json::to_vec_pretty(&keys_file).map_err(|e| FedError::Storage(e.to_string()))?,
     );
 
-    let replaced_files_dir = move_aside(
-        data_dir,
-        &[FEDERATION_CONFIG_FILE, GUARDIAN_KEYS_FILE, STATE_DB_FILE],
-    )?;
-    write_file_atomic(&data_dir.join(FEDERATION_CONFIG_FILE), &cfg_json, false)?;
-    write_file_atomic(
+    let mut staged = StagedFiles::default();
+    staged.add(&data_dir.join(FEDERATION_CONFIG_FILE), &cfg_json, false)?;
+    staged.add(
         &data_dir.join(GUARDIAN_KEYS_FILE),
         keys_json.as_slice(),
         true,
     )?;
+    let db_lock = lock_replaceable_db(data_dir)?;
+    let replaced_files_dir = move_aside(data_dir, &FEDERATION_FILES, None)?;
+    staged.commit()?;
+    drop(db_lock);
 
     // Initialize the `redb` database eagerly so `status` / `serve` can open it immediately.
     let _storage = FedStorage::open(data_dir.join(STATE_DB_FILE))?;
@@ -671,15 +747,10 @@ pub fn init_guardian_dir(
     params: InitGuardianParams,
 ) -> FedResult<InitGuardianOutput> {
     let key_path = data_dir.join(LOCAL_GUARDIAN_KEY_FILE);
-    if !params.force && (key_path.exists() || public_out.exists()) {
-        return Err(FedError::Conflict(format!(
-            "refusing to overwrite existing guardian key/bundle ({} or {}); pass --force to re-initialize",
-            key_path.display(),
-            public_out.display()
-        )));
-    }
-    // A new key invalidates any federation already assembled in this directory.
-    check_federation_replaceable(data_dir, None)?;
+    // A new key invalidates any federation already in this directory, in either mode, so every
+    // file is checked, and a federation that has started is never replaced.
+    refuse_existing_without_force(data_dir, &FEDERATION_FILES, Some(public_out), params.force)?;
+    drop(lock_replaceable_db(data_dir)?);
     fs::create_dir_all(data_dir).map_err(|e| FedError::Storage(e.to_string()))?;
 
     let (cold_seed, secret_file, bundle) = generate_local_guardian_keys(
@@ -697,16 +768,15 @@ pub fn init_guardian_dir(
     let bundle_json =
         serde_json::to_vec_pretty(&bundle).map_err(|e| FedError::Storage(e.to_string()))?;
 
-    let replaced_files_dir = move_aside(
-        data_dir,
-        &[
-            LOCAL_GUARDIAN_KEY_FILE,
-            FEDERATION_CONFIG_FILE,
-            STATE_DB_FILE,
-        ],
-    )?;
-    write_file_atomic(&key_path, secret_json.as_slice(), true)?;
-    write_file_atomic(public_out, &bundle_json, false)?;
+    // Both new files are on disk before anything moves, so a bad `--public-out` path fails
+    // without losing the old key or the new cold seed.
+    let mut staged = StagedFiles::default();
+    staged.add(&key_path, secret_json.as_slice(), true)?;
+    staged.add(public_out, &bundle_json, false)?;
+    let db_lock = lock_replaceable_db(data_dir)?;
+    let replaced_files_dir = move_aside(data_dir, &FEDERATION_FILES, Some(public_out))?;
+    staged.commit()?;
+    drop(db_lock);
 
     Ok(InitGuardianOutput {
         guardian_id: bundle.guardian_id,
@@ -734,12 +804,12 @@ pub fn assemble_federation_dir(
     params: AssembleFederationParams,
 ) -> FedResult<AssembleFederationOutput> {
     let cfg_path = data_dir.join(FEDERATION_CONFIG_FILE);
-    if !params.force && cfg_path.exists() {
-        return Err(FedError::Conflict(format!(
-            "refusing to overwrite existing {} (pass --force to re-assemble)",
-            cfg_path.display()
-        )));
-    }
+    // The local guardian key is this command's input, so it is the one file that stays. Even
+    // re-assembling the same guardians gets a fresh database: replaying an old log under a new
+    // policy can fail, so a federation that has started is refused like any other.
+    const REPLACED: [&str; 3] = [FEDERATION_CONFIG_FILE, GUARDIAN_KEYS_FILE, STATE_DB_FILE];
+    refuse_existing_without_force(data_dir, &REPLACED, None, params.force)?;
+    drop(lock_replaceable_db(data_dir)?);
     let key_path = data_dir.join(LOCAL_GUARDIAN_KEY_FILE);
     let local_secret: LocalGuardianSecretFile = read_secret_json_file(
         &key_path,
@@ -848,14 +918,12 @@ pub fn assemble_federation_dir(
 
     let cfg_json =
         serde_json::to_vec_pretty(&file_cfg).map_err(|e| FedError::Storage(e.to_string()))?;
-    // Re-assembling the same federation (a policy change) keeps its database; a different
-    // federation_id cannot use it.
-    let mut replaced = vec![FEDERATION_CONFIG_FILE];
-    if check_federation_replaceable(data_dir, Some(fed_id))? {
-        replaced.push(STATE_DB_FILE);
-    }
-    let replaced_files_dir = move_aside(data_dir, &replaced)?;
-    write_file_atomic(&cfg_path, &cfg_json, false)?;
+    let mut staged = StagedFiles::default();
+    staged.add(&cfg_path, &cfg_json, false)?;
+    let db_lock = lock_replaceable_db(data_dir)?;
+    let replaced_files_dir = move_aside(data_dir, &REPLACED, None)?;
+    staged.commit()?;
+    drop(db_lock);
 
     // Eagerly initialize local `redb` database.
     let _storage = FedStorage::open(data_dir.join(STATE_DB_FILE))?;

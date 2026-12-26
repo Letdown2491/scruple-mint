@@ -120,7 +120,7 @@ Once every operator has all `N` public bundle files (`guardian-public-1.json` ..
 
 All `N` operators **MUST confirm out-of-band** (video call / signed chat) that `federation_id`, `policy_fingerprint`, `cold_vault_address`, and `hot_pool_address` match **bit-for-bit** across every server! (`policy_fingerprint` is also printed in `scruple-mint status` and on `scruple-mint serve` startup.)
 
-*(Note: Both `init-guardian` and `assemble-federation` refuse to overwrite existing key/config files unless `--force` is explicitly passed. Even then, `--force` never deletes anything: it moves the files it replaces into a `replaced-<unix time>/` folder inside the data directory and prints that folder as `replaced_files_dir`. Re-running `assemble-federation --force` with the same guardians, to change a policy setting, keeps `federation.redb`. `--force` refuses to replace a federation that has handed out a deposit address or holds funds, because its keys would be lost; move to a new federation with `enter-migrating` instead.)*
+*(Note: `init-federation`, `init-guardian` and `assemble-federation` refuse to touch a data directory that already holds federation files unless `--force` is passed. Even then, `--force` never deletes anything: it moves the old files, and `init-guardian`'s old `--public-out` file, into a `replaced-<unix time>/` folder inside the data directory and prints that folder as `replaced_files_dir`. Once a federation has been started, `--force` refuses to replace it, even to re-assemble the same guardians with a new policy, because its keys may guard funds and replaying its log under a different policy can fail. Change policy through `gov` instead, or move to a new federation with `enter-migrating`.)*
 
 ---
 
