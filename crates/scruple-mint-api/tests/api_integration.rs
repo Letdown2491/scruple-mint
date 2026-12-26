@@ -10,8 +10,8 @@ use tokio::net::TcpListener;
 use tokio::sync::watch;
 
 use common::{
-    build_test_melt_request, build_test_swap_request, fund_address_on_rpc, sign_test_mint_request,
-    test_claim_keypair, TestHttpClient,
+    build_test_melt_request, build_test_swap_request, fund_address_on_rpc, mark_federation_used,
+    sign_test_mint_request, test_claim_keypair, TestHttpClient,
 };
 use scruple_cash_core::{
     compute_commitment, compute_melt_bind_digest, compute_note_id, compute_nullifier,
@@ -606,6 +606,66 @@ async fn background_l1_sync_advances_consensus_clock_monotonically() {
 
     let _ = bg_tx.send(true);
     bg.join().await;
+}
+
+#[test]
+fn init_federation_force_moves_old_files_aside_and_refuses_when_in_use() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut params = default_init_params(
+        Network::Devnet,
+        CustodyMode::SingleNodeDev,
+        1,
+        1,
+        "http://127.0.0.1:3338",
+        8,
+    );
+    let load = |dir: &std::path::Path| {
+        load_federation_engine(
+            dir,
+            MockScrupleL1Rpc::new(Network::Devnet),
+            Some(Network::Devnet),
+            None,
+        )
+        .unwrap()
+    };
+    let first = init_federation_dir(dir.path(), params.clone()).unwrap();
+    assert!(first.replaced_files_dir.is_none());
+    // Start it once so `federation.redb` holds its state, as `serve` would.
+    drop(load(dir.path()));
+    let old_keys = std::fs::read(dir.path().join("guardian_keys.json")).unwrap();
+
+    // An unused federation can be replaced, and its files are kept rather than overwritten.
+    params.force = true;
+    let second = init_federation_dir(dir.path(), params.clone()).unwrap();
+    assert_ne!(second.federation_id, first.federation_id);
+    let replaced = second
+        .replaced_files_dir
+        .clone()
+        .expect("old files moved aside");
+    assert!(replaced.starts_with(dir.path()));
+    assert_eq!(
+        std::fs::read(replaced.join("guardian_keys.json")).unwrap(),
+        old_keys
+    );
+    assert!(replaced.join("federation.json").exists());
+    assert!(replaced.join("federation.redb").exists());
+
+    // The new federation gets a fresh database, so it loads instead of tripping over the old one.
+    let engine = load(dir.path());
+    assert_eq!(hex::encode(engine.federation_id()), second.federation_id);
+    drop(engine);
+
+    // Once the federation has minted, `--force` refuses and leaves every file where it was.
+    mark_federation_used(dir.path());
+    let keys_before = std::fs::read(dir.path().join("guardian_keys.json")).unwrap();
+    let err = init_federation_dir(dir.path(), params).unwrap_err();
+    assert!(err.to_string().contains("refusing --force"), "{err}");
+    assert_eq!(
+        std::fs::read(dir.path().join("guardian_keys.json")).unwrap(),
+        keys_before
+    );
+    let engine = load(dir.path());
+    assert_eq!(hex::encode(engine.federation_id()), second.federation_id);
 }
 
 #[test]

@@ -277,3 +277,13 @@ pub fn make_db_paths(dir: &Path, prefix: &str, count: usize) -> Vec<PathBuf> {
         .map(|i| dir.join(format!("{prefix}g{i}.redb")))
         .collect()
 }
+
+/// Record some minted eCash in the federation database in `data_dir`, as if it had been in use.
+pub fn mark_federation_used(data_dir: &Path) {
+    let storage = scruple_mint_fed::FedStorage::open(data_dir.join("federation.redb")).unwrap();
+    let mut state = storage.load_fed_state().unwrap().expect("federation state");
+    state.total_minted_grains = 1_000;
+    let wtx = storage.begin_write().unwrap();
+    scruple_mint_fed::FedStorage::write_fed_state(&wtx, &state).unwrap();
+    wtx.commit().unwrap();
+}

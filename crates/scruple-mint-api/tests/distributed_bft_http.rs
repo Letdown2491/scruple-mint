@@ -15,7 +15,7 @@ use tokio::sync::watch;
 
 use common::{
     build_test_melt_request, build_test_swap_request, fund_address_on_rpc, make_db_paths,
-    spawn_mock_router, test_claim_keypair, TestHttpClient,
+    mark_federation_used, spawn_mock_router, test_claim_keypair, TestHttpClient,
 };
 use scruple_cash_core::{
     compute_commitment, compute_mint_quote_attestation_digest_for, compute_note_id,
@@ -405,6 +405,89 @@ async fn fund_mint_and_submit_melt(
         .post_json(&format!("{}/v1/melt/xsl", nodes[0].public_url), &melt_req)
         .await;
     (melt_q, mresp)
+}
+
+#[test]
+fn distributed_force_keeps_its_own_database_and_refuses_to_orphan_a_used_one() {
+    let root = tempfile::tempdir().unwrap();
+    let guardian_params = |gid: u8, force: bool| InitGuardianParams {
+        network: Network::Testnet,
+        guardian_id: gid,
+        name: format!("guardian-{gid}"),
+        api_url: format!("https://g{gid}.example.com"),
+        peer_url: format!("http://10.10.0.{gid}:4338"),
+        cold_hd_count: 16,
+        hot_hd_count: 16,
+        force,
+    };
+    let assemble_params = |confs: Option<u64>, force: bool| AssembleFederationParams {
+        network: Network::Testnet,
+        threshold: 3,
+        hot_pool_cap_grains: 50_000_000_000,
+        hot_hourly_rate_limit_grains: 5_000_000_000,
+        hot_daily_rate_limit_grains: 25_000_000_000,
+        standard_confirmations: confs,
+        max_total_deposits_grains: None,
+        force,
+    };
+    let mut bundle_paths = Vec::new();
+    for gid in 1u8..=4 {
+        let pub_out = root.path().join(format!("g{gid}.pub.json"));
+        init_guardian_dir(
+            &root.path().join(format!("g{gid}")),
+            &pub_out,
+            guardian_params(gid, false),
+        )
+        .unwrap();
+        bundle_paths.push(pub_out);
+    }
+    let g1 = root.path().join("g1");
+    let first = assemble_federation_dir(&g1, &bundle_paths, assemble_params(None, false)).unwrap();
+    drop(
+        load_federation_auto(
+            &g1,
+            MockScrupleL1Rpc::new(Network::Testnet),
+            Some(Network::Testnet),
+            None,
+        )
+        .unwrap(),
+    );
+    mark_federation_used(&g1);
+
+    // Re-assembling the same federation with a new policy keeps its database and state.
+    let second =
+        assemble_federation_dir(&g1, &bundle_paths, assemble_params(Some(12), true)).unwrap();
+    assert_eq!(second.federation_id, first.federation_id);
+    let replaced = second
+        .replaced_files_dir
+        .expect("old federation.json moved aside");
+    assert!(replaced.join(FEDERATION_CONFIG_FILE).exists());
+    assert!(!replaced.join("federation.redb").exists());
+    let loaded = load_federation_auto(
+        &g1,
+        MockScrupleL1Rpc::new(Network::Testnet),
+        Some(Network::Testnet),
+        None,
+    )
+    .unwrap();
+    assert_eq!(
+        loaded
+            .engine
+            .solvency_snapshot()
+            .unwrap()
+            .total_minted_grains,
+        1_000
+    );
+    drop(loaded);
+
+    // A new guardian key would orphan the funds of the federation assembled here.
+    let key_before = std::fs::read(g1.join(LOCAL_GUARDIAN_KEY_FILE)).unwrap();
+    let err = init_guardian_dir(&g1, &bundle_paths[0], guardian_params(1, true)).unwrap_err();
+    assert!(err.to_string().contains("refusing --force"), "{err}");
+    assert_eq!(
+        std::fs::read(g1.join(LOCAL_GUARDIAN_KEY_FILE)).unwrap(),
+        key_before
+    );
 }
 
 #[test]

@@ -129,6 +129,9 @@ pub struct InitFederationOutput {
     /// Air-gapped Cold Reserve master seeds (hex, 64 bytes each) printed ONCE on init so operators
     /// can back them up offline; never stored in `guardian_keys.json`.
     pub cold_master_seeds_once_hex: Vec<String>,
+    /// Where `--force` moved the files it replaced, if there were any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replaced_files_dir: Option<PathBuf>,
 }
 
 /// Parameters for `scruple-mint init-guardian` (v0.2 distributed single-key ceremony).
@@ -159,6 +162,9 @@ pub struct InitGuardianOutput {
     pub public_bundle_path: PathBuf,
     /// Offline air-gapped Cold SQIsign master seed (64 bytes hex), printed ONCE and NEVER written to disk.
     pub cold_master_seed_once_hex: String,
+    /// Where `--force` moved the files it replaced, if there were any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replaced_files_dir: Option<PathBuf>,
 }
 
 /// Parameters for `scruple-mint assemble-federation` (v0.2 distributed single-key ceremony).
@@ -189,6 +195,9 @@ pub struct AssembleFederationOutput {
     pub hot_pool_address: String,
     pub data_dir: PathBuf,
     pub peer_urls: BTreeMap<u8, String>,
+    /// Where `--force` moved the files it replaced, if there were any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replaced_files_dir: Option<PathBuf>,
 }
 
 /// Loaded federation engine plus auto-detected v0.2 distributed mode metadata.
@@ -388,6 +397,91 @@ fn write_file_atomic(path: &Path, bytes: &[u8], secret: bool) -> FedResult<()> {
     Ok(())
 }
 
+/// Before `--force` replaces a federation in `data_dir`, check that its `federation.redb` can go.
+///
+/// Returns whether the database must be moved aside. It stays only when it already belongs to
+/// `keep_federation_id`, which is how `assemble-federation --force` changes policy without losing
+/// state. A database for any other federation is refused if that federation ever handed out a
+/// deposit address, recorded a vault UTXO or melt batch, or minted anything: its keys may still
+/// guard funds, and replacing them would leave those funds with no keys on disk.
+fn check_federation_replaceable(
+    data_dir: &Path,
+    keep_federation_id: Option<Hash32>,
+) -> FedResult<bool> {
+    let db_path = data_dir.join(STATE_DB_FILE);
+    if !db_path.exists() {
+        return Ok(false);
+    }
+    let storage = FedStorage::open(&db_path).map_err(|e| {
+        FedError::Conflict(format!(
+            "cannot open {} to check it before replacing it (stop `scruple-mint serve` first): {e}",
+            db_path.display()
+        ))
+    })?;
+    let state = storage.load_fed_state()?;
+    if let (Some(state), Some(keep)) = (&state, keep_federation_id) {
+        if state.federation_id == keep {
+            return Ok(false);
+        }
+    }
+    let minted = state.as_ref().is_some_and(|s| s.total_minted_grains > 0);
+    if minted
+        || !storage.list_all_deposits()?.is_empty()
+        || !storage.list_vault_utxos()?.is_empty()
+        || !storage.list_melt_batches()?.is_empty()
+    {
+        let fed_id = state
+            .map(|s| hex::encode(s.federation_id))
+            .unwrap_or_else(|| "unknown".into());
+        return Err(FedError::Conflict(format!(
+            "refusing --force: federation {fed_id} in {} has handed out deposit addresses or holds \
+             funds, and replacing its keys would orphan them. Migrate to a new federation instead, \
+             or move its files out of the directory yourself if you are sure nothing is at stake",
+            data_dir.display()
+        )));
+    }
+    Ok(true)
+}
+
+/// Move whichever of `names` exist in `data_dir` into a new `replaced-<unix time>/` folder inside
+/// it (mode `0700`), so `--force` never destroys keys. Returns the folder, or `None` if none of
+/// the files existed.
+fn move_aside(data_dir: &Path, names: &[&str]) -> FedResult<Option<PathBuf>> {
+    let existing: Vec<&str> = names
+        .iter()
+        .copied()
+        .filter(|n| data_dir.join(n).exists())
+        .collect();
+    if existing.is_empty() {
+        return Ok(None);
+    }
+    let stamp = unix_now();
+    let mut dest = data_dir.join(format!("replaced-{stamp}"));
+    let mut n = 1;
+    while dest.exists() {
+        dest = data_dir.join(format!("replaced-{stamp}-{n}"));
+        n += 1;
+    }
+    fs::create_dir(&dest).map_err(|e| FedError::Storage(e.to_string()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&dest, fs::Permissions::from_mode(0o700))
+            .map_err(|e| FedError::Storage(e.to_string()))?;
+    }
+    for name in existing {
+        fs::rename(data_dir.join(name), dest.join(name))
+            .map_err(|e| FedError::Storage(format!("moving {name} aside: {e}")))?;
+    }
+    #[cfg(unix)]
+    for dir in [&dest, &data_dir.to_path_buf()] {
+        if let Ok(fd) = File::open(dir) {
+            let _ = fd.sync_all();
+        }
+    }
+    Ok(Some(dest))
+}
+
 /// Initialize a new federation directory with ML-DSA-65 BFT keypairs, pre-derived Cold Reserve
 /// SQIsign pubkey batches, online Hot Pool seeds, `federation.json`, `guardian_keys.json`, and
 /// the initial `federation.redb` database.
@@ -405,6 +499,8 @@ pub fn init_federation_dir(
             data_dir.display()
         )));
     }
+    // New keys always make a new federation, so the old database can never be reused.
+    check_federation_replaceable(data_dir, None)?;
     fs::create_dir_all(data_dir).map_err(|e| FedError::Storage(e.to_string()))?;
 
     let mut descriptors = Vec::with_capacity(params.guardians_total as usize);
@@ -515,6 +611,10 @@ pub fn init_federation_dir(
         serde_json::to_vec_pretty(&keys_file).map_err(|e| FedError::Storage(e.to_string()))?,
     );
 
+    let replaced_files_dir = move_aside(
+        data_dir,
+        &[FEDERATION_CONFIG_FILE, GUARDIAN_KEYS_FILE, STATE_DB_FILE],
+    )?;
     write_file_atomic(&data_dir.join(FEDERATION_CONFIG_FILE), &cfg_json, false)?;
     write_file_atomic(
         &data_dir.join(GUARDIAN_KEYS_FILE),
@@ -538,6 +638,7 @@ pub fn init_federation_dir(
         hot_pool_address: hot_addr,
         data_dir: data_dir.to_path_buf(),
         cold_master_seeds_once_hex,
+        replaced_files_dir,
     })
 }
 
@@ -558,6 +659,8 @@ pub fn init_guardian_dir(
             public_out.display()
         )));
     }
+    // A new key invalidates any federation already assembled in this directory.
+    check_federation_replaceable(data_dir, None)?;
     fs::create_dir_all(data_dir).map_err(|e| FedError::Storage(e.to_string()))?;
 
     let (cold_seed, secret_file, bundle) = generate_local_guardian_keys(
@@ -575,6 +678,14 @@ pub fn init_guardian_dir(
     let bundle_json =
         serde_json::to_vec_pretty(&bundle).map_err(|e| FedError::Storage(e.to_string()))?;
 
+    let replaced_files_dir = move_aside(
+        data_dir,
+        &[
+            LOCAL_GUARDIAN_KEY_FILE,
+            FEDERATION_CONFIG_FILE,
+            STATE_DB_FILE,
+        ],
+    )?;
     write_file_atomic(&key_path, secret_json.as_slice(), true)?;
     write_file_atomic(public_out, &bundle_json, false)?;
 
@@ -590,6 +701,7 @@ pub fn init_guardian_dir(
         local_key_path: key_path,
         public_bundle_path: public_out.to_path_buf(),
         cold_master_seed_once_hex: hex::encode(cold_seed.as_ref()),
+        replaced_files_dir,
     })
 }
 
@@ -716,6 +828,13 @@ pub fn assemble_federation_dir(
 
     let cfg_json =
         serde_json::to_vec_pretty(&file_cfg).map_err(|e| FedError::Storage(e.to_string()))?;
+    // Re-assembling the same federation (a policy change) keeps its database; a different
+    // federation_id cannot use it.
+    let mut replaced = vec![FEDERATION_CONFIG_FILE];
+    if check_federation_replaceable(data_dir, Some(fed_id))? {
+        replaced.push(STATE_DB_FILE);
+    }
+    let replaced_files_dir = move_aside(data_dir, &replaced)?;
     write_file_atomic(&cfg_path, &cfg_json, false)?;
 
     // Eagerly initialize local `redb` database.
@@ -732,6 +851,7 @@ pub fn assemble_federation_dir(
         hot_pool_address: hot_addr,
         data_dir: data_dir.to_path_buf(),
         peer_urls,
+        replaced_files_dir,
     })
 }
 
