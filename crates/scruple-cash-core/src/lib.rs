@@ -13,6 +13,7 @@ pub mod params;
 pub mod protocol;
 pub mod serde_hex;
 pub mod sqisign;
+pub mod subseed;
 pub mod token;
 
 pub use address::{
@@ -35,8 +36,8 @@ pub use crypto::{
     DOMAIN_FEDERATION, DOMAIN_HINT, DOMAIN_HTLC, DOMAIN_HTLC_SHA256, DOMAIN_MERKLE_LEAF,
     DOMAIN_MERKLE_NODE, DOMAIN_MINT_CLAIM, DOMAIN_MINT_CLAIM_HD, DOMAIN_MINT_QUOTE,
     DOMAIN_MINT_QUOTE_V2, DOMAIN_NOTE_ID, DOMAIN_NULLIFIER, DOMAIN_P2PK, DOMAIN_SECRET,
-    DOMAIN_SEND_SECRET, DOMAIN_SPEND, DOMAIN_TOKEN, HASH_LEN, MLDSA65_BFT_CONTEXT,
-    REFUND_HINT_SENTINEL,
+    DOMAIN_SEND_SECRET, DOMAIN_SPEND, DOMAIN_SUBSEED, DOMAIN_SUBSEED_TOKEN, DOMAIN_TOKEN, HASH_LEN,
+    MLDSA65_BFT_CONTEXT, REFUND_HINT_SENTINEL,
 };
 pub use error::{CoreError, CoreResult};
 pub use hd::{
@@ -79,6 +80,10 @@ pub use sqisign::{
     check_signature_hints_fast, derive_child_seed, derive_multisig_child_seed,
     derive_multisig_keypair, derive_multisig_pubkey, generate_keypair, generate_keypair_from_seed,
     sign_message, validate_public_key_curve, verify_signature, PK_LEN, SIG_LEN,
+};
+pub use subseed::{
+    decode_sub_seed_token, derive_sub_seed, encode_sub_seed_token, SubSeedV1, SUBSEED_LEN,
+    SUBSEED_TOKEN_LEN, SUBSEED_TOKEN_PREFIX, SUBSEED_TOKEN_VERSION_V1,
 };
 pub use token::{
     compute_token_checksum, CompactNote, TokenV1, MAX_LOCK_DESC_LEN, MAX_MEMO_LEN, MAX_TOKEN_NOTES,
