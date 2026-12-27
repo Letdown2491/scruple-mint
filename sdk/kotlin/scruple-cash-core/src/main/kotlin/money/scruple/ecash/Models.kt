@@ -164,8 +164,13 @@ data class FederationInfo(
     val meltTimeoutSecs: Long,
     val epochId: Long,
     val epochTimestamp: Long,
+    /** Lock tags the federation accepts: `0x01` P2PK, `0x02` BLAKE3 HTLC, `0x03` SHA-256 HTLC. */
+    val supportedLockTags: List<Int> = listOf(1, 2),
 ) {
     val quorumLabel: String get() = "$threshold-of-$guardiansTotal"
+
+    /** Whether notes can be locked to a Lightning payment hash with [ScrupleWallet.createHtlcSha256Note]. */
+    val supportsSha256Htlc: Boolean get() = 3 in supportedLockTags
 }
 
 data class FederationSummary(
@@ -397,6 +402,14 @@ sealed class TokenLockInfo {
         val locktime: Long,
         val refundPubkeyHex: String,
     ) : TokenLockInfo()
+
+    /** An HTLC locked to a Lightning payment hash, `SHA256(preimage)`. */
+    data class HtlcSha256(
+        val paymentHashHex: String,
+        val receiverPubkeyHex: String,
+        val locktime: Long,
+        val refundPubkeyHex: String,
+    ) : TokenLockInfo()
 }
 
 data class TokenNoteInfo(
@@ -419,7 +432,7 @@ data class TokenInfo(
     val notes: List<TokenNoteInfo>,
 ) {
     val isBearerOnly: Boolean get() = notes.all { it.lock is TokenLockInfo.Bearer }
-    val hasHtlc: Boolean get() = notes.any { it.lock is TokenLockInfo.Htlc }
+    val hasHtlc: Boolean get() = notes.any { it.lock is TokenLockInfo.Htlc || it.lock is TokenLockInfo.HtlcSha256 }
     val hasP2pk: Boolean get() = notes.any { it.lock is TokenLockInfo.P2pk }
 }
 
@@ -521,6 +534,8 @@ internal fun FfiFederationInfo.toDomain() = FederationInfo(
     meltTimeoutSecs = meltTimeoutSecs.toLong(),
     epochId = epochId.toLong(),
     epochTimestamp = epochTimestamp.toLong(),
+    // Mints from before lock tag 0x03 send no list; they accept 0x01 and 0x02, as in Rust.
+    supportedLockTags = supportedLockTags.map { it.toInt() and 0xFF }.ifEmpty { listOf(1, 2) },
 )
 
 internal fun FfiFederationSummary.toDomain() = FederationSummary(
@@ -722,6 +737,12 @@ internal fun FfiTokenLockInfo.toDomain(): TokenLockInfo = when (this) {
     )
     is FfiTokenLockInfo.Htlc -> TokenLockInfo.Htlc(
         htlcDigestHex = htlcDigestHex,
+        receiverPubkeyHex = receiverPkHex,
+        locktime = locktime.toLong(),
+        refundPubkeyHex = refundPkHex,
+    )
+    is FfiTokenLockInfo.HtlcSha256 -> TokenLockInfo.HtlcSha256(
+        paymentHashHex = htlcDigestHex,
         receiverPubkeyHex = receiverPkHex,
         locktime = locktime.toLong(),
         refundPubkeyHex = refundPkHex,

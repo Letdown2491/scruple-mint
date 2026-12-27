@@ -819,6 +819,10 @@ internal interface UniffiForeignFutureCompleteVoid : com.sun.jna.Callback {
 
 
 
+
+
+
+
 // For large crates we prevent `MethodTooLargeException` (see #2340)
 // N.B. the name of the extension is very misleading, since it is 
 // rather `InterfaceTooLargeException`, caused by too many methods 
@@ -839,6 +843,8 @@ internal interface IntegrityCheckingUniffiLib : Library {
 fun uniffi_scruple_cash_ffi_checksum_func_compute_context_secret_hex(
 ): Short
 fun uniffi_scruple_cash_ffi_checksum_func_compute_htlc_digest_hex(
+): Short
+fun uniffi_scruple_cash_ffi_checksum_func_compute_htlc_sha256_digest_hex(
 ): Short
 fun uniffi_scruple_cash_ffi_checksum_func_create_wallet(
 ): Short
@@ -879,6 +885,8 @@ fun uniffi_scruple_cash_ffi_checksum_method_ffiwallet_htlc_claim(
 fun uniffi_scruple_cash_ffi_checksum_method_ffiwallet_htlc_create_invoice(
 ): Short
 fun uniffi_scruple_cash_ffi_checksum_method_ffiwallet_htlc_create_note(
+): Short
+fun uniffi_scruple_cash_ffi_checksum_method_ffiwallet_htlc_create_sha256_note(
 ): Short
 fun uniffi_scruple_cash_ffi_checksum_method_ffiwallet_htlc_refund(
 ): Short
@@ -1001,6 +1009,8 @@ fun uniffi_scruple_cash_ffi_fn_method_ffiwallet_htlc_create_invoice(`ptr`: Point
 ): Long
 fun uniffi_scruple_cash_ffi_fn_method_ffiwallet_htlc_create_note(`ptr`: Pointer,`federationId`: RustBuffer.ByValue,`amountGrains`: Long,`htlcDigestHex`: RustBuffer.ByValue,`receiverPkHex`: RustBuffer.ByValue,`locktimeOffsetSecs`: Long,`memo`: RustBuffer.ByValue,
 ): Long
+fun uniffi_scruple_cash_ffi_fn_method_ffiwallet_htlc_create_sha256_note(`ptr`: Pointer,`federationId`: RustBuffer.ByValue,`amountGrains`: Long,`paymentHashHex`: RustBuffer.ByValue,`receiverPkHex`: RustBuffer.ByValue,`locktimeOffsetSecs`: Long,`memo`: RustBuffer.ByValue,
+): Long
 fun uniffi_scruple_cash_ffi_fn_method_ffiwallet_htlc_refund(`ptr`: Pointer,`token`: RustBuffer.ByValue,
 ): Long
 fun uniffi_scruple_cash_ffi_fn_method_ffiwallet_join_federation(`ptr`: Pointer,`bootstrapUrls`: RustBuffer.ByValue,`softBalanceCapGrains`: RustBuffer.ByValue,
@@ -1058,6 +1068,8 @@ fun uniffi_scruple_cash_ffi_fn_func_blake3_hash_hex(`data`: RustBuffer.ByValue,u
 fun uniffi_scruple_cash_ffi_fn_func_compute_context_secret_hex(`contextHashHex`: RustBuffer.ByValue,`noteIndex`: Int,`saltHex`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
 ): RustBuffer.ByValue
 fun uniffi_scruple_cash_ffi_fn_func_compute_htlc_digest_hex(`preimageHex`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+): RustBuffer.ByValue
+fun uniffi_scruple_cash_ffi_fn_func_compute_htlc_sha256_digest_hex(`preimageHex`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
 ): RustBuffer.ByValue
 fun uniffi_scruple_cash_ffi_fn_func_create_wallet(`walletDir`: RustBuffer.ByValue,`network`: RustBuffer.ByValue,`passphrase`: RustBuffer.ByValue,`defaultSoftCapGrains`: RustBuffer.ByValue,
 ): Long
@@ -1218,6 +1230,9 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if (lib.uniffi_scruple_cash_ffi_checksum_func_compute_htlc_digest_hex() != 32809.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
+    if (lib.uniffi_scruple_cash_ffi_checksum_func_compute_htlc_sha256_digest_hex() != 18928.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if (lib.uniffi_scruple_cash_ffi_checksum_func_create_wallet() != 46081.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
@@ -1269,7 +1284,7 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if (lib.uniffi_scruple_cash_ffi_checksum_method_ffiwallet_execute_pending_melt() != 51702.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_scruple_cash_ffi_checksum_method_ffiwallet_htlc_claim() != 23952.toShort()) {
+    if (lib.uniffi_scruple_cash_ffi_checksum_method_ffiwallet_htlc_claim() != 17199.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_scruple_cash_ffi_checksum_method_ffiwallet_htlc_create_invoice() != 32793.toShort()) {
@@ -1278,7 +1293,10 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if (lib.uniffi_scruple_cash_ffi_checksum_method_ffiwallet_htlc_create_note() != 31307.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_scruple_cash_ffi_checksum_method_ffiwallet_htlc_refund() != 57761.toShort()) {
+    if (lib.uniffi_scruple_cash_ffi_checksum_method_ffiwallet_htlc_create_sha256_note() != 29170.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_scruple_cash_ffi_checksum_method_ffiwallet_htlc_refund() != 7695.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_scruple_cash_ffi_checksum_method_ffiwallet_join_federation() != 27834.toShort()) {
@@ -1861,7 +1879,8 @@ public interface FfiWalletInterface {
     suspend fun `executePendingMelt`(`quoteId`: kotlin.String): FfiMeltSubmission
     
     /**
-     * Claim an incoming HTLC `scashA...` note by supplying the 32-byte preimage hex.
+     * Claim an incoming HTLC (BLAKE3 `0x02` or SHA-256 `0x03`) `scashA...` note by supplying the
+     * 32-byte preimage hex.
      */
     suspend fun `htlcClaim`(`token`: kotlin.String, `preimageHex`: kotlin.String): FfiReceiveResult
     
@@ -1877,7 +1896,14 @@ public interface FfiWalletInterface {
     suspend fun `htlcCreateNote`(`federationId`: kotlin.String, `amountGrains`: kotlin.ULong, `htlcDigestHex`: kotlin.String, `receiverPkHex`: kotlin.String, `locktimeOffsetSecs`: kotlin.ULong, `memo`: kotlin.String): FfiHtlcNoteResult
     
     /**
-     * Reclaim an expired HTLC or P2PK `scashA...` note after consensus `epoch_timestamp >= locktime`.
+     * Lock a Lightning-compatible SHA-256 HTLC note (tag `0x03`) on `federation_id` with
+     * `locktime_offset_secs > 0`. Refuses if the federation does not advertise tag `0x03`.
+     */
+    suspend fun `htlcCreateSha256Note`(`federationId`: kotlin.String, `amountGrains`: kotlin.ULong, `paymentHashHex`: kotlin.String, `receiverPkHex`: kotlin.String, `locktimeOffsetSecs`: kotlin.ULong, `memo`: kotlin.String): FfiHtlcNoteResult
+    
+    /**
+     * Reclaim an expired HTLC (`0x02` or `0x03`) or P2PK `scashA...` note after consensus
+     * `epoch_timestamp >= locktime`.
      */
     suspend fun `htlcRefund`(`token`: kotlin.String): FfiReceiveResult
     
@@ -2231,7 +2257,8 @@ open class FfiWallet: Disposable, AutoCloseable, FfiWalletInterface
 
     
     /**
-     * Claim an incoming HTLC `scashA...` note by supplying the 32-byte preimage hex.
+     * Claim an incoming HTLC (BLAKE3 `0x02` or SHA-256 `0x03`) `scashA...` note by supplying the
+     * 32-byte preimage hex.
      */
     @Throws(FfiWalletException::class)
     @Suppress("ASSIGNED_BUT_NEVER_ACCESSED_VARIABLE")
@@ -2304,7 +2331,33 @@ open class FfiWallet: Disposable, AutoCloseable, FfiWalletInterface
 
     
     /**
-     * Reclaim an expired HTLC or P2PK `scashA...` note after consensus `epoch_timestamp >= locktime`.
+     * Lock a Lightning-compatible SHA-256 HTLC note (tag `0x03`) on `federation_id` with
+     * `locktime_offset_secs > 0`. Refuses if the federation does not advertise tag `0x03`.
+     */
+    @Throws(FfiWalletException::class)
+    @Suppress("ASSIGNED_BUT_NEVER_ACCESSED_VARIABLE")
+    override suspend fun `htlcCreateSha256Note`(`federationId`: kotlin.String, `amountGrains`: kotlin.ULong, `paymentHashHex`: kotlin.String, `receiverPkHex`: kotlin.String, `locktimeOffsetSecs`: kotlin.ULong, `memo`: kotlin.String) : FfiHtlcNoteResult {
+        return uniffiRustCallAsync(
+        callWithPointer { thisPtr ->
+            UniffiLib.INSTANCE.uniffi_scruple_cash_ffi_fn_method_ffiwallet_htlc_create_sha256_note(
+                thisPtr,
+                FfiConverterString.lower(`federationId`),FfiConverterULong.lower(`amountGrains`),FfiConverterString.lower(`paymentHashHex`),FfiConverterString.lower(`receiverPkHex`),FfiConverterULong.lower(`locktimeOffsetSecs`),FfiConverterString.lower(`memo`),
+            )
+        },
+        { future, callback, continuation -> UniffiLib.INSTANCE.ffi_scruple_cash_ffi_rust_future_poll_rust_buffer(future, callback, continuation) },
+        { future, continuation -> UniffiLib.INSTANCE.ffi_scruple_cash_ffi_rust_future_complete_rust_buffer(future, continuation) },
+        { future -> UniffiLib.INSTANCE.ffi_scruple_cash_ffi_rust_future_free_rust_buffer(future) },
+        // lift function
+        { FfiConverterTypeFfiHtlcNoteResult.lift(it) },
+        // Error FFI converter
+        FfiWalletException.ErrorHandler,
+    )
+    }
+
+    
+    /**
+     * Reclaim an expired HTLC (`0x02` or `0x03`) or P2PK `scashA...` note after consensus
+     * `epoch_timestamp >= locktime`.
      */
     @Throws(FfiWalletException::class)
     @Suppress("ASSIGNED_BUT_NEVER_ACCESSED_VARIABLE")
@@ -3136,7 +3189,8 @@ data class FfiFederationInfo (
     val `meltBatchIntervalSecs`: kotlin.ULong, 
     val `meltTimeoutSecs`: kotlin.ULong, 
     val `epochId`: kotlin.ULong, 
-    val `epochTimestamp`: kotlin.ULong
+    val `epochTimestamp`: kotlin.ULong, 
+    val `supportedLockTags`: kotlin.ByteArray
 ) {
     
     companion object
@@ -3171,6 +3225,7 @@ public object FfiConverterTypeFfiFederationInfo: FfiConverterRustBuffer<FfiFeder
             FfiConverterULong.read(buf),
             FfiConverterULong.read(buf),
             FfiConverterULong.read(buf),
+            FfiConverterByteArray.read(buf),
         )
     }
 
@@ -3197,7 +3252,8 @@ public object FfiConverterTypeFfiFederationInfo: FfiConverterRustBuffer<FfiFeder
             FfiConverterULong.allocationSize(value.`meltBatchIntervalSecs`) +
             FfiConverterULong.allocationSize(value.`meltTimeoutSecs`) +
             FfiConverterULong.allocationSize(value.`epochId`) +
-            FfiConverterULong.allocationSize(value.`epochTimestamp`)
+            FfiConverterULong.allocationSize(value.`epochTimestamp`) +
+            FfiConverterByteArray.allocationSize(value.`supportedLockTags`)
     )
 
     override fun write(value: FfiFederationInfo, buf: ByteBuffer) {
@@ -3224,6 +3280,7 @@ public object FfiConverterTypeFfiFederationInfo: FfiConverterRustBuffer<FfiFeder
             FfiConverterULong.write(value.`meltTimeoutSecs`, buf)
             FfiConverterULong.write(value.`epochId`, buf)
             FfiConverterULong.write(value.`epochTimestamp`, buf)
+            FfiConverterByteArray.write(value.`supportedLockTags`, buf)
     }
 }
 
@@ -4801,6 +4858,14 @@ sealed class FfiTokenLockInfo {
         companion object
     }
     
+    data class HtlcSha256(
+        val `htlcDigestHex`: kotlin.String, 
+        val `receiverPkHex`: kotlin.String, 
+        val `locktime`: kotlin.ULong, 
+        val `refundPkHex`: kotlin.String) : FfiTokenLockInfo() {
+        companion object
+    }
+    
 
     
     companion object
@@ -4819,6 +4884,12 @@ public object FfiConverterTypeFfiTokenLockInfo : FfiConverterRustBuffer<FfiToken
                 FfiConverterString.read(buf),
                 )
             3 -> FfiTokenLockInfo.Htlc(
+                FfiConverterString.read(buf),
+                FfiConverterString.read(buf),
+                FfiConverterULong.read(buf),
+                FfiConverterString.read(buf),
+                )
+            4 -> FfiTokenLockInfo.HtlcSha256(
                 FfiConverterString.read(buf),
                 FfiConverterString.read(buf),
                 FfiConverterULong.read(buf),
@@ -4854,6 +4925,16 @@ public object FfiConverterTypeFfiTokenLockInfo : FfiConverterRustBuffer<FfiToken
                 + FfiConverterString.allocationSize(value.`refundPkHex`)
             )
         }
+        is FfiTokenLockInfo.HtlcSha256 -> {
+            // Add the size for the Int that specifies the variant plus the size needed for all fields
+            (
+                4UL
+                + FfiConverterString.allocationSize(value.`htlcDigestHex`)
+                + FfiConverterString.allocationSize(value.`receiverPkHex`)
+                + FfiConverterULong.allocationSize(value.`locktime`)
+                + FfiConverterString.allocationSize(value.`refundPkHex`)
+            )
+        }
     }
 
     override fun write(value: FfiTokenLockInfo, buf: ByteBuffer) {
@@ -4871,6 +4952,14 @@ public object FfiConverterTypeFfiTokenLockInfo : FfiConverterRustBuffer<FfiToken
             }
             is FfiTokenLockInfo.Htlc -> {
                 buf.putInt(3)
+                FfiConverterString.write(value.`htlcDigestHex`, buf)
+                FfiConverterString.write(value.`receiverPkHex`, buf)
+                FfiConverterULong.write(value.`locktime`, buf)
+                FfiConverterString.write(value.`refundPkHex`, buf)
+                Unit
+            }
+            is FfiTokenLockInfo.HtlcSha256 -> {
+                buf.putInt(4)
                 FfiConverterString.write(value.`htlcDigestHex`, buf)
                 FfiConverterString.write(value.`receiverPkHex`, buf)
                 FfiConverterULong.write(value.`locktime`, buf)
@@ -5929,6 +6018,20 @@ public object FfiConverterMapUIntUInt: FfiConverterRustBuffer<Map<kotlin.UInt, k
             return FfiConverterString.lift(
     uniffiRustCallWithError(FfiWalletException) { _status ->
     UniffiLib.INSTANCE.uniffi_scruple_cash_ffi_fn_func_compute_htlc_digest_hex(
+        FfiConverterString.lower(`preimageHex`),_status)
+}
+    )
+    }
+    
+
+        /**
+         * Compute the Lightning-compatible SHA-256 HTLC digest (`64-hex`) from a 32-byte preimage
+         * (`64-hex`): `SHA256(preimage_32)`.
+         */
+    @Throws(FfiWalletException::class) fun `computeHtlcSha256DigestHex`(`preimageHex`: kotlin.String): kotlin.String {
+            return FfiConverterString.lift(
+    uniffiRustCallWithError(FfiWalletException) { _status ->
+    UniffiLib.INSTANCE.uniffi_scruple_cash_ffi_fn_func_compute_htlc_sha256_digest_hex(
         FfiConverterString.lower(`preimageHex`),_status)
 }
     )

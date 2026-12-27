@@ -73,6 +73,13 @@ class ScrupleWallet private constructor(
         }
     }
 
+    /** `toULong()` turns a negative offset into a huge one, and with it a note that can't be refunded for ages. */
+    private fun requirePositiveLocktimeOffset(locktimeOffsetSecs: Long) {
+        if (locktimeOffsetSecs <= 0L) {
+            throw ScrupleError.InvalidArgument("locktimeOffsetSecs must be greater than 0, got $locktimeOffsetSecs")
+        }
+    }
+
     /** Retrieve the 24-word BIP-39 recovery mnemonic for secure offline backup. */
     suspend fun mnemonic(): String = ffi.mnemonic()
 
@@ -496,11 +503,38 @@ class ScrupleWallet private constructor(
         memo: String = "",
         federationId: String? = null,
     ): HtlcNoteReceipt = mapFfiErrors {
+        requirePositiveLocktimeOffset(locktimeOffsetSecs)
         val fedId = resolveFederationId(federationId)
         val receipt = ffi.htlcCreateNote(
             fedId,
             amount.toULong(),
             htlcDigestHex.trim(),
+            receiverPubkeyHex.trim(),
+            locktimeOffsetSecs.toULong(),
+            memo,
+        ).toDomain()
+        refreshAfterCall()
+        receipt
+    }
+
+    /**
+     * Lock an HTLC `scashA...` note to a Lightning payment hash (`SHA256(preimage)`), so paying the
+     * invoice reveals the preimage that claims it. Fails if the federation doesn't support lock tag `0x03`.
+     */
+    suspend fun createHtlcSha256Note(
+        amount: Grains,
+        paymentHashHex: String,
+        receiverPubkeyHex: String,
+        locktimeOffsetSecs: Long,
+        memo: String = "",
+        federationId: String? = null,
+    ): HtlcNoteReceipt = mapFfiErrors {
+        requirePositiveLocktimeOffset(locktimeOffsetSecs)
+        val fedId = resolveFederationId(federationId)
+        val receipt = ffi.htlcCreateSha256Note(
+            fedId,
+            amount.toULong(),
+            paymentHashHex.trim(),
             receiverPubkeyHex.trim(),
             locktimeOffsetSecs.toULong(),
             memo,

@@ -3,6 +3,7 @@ package money.scruple.ecash
 import money.scruple.ecash.ffi.blake3HashHex
 import money.scruple.ecash.ffi.computeContextSecretHex
 import money.scruple.ecash.ffi.computeHtlcDigestHex
+import money.scruple.ecash.ffi.computeHtlcSha256DigestHex
 import money.scruple.ecash.ffi.generateMnemonic
 import money.scruple.ecash.ffi.inspectToken
 import money.scruple.ecash.ffi.validateAddress
@@ -99,11 +100,16 @@ object ScrupleMnemonic {
 }
 
 /**
- * Offline BLAKE3 HTLC digest helper.
+ * Offline HTLC digest helpers.
  */
 object ScrupleHtlc {
     /** Compute `BLAKE3("scruple-ecash-htlc-v1" || preimage_32)` as 64 lowercase hex chars. */
     fun computeDigestHex(preimageHex: String): String = mapFfiErrors {
         computeHtlcDigestHex(preimageHex.trim())
+    }
+
+    /** Compute `SHA256(preimage_32)`, the Lightning payment hash, as 64 lowercase hex chars. */
+    fun computeSha256DigestHex(preimageHex: String): String = mapFfiErrors {
+        computeHtlcSha256DigestHex(preimageHex.trim())
     }
 }
