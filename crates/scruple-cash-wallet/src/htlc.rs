@@ -83,6 +83,17 @@ pub async fn cross_fed_htlc_swap(
         )));
     }
 
+    // 0. Gate BEFORE locking any funds: verify Federation B advertises quorum-verified HTLC
+    //    preimage disclosure (`htlc_preimage_disclosure == true` on `/v1/info`) so the router
+    //    cannot lock leg B on a pre-upgrade federation and lose funds after Bob claims!
+    let fed_b_info = router.sync_federation(fed_b_id).await?;
+    if !fed_b_info.htlc_preimage_disclosure {
+        return Err(WalletError::Htlc(format!(
+            "Federation B ({}) does not advertise HTLC preimage disclosure on /v1/info; refusing cross-federation swap before locking funds",
+            hex::encode(fed_b_id)
+        )));
+    }
+
     // 1. Bob creates invoice `(htlc_digest, bob_pk)` bound to Federation B and keeps preimage secret.
     let (invoice, preimage): (HtlcInvoice, Hash32) =
         bob.htlc_create_invoice_for_federation(fed_b_id, amount_grains)?;

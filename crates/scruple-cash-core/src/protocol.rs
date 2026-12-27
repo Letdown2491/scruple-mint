@@ -170,6 +170,11 @@ pub struct FederationInfo {
     /// Absent or empty on older mints, which implicitly support `[LOCK_TAG_P2PK, LOCK_TAG_HTLC]`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub supported_lock_tags: Vec<u8>,
+    /// Whether this federation records claimed HTLC preimages (`0x02`/`0x03`) and discloses them
+    /// via `POST /v1/checkstate` `preimages` (SIP-0002 §6.1, §6.5).
+    /// Absent (`false`) on older mints deployed prior to HTLC preimage disclosure.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub htlc_preimage_disclosure: bool,
 }
 
 /// Return the canonical sorted, deduplicated list of supported conditional lock descriptor wire
@@ -615,14 +620,17 @@ mod tests {
             epoch_timestamp: 1_800_000_000,
             bft_epoch_seq: None,
             supported_lock_tags: vec![],
+            htlc_preimage_disclosure: false,
         };
 
         let json = serde_json::to_string(&info).unwrap();
         let parsed: FederationInfo = serde_json::from_str(&json).unwrap();
         assert_eq!(parsed, info);
-        // bft_epoch_seq and supported_lock_tags are omitted when absent/empty and round-trip cleanly.
+        // bft_epoch_seq, supported_lock_tags, and htlc_preimage_disclosure are omitted when absent/empty/false and round-trip cleanly.
         assert!(!json.contains("bft_epoch_seq"));
         assert!(!json.contains("supported_lock_tags"));
+        assert!(!json.contains("htlc_preimage_disclosure"));
+        assert!(!parsed.htlc_preimage_disclosure);
         // Backward compatibility: older mints omitting supported_lock_tags implicitly support [0x01, 0x02] only.
         assert!(parsed.supported_lock_tags.is_empty());
         assert_eq!(
@@ -715,12 +723,15 @@ mod tests {
 
         let with_seq = FederationInfo {
             bft_epoch_seq: Some(48_211),
+            htlc_preimage_disclosure: true,
             ..info.clone()
         };
         let json_seq = serde_json::to_string(&with_seq).unwrap();
         assert!(json_seq.contains("\"bft_epoch_seq\":48211"));
+        assert!(json_seq.contains("\"htlc_preimage_disclosure\":true"));
         let parsed_seq: FederationInfo = serde_json::from_str(&json_seq).unwrap();
         assert_eq!(parsed_seq, with_seq);
+        assert!(parsed_seq.htlc_preimage_disclosure);
 
         let swap = SwapRequest {
             request_id: "req_123".into(),

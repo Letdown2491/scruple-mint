@@ -827,10 +827,13 @@ impl Wallet {
             return Ok(info);
         }
 
+        let total_guardians = client.urls().len();
         let mut set = spawn_guardian_fanout(client, |c, idx| async move { c.info_at(idx).await });
         let mut valid_infos: Vec<FederationInfo> = Vec::new();
+        let mut completed = 0usize;
         let mut last_err: Option<WalletError> = None;
         while let Some(joined) = set.join_next().await {
+            completed += 1;
             match joined {
                 Ok(Ok(info)) => {
                     if let Err(e) = self.validate_single_info(&info, expected_fed_id) {
@@ -839,9 +842,12 @@ impl Wallet {
                     }
                     valid_infos.push(info);
                     // Early-exit as soon as >= M distinct guardians agree on all security-critical
-                    // FederationInfo fields (including guardian_id->pk, fees, active & retired trees,
-                    // status, migration metadata, limits, l1_policy, and vault addresses).
-                    if let Some(chosen) = try_extract_quorum_info(&valid_infos) {
+                    // FederationInfo fields AND `htlc_preimage_disclosure` quorum is decided
+                    // (either already >= M, or remaining guardians cannot reach M).
+                    let remaining = total_guardians.saturating_sub(completed);
+                    if let Some(chosen) =
+                        try_extract_quorum_info_with_remaining(&valid_infos, remaining)
+                    {
                         return Ok(chosen);
                     }
                 }
@@ -897,7 +903,12 @@ impl Wallet {
                 .and_modify(|e| e.0 += 1)
                 .or_insert((1, info.trees.active_tree_id, info));
         }
-        let chosen = tree_state_counts
+        let threshold = group[0].custody.threshold as usize;
+        let disclosure_votes = group
+            .iter()
+            .filter(|info| info.htlc_preimage_disclosure)
+            .count();
+        let mut chosen = tree_state_counts
             .into_values()
             .max_by_key(|(count, active_tid, _)| (*count, *active_tid))
             .map(|(_, _, info)| info.clone())
@@ -906,6 +917,7 @@ impl Wallet {
                     "no consistent /v1/info response matched quorum policy".into(),
                 )
             })?;
+        chosen.htlc_preimage_disclosure = disclosure_votes >= threshold;
         Ok(chosen)
     }
 
@@ -5354,10 +5366,12 @@ impl Wallet {
             Ok(HtlcPreimageStatus::Unspent)
         } else if counts[1] >= threshold {
             Ok(HtlcPreimageStatus::Pending)
-        } else if counts[2] >= threshold || (counts[2] + counts[3]) >= threshold {
+        } else if counts[2] >= threshold {
             Ok(HtlcPreimageStatus::SpentWithoutPreimage)
         } else if counts[3] >= threshold {
             Ok(HtlcPreimageStatus::Pruned)
+        } else if (counts[2] + counts[3]) >= threshold {
+            Ok(HtlcPreimageStatus::SpentWithoutPreimage)
         } else {
             Err(WalletError::InvalidResponse(
                 "checkstate failed to reach >= M distinct guardian quorum agreement".into(),
@@ -6526,6 +6540,13 @@ fn reverify_root_if_guardians_changed(
 }
 
 fn try_extract_quorum_info(valid_infos: &[FederationInfo]) -> Option<FederationInfo> {
+    try_extract_quorum_info_with_remaining(valid_infos, 0)
+}
+
+fn try_extract_quorum_info_with_remaining(
+    valid_infos: &[FederationInfo],
+    remaining_guardians: usize,
+) -> Option<FederationInfo> {
     let mut by_digest: BTreeMap<Hash32, Vec<&FederationInfo>> = BTreeMap::new();
     for info in valid_infos {
         by_digest
@@ -6536,7 +6557,15 @@ fn try_extract_quorum_info(valid_infos: &[FederationInfo]) -> Option<FederationI
     for group in by_digest.into_values() {
         let threshold = group[0].custody.threshold as usize;
         if group.len() >= threshold {
-            return Some(group[0].clone());
+            let disclosure_votes = group.iter().filter(|i| i.htlc_preimage_disclosure).count();
+            // Do not early-exit while additional in-flight guardians could still tip
+            // `htlc_preimage_disclosure` across `threshold` (e.g., 3-of-4 rolling upgrade).
+            if disclosure_votes < threshold && disclosure_votes + remaining_guardians >= threshold {
+                continue;
+            }
+            let mut chosen = group[0].clone();
+            chosen.htlc_preimage_disclosure = disclosure_votes >= threshold;
+            return Some(chosen);
         }
     }
     None
@@ -6792,6 +6821,7 @@ mod tests {
             epoch_timestamp: 1_800_000_000,
             bft_epoch_seq: Some(0),
             supported_lock_tags: vec![],
+            htlc_preimage_disclosure: false,
         };
 
         for (i, amt) in [60u64, 50, 40, 20].into_iter().enumerate() {
@@ -6905,6 +6935,7 @@ mod tests {
             epoch_timestamp: 1_800_000_000,
             bft_epoch_seq: Some(10),
             supported_lock_tags: vec![],
+            htlc_preimage_disclosure: false,
         };
 
         // Case 1: Fast Byzantine G0 swaps guardian_id 0 <-> 1 while keeping identical
@@ -7130,6 +7161,7 @@ mod tests {
             epoch_timestamp: 1_800_000_000,
             bft_epoch_seq: Some(0),
             supported_lock_tags: vec![],
+            htlc_preimage_disclosure: false,
         };
         wallet.data.federations.insert(
             hex::encode(fed_id),
@@ -7467,6 +7499,7 @@ mod tests {
             epoch_timestamp: 1_800_000_000,
             bft_epoch_seq: Some(0),
             supported_lock_tags: vec![],
+            htlc_preimage_disclosure: false,
         };
         let body = serde_json::to_string(&info).unwrap();
         let http_resp = format!(
@@ -7550,6 +7583,7 @@ mod tests {
             epoch_timestamp: 1_800_000_000,
             bft_epoch_seq: Some(1),
             supported_lock_tags: vec![],
+            htlc_preimage_disclosure: false,
         };
 
         let mut upgraded_disabled = legacy_honest.clone();
@@ -7579,12 +7613,65 @@ mod tests {
 
         // 3. Once >= 3 guardians enable 0x03, quorum advertises 0x03.
         let enabled = try_extract_quorum_info(&[
-            upgraded_disabled,
+            upgraded_disabled.clone(),
             sha256_enabled.clone(),
             sha256_enabled.clone(),
             sha256_enabled,
         ])
         .expect("3-of-4 enabled quorum should agree on [1, 2, 3]");
         assert!(enabled.supports_lock_tag(LOCK_TAG_HTLC_SHA256));
+
+        // 4. `htlc_preimage_disclosure` capability quorum & rolling-upgrade behavior:
+        let mut disclosed = upgraded_disabled.clone();
+        disclosed.htlc_preimage_disclosure = true;
+
+        // 4a. Mixed rolling upgrade (2 old + 2 new) STILL reaches /v1/info quorum without error,
+        //     safely reporting `htlc_preimage_disclosure = false` until >= M guardians upgrade.
+        let mixed = try_extract_quorum_info(&[
+            upgraded_disabled.clone(),
+            upgraded_disabled.clone(),
+            disclosed.clone(),
+            disclosed.clone(),
+        ])
+        .expect("2-of-4 rolling upgrade must still reach /v1/info quorum");
+        assert!(!mixed.htlc_preimage_disclosure);
+
+        // 4b. Single Byzantine guardian spoofing `true` with 2 old guardians (1 remaining) can
+        //     early-exit with `false` (1 + 1 < 3).
+        let spoofed = try_extract_quorum_info_with_remaining(
+            &[
+                disclosed.clone(),
+                upgraded_disabled.clone(),
+                upgraded_disabled.clone(),
+            ],
+            1,
+        )
+        .expect("1 spoofed + 2 old cannot reach threshold 3");
+        assert!(!spoofed.htlc_preimage_disclosure);
+
+        // 4c. 2 upgraded + 1 old with 1 guardian still in flight MUST NOT early-exit as `false`
+        //     because the 4th guardian can still tip quorum to `true`.
+        assert!(try_extract_quorum_info_with_remaining(
+            &[
+                disclosed.clone(),
+                disclosed.clone(),
+                upgraded_disabled.clone(),
+            ],
+            1,
+        )
+        .is_none());
+
+        // 4d. Once the 3rd upgraded guardian responds, quorum advertises `true`.
+        let quorum_disclosed = try_extract_quorum_info_with_remaining(
+            &[
+                disclosed.clone(),
+                disclosed.clone(),
+                upgraded_disabled,
+                disclosed,
+            ],
+            0,
+        )
+        .expect("3-of-4 upgraded guardians must advertise htlc_preimage_disclosure");
+        assert!(quorum_disclosed.htlc_preimage_disclosure);
     }
 }

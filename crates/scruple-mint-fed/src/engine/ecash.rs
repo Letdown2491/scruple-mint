@@ -289,6 +289,16 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
     /// immediately without ever entering STARK verification or BFT leader forwarding.
     pub fn pre_validate_melt(&self, req: &MeltRequest) -> FedResult<MeltQuote> {
         validate_melt_shape(req, &self.config.limits)?;
+        if self
+            .cached_melt_response_with_hash(req, hash_melt_request(req))?
+            .is_some()
+        {
+            let rec = self
+                .storage
+                .load_melt(&req.quote_id)?
+                .ok_or_else(|| FedError::NotFound(format!("melt quote {}", req.quote_id)))?;
+            return Ok(melt_record_to_quote(&rec));
+        }
         validate_melt_lock_witnesses(&req.lock_witnesses, self.config.enable_sha256_htlc, false)?;
         let state = self.load_state()?;
         let quote = self.load_unpaid_melt_for_ts(&req.quote_id, state.epoch_timestamp)?;
@@ -1403,7 +1413,7 @@ pub(super) fn validate_melt_lock_witnesses(
 /// `in_lock_hashes` + first-matching `input_index` lookup as `verify_input_locks`, ensuring
 /// unverified extra entries on bearer inputs or duplicate `input_index` records can never inject
 /// or overwrite entries in `HTLC_PREIMAGES_TABLE`.
-pub(super) fn extract_claimed_htlc_preimages(
+pub(crate) fn extract_claimed_htlc_preimages(
     nullifiers: &[Hash32],
     in_lock_hashes: &[Hash32],
     lock_witnesses: &[LockAuthorization],

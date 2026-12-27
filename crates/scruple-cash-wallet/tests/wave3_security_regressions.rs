@@ -28,9 +28,9 @@ use scruple_cash_core::{
     ADDR_VERSION_MULTISIG_SQISIGN_L1, ADDR_VERSION_SQISIGN_L1, BEARER_LOCK_HASH,
 };
 use scruple_cash_wallet::{
-    epoch_attestation_digest, verify_mint_quote_sigs, verify_quorum_epoch_attestation,
-    verify_swap_response, HtlcPreimageStatus, PendingMeltRecord, Wallet, WalletError,
-    WalletNoteState,
+    cross_fed_htlc_swap, epoch_attestation_digest, verify_mint_quote_sigs,
+    verify_quorum_epoch_attestation, verify_swap_response, HtlcPreimageStatus, PendingMeltRecord,
+    Wallet, WalletError, WalletNoteState,
 };
 use scruple_mint_fed::{GuardianBftKeypair, ScrupleCashZkVerifier};
 
@@ -1630,6 +1630,7 @@ async fn htlc_preimage_disclosure_ignores_byzantine_preimages_and_accepts_single
         Honest,
         BogusPreimage,
         StripPreimages,
+        Pruned,
     }
 
     let modes = Arc::new(Mutex::new([
@@ -1658,6 +1659,13 @@ async fn htlc_preimage_disclosure_ignores_byzantine_preimages_and_accepts_single
                     }
                     GuardianMode::StripPreimages => {
                         if let Ok(mut cs) = serde_json::from_slice::<CheckStateResponse>(resp) {
+                            cs.preimages.clear();
+                            return respond_json(200, &serde_json::to_string(&cs).unwrap());
+                        }
+                    }
+                    GuardianMode::Pruned => {
+                        if let Ok(mut cs) = serde_json::from_slice::<CheckStateResponse>(resp) {
+                            cs.states.fill(NullifierState::Pruned);
                             cs.preimages.clear();
                             return respond_json(200, &serde_json::to_string(&cs).unwrap());
                         }
@@ -1741,4 +1749,109 @@ async fn htlc_preimage_disclosure_ignores_byzantine_preimages_and_accepts_single
         alice.htlc_check_preimage(&send_res.token).await,
         Err(WalletError::InvalidResponse(_))
     ));
+
+    // Case 5 (multi-guardian Pruned reachability): when >= M guardians report Pruned, status MUST
+    // be `HtlcPreimageStatus::Pruned` (not `SpentWithoutPreimage`)!
+    *modes.lock().unwrap() = [GuardianMode::Pruned; 4];
+    assert_eq!(
+        alice.htlc_check_preimage(&send_res.token).await.unwrap(),
+        HtlcPreimageStatus::Pruned
+    );
+    *modes.lock().unwrap() = [
+        GuardianMode::Pruned,
+        GuardianMode::Pruned,
+        GuardianMode::Pruned,
+        GuardianMode::StripPreimages,
+    ];
+    assert_eq!(
+        alice.htlc_check_preimage(&send_res.token).await.unwrap(),
+        HtlcPreimageStatus::Pruned
+    );
+
+    // Case 6 (mixed Spent + Pruned without threshold on either alone): falls back to SpentWithoutPreimage.
+    *modes.lock().unwrap() = [
+        GuardianMode::Pruned,
+        GuardianMode::Pruned,
+        GuardianMode::StripPreimages,
+        GuardianMode::StripPreimages,
+    ];
+    assert_eq!(
+        alice.htlc_check_preimage(&send_res.token).await.unwrap(),
+        HtlcPreimageStatus::SpentWithoutPreimage
+    );
+}
+
+#[tokio::test]
+async fn cross_fed_htlc_swap_refuses_pre_upgrade_federation_b_before_locking_any_funds() {
+    // Federation A is upgraded (advertises `htlc_preimage_disclosure: true`).
+    let fed_a = spawn_single_proxy_fed(
+        Network::Devnet,
+        97,
+        ScrupleCashZkVerifier,
+        honest_interceptor(),
+    )
+    .await;
+    // Federation B simulates a pre-upgrade federation whose `/v1/info` omits
+    // `htlc_preimage_disclosure` (deserializes as `false`).
+    let strip_disclosure: InterceptFn = Arc::new(|method, path, _req, resp| {
+        if method == "GET" && path == "/v1/info" {
+            if let Ok(mut info) = serde_json::from_slice::<FederationInfo>(resp) {
+                info.htlc_preimage_disclosure = false;
+                return respond_json(200, &serde_json::to_string(&info).unwrap());
+            }
+        }
+        None
+    });
+    let fed_b = spawn_multi_proxy_fed(
+        Network::Devnet,
+        98,
+        [
+            strip_disclosure.clone(),
+            strip_disclosure.clone(),
+            strip_disclosure,
+            honest_interceptor(), // Even 1 upgraded guardian (< M=3) must NOT enable the swap!
+        ],
+    )
+    .await;
+
+    let alice_dir = tempfile::tempdir().unwrap();
+    let router_dir = tempfile::tempdir().unwrap();
+    let bob_dir = tempfile::tempdir().unwrap();
+    let (mut alice, _) = Wallet::init(alice_dir.path(), Network::Devnet, None, None).unwrap();
+    let (mut router, _) = Wallet::init(router_dir.path(), Network::Devnet, None, None).unwrap();
+    let (mut bob, _) = Wallet::init(bob_dir.path(), Network::Devnet, None, None).unwrap();
+
+    alice.join_federation(&fed_a.urls, None).await.unwrap();
+    router.join_federation(&fed_a.urls, None).await.unwrap();
+    let b_info = router.join_federation(&fed_b.urls, None).await.unwrap();
+    assert!(!b_info.htlc_preimage_disclosure);
+    bob.join_federation(&fed_b.urls, None).await.unwrap();
+
+    fund_wallet(&fed_a, &mut alice, 100_000).await;
+    fund_wallet(&fed_b, &mut router, 100_000).await;
+
+    let err = cross_fed_htlc_swap(
+        &mut alice,
+        &mut router,
+        &mut bob,
+        &fed_a.fed_id,
+        &fed_b.fed_id,
+        25_000,
+        1_000,
+        900,
+        300,
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(err, WalletError::Htlc(ref msg) if msg.contains("preimage disclosure")),
+        "expected preimage-disclosure capability gate error, got {err:?}"
+    );
+
+    // Zero funds locked on either federation!
+    assert_eq!(alice.balance_for_federation(&fed_a.fed_id), 100_000);
+    assert_eq!(router.balance_for_federation(&fed_b.fed_id), 100_000);
+    assert_eq!(bob.balance_for_federation(&fed_b.fed_id), 0);
+    assert!(alice.data().sent_tokens.is_empty());
+    assert!(router.data().sent_tokens.is_empty());
 }

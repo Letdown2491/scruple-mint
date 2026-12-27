@@ -332,6 +332,7 @@ async fn wallet_refuses_to_join_or_trust_unsafe_bft_quorum_federations() {
             epoch_timestamp: 1_800_000_000,
             bft_epoch_seq: None,
             supported_lock_tags: vec![],
+            htlc_preimage_disclosure: false,
         };
 
         // 1. Direct attestation verifier MUST refuse unsafe quorum even with `threshold` genuine ML-DSA-65 sigs!

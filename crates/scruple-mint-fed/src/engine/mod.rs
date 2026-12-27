@@ -10,6 +10,8 @@ mod melt_batch;
 #[cfg(test)]
 mod tests;
 
+pub(crate) use ecash::extract_claimed_htlc_preimages;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Mutex;
 
@@ -493,6 +495,7 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
                         "persisted database belongs to a different federation_id".into(),
                     ));
                 }
+                let _ = storage.backfill_pending_melt_htlc_preimages()?;
                 let signer = match storage.load_hot_signer()? {
                     Some(mut signer) => {
                         // Sync policy parameters from the active FederationConfig so restarts with
@@ -753,6 +756,7 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
                 .load_bft_replica_state()?
                 .map(|r| r.current_epoch_seq),
             supported_lock_tags: self.config.supported_lock_tags(),
+            htlc_preimage_disclosure: true,
         })
     }
 

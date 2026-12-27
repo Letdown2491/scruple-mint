@@ -1399,7 +1399,11 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
         Ok(())
     }
 
-    fn verify_action_stark_off_lock(&self, action: &BftAction, is_replay: bool) -> FedResult<()> {
+    pub(super) fn verify_action_stark_off_lock(
+        &self,
+        action: &BftAction,
+        is_replay: bool,
+    ) -> FedResult<()> {
         let allow_sha256_htlc = is_replay || self.config.enable_sha256_htlc;
         match action {
             BftAction::Swap { req } => {
@@ -1415,13 +1419,13 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
             }
             BftAction::Melt { req } => {
                 validate_melt_shape(req, &self.config.limits)?;
-                validate_melt_lock_witnesses(&req.lock_witnesses, allow_sha256_htlc, is_replay)?;
                 if self
                     .cached_melt_response_with_hash(req, hash_melt_request(req))?
                     .is_some()
                 {
                     return Ok(());
                 }
+                validate_melt_lock_witnesses(&req.lock_witnesses, allow_sha256_htlc, is_replay)?;
                 let quote_snap = self
                     .storage
                     .load_melt(&req.quote_id)?

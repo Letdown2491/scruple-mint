@@ -24,7 +24,7 @@ use scruple_cash_core::{
     MAX_TREE_LEAVES, PK_LEN, ROLLING_ROOT_WINDOW, TREE_DEPTH,
 };
 
-use crate::distributed::{b64_bytes, BftLogEntry, BftReplicaState};
+use crate::distributed::{b64_bytes, BftAction, BftLogEntry, BftReplicaState};
 use crate::error::{FedError, FedResult};
 use crate::l1_tx::{MultisigDescriptor, OutPoint, PartialInput, Transaction};
 use crate::vault::{IsolatedHotSigner, VaultTier, VaultUtxoRecord};
@@ -1722,6 +1722,96 @@ impl FedStorage {
             count += 1;
         }
         Ok(count)
+    }
+
+    /// Startup migration for in-place upgrades: if any non-terminal melts currently hold nullifiers
+    /// in `PENDING_NULLIFIERS_TABLE` with empty `claimed_htlc_preimages` (serialized before this
+    /// field existed), scan retained `BFT_LOG_TABLE` entries to backfill their verified HTLC
+    /// claim preimages so confirming (or Path-B refunding) those pre-upgrade melts still discloses
+    /// their preimages on `/v1/checkstate`.
+    ///
+    /// Fast O(1) no-op when `PENDING_NULLIFIERS_TABLE` is empty.
+    pub fn backfill_pending_melt_htlc_preimages(&self) -> FedResult<usize> {
+        let pending_quotes: BTreeSet<String> = {
+            let rtx = self.db.begin_read().db_err()?;
+            let pending_tbl = rtx.open_table(PENDING_NULLIFIERS_TABLE).db_err()?;
+            let mut qids = BTreeSet::new();
+            for item in pending_tbl.iter().db_err()? {
+                let (_, val) = item.db_err()?;
+                qids.insert(val.value().to_string());
+            }
+            if qids.is_empty() {
+                return Ok(0);
+            }
+            let melts_tbl = rtx.open_table(MELTS_TABLE).db_err()?;
+            let mut need_backfill = BTreeSet::new();
+            for qid in qids {
+                if let Some(rec) = Self::get_json_from_table::<&str, StoredMeltRecord, _>(
+                    &melts_tbl,
+                    qid.as_str(),
+                    "melt record",
+                )? {
+                    if rec.claimed_htlc_preimages.is_empty()
+                        && matches!(
+                            rec.state,
+                            MeltState::Pending | MeltState::AwaitingRefill | MeltState::Broadcast
+                        )
+                    {
+                        need_backfill.insert(qid);
+                    }
+                }
+            }
+            need_backfill
+        };
+
+        if pending_quotes.is_empty() {
+            return Ok(0);
+        }
+
+        let mut recovered: BTreeMap<String, Vec<(Hash32, Hash32)>> = BTreeMap::new();
+        {
+            let rtx = self.db.begin_read().db_err()?;
+            let bft_tbl = rtx.open_table(BFT_LOG_TABLE).db_err()?;
+            for item in bft_tbl.iter().db_err()? {
+                let (_, val) = item.db_err()?;
+                let entry: BftLogEntry = decode_json(val.value(), "bft log entry")?;
+                if let BftAction::Melt { req } = entry.proposal.action {
+                    if pending_quotes.contains(&req.quote_id) {
+                        let pairs = crate::engine::extract_claimed_htlc_preimages(
+                            &req.nullifiers,
+                            &req.in_lock_hashes,
+                            &req.lock_witnesses,
+                        );
+                        if !pairs.is_empty() {
+                            recovered.insert(req.quote_id, pairs);
+                        }
+                    }
+                }
+            }
+        }
+
+        if recovered.is_empty() {
+            return Ok(0);
+        }
+
+        let wtx = self.db.begin_write().db_err()?;
+        let mut updated = 0usize;
+        for (qid, pairs) in recovered {
+            if let Some(mut rec) = Self::load_melt_in_wtx(&wtx, &qid)? {
+                if rec.claimed_htlc_preimages.is_empty()
+                    && matches!(
+                        rec.state,
+                        MeltState::Pending | MeltState::AwaitingRefill | MeltState::Broadcast
+                    )
+                {
+                    rec.claimed_htlc_preimages = pairs;
+                    Self::write_melt_in_wtx(&wtx, &rec)?;
+                    updated += 1;
+                }
+            }
+        }
+        wtx.commit().db_err()?;
+        Ok(updated)
     }
 
     pub fn lock_nullifiers_pending_in_wtx(
