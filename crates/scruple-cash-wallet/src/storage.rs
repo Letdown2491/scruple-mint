@@ -20,9 +20,10 @@ use zeroize::Zeroizing;
 
 use scruple_cash_core::serde_hex::{hex32, hex32_vec, opt_hex32, opt_hex_bytes};
 use scruple_cash_core::{
-    compute_commitment, compute_note_id, compute_nullifier, FederationInfo, Hash32, MeltState,
-    MerklePath, MerkleSubtreeResponse, MintQuote, MonotonicCounterTracker, Network, Note,
-    RecoveryHintEnvelope, SwapResponse,
+    compute_commitment, compute_note_id, compute_nullifier, mnemonic_to_master_seed,
+    parse_mnemonic_24, CoreError, FederationInfo, Hash32, MeltState, MerklePath,
+    MerkleSubtreeResponse, MintQuote, MonotonicCounterTracker, Network, Note, RecoveryHintEnvelope,
+    SwapResponse, SUBSEED_LEN,
 };
 
 use crate::error::{WalletError, WalletResult};
@@ -321,6 +322,75 @@ fn default_true() -> bool {
     true
 }
 
+fn default_next_subseed_index() -> u32 {
+    1
+}
+
+fn is_default_next_subseed_index(idx: &u32) -> bool {
+    *idx == 1
+}
+
+/// Zeroizing lowercase-hex serde codec for an optional 64-byte SIP-0003 sub-seed.
+/// Errors never quote the input string because it is secret key material.
+mod opt_zeroizing_hex64 {
+    use serde::{Deserialize, Deserializer, Serializer};
+    use zeroize::Zeroizing;
+
+    use scruple_cash_core::SUBSEED_LEN;
+
+    pub fn serialize<S: Serializer>(
+        seed: &Option<Zeroizing<[u8; SUBSEED_LEN]>>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        match seed {
+            Some(bytes) => {
+                let mut buf = Zeroizing::new([0u8; SUBSEED_LEN * 2]);
+                hex::encode_to_slice(bytes.as_ref(), buf.as_mut())
+                    .expect("stack hex buffer length matches 2 * SUBSEED_LEN");
+                let s = std::str::from_utf8(buf.as_ref()).expect("hex encoding is valid ASCII");
+                serializer.serialize_some(s)
+            }
+            None => serializer.serialize_none(),
+        }
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Option<Zeroizing<[u8; SUBSEED_LEN]>>, D::Error> {
+        let opt = Option::<String>::deserialize(deserializer)?.map(Zeroizing::new);
+        match opt {
+            None => Ok(None),
+            Some(hex_str) => {
+                let mut out = Zeroizing::new([0u8; SUBSEED_LEN]);
+                hex::decode_to_slice(hex_str.trim(), out.as_mut()).map_err(|_| {
+                    serde::de::Error::custom("expected 64-byte (128-hex) SIP-0003 sub-seed")
+                })?;
+                Ok(Some(out))
+            }
+        }
+    }
+}
+
+/// Lifecycle status of a provisioned SIP-0003 sub-seed slot tracked by a primary wallet (§3.5).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum SubSeedSlotStatus {
+    Active,
+    Retired,
+    Compromised,
+}
+
+/// Non-secret metadata recorded on a primary wallet for a provisioned SIP-0003 sub-wallet slot.
+/// Never stores derived sub-seed bytes; the primary wallet can re-derive any slot deterministically.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProvisionedSubSeedRecord {
+    pub subseed_index: u32,
+    #[serde(default)]
+    pub label: String,
+    pub created_unix: u64,
+    pub status: SubSeedSlotStatus,
+}
+
 /// Persisted HTLC preimage secret created by this wallet when generating an HTLC invoice.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HtlcSecretRecord {
@@ -361,11 +431,36 @@ pub struct CompletedReceiveRecord {
 }
 
 /// Complete serializable multi-federation wallet database.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+///
+/// Supports either a primary 24-word BIP-39 mnemonic wallet (`mnemonic` non-empty, `subseed_index`
+/// and `sub_seed` `None`) OR a SIP-0003 isolated sub-seed wallet (`mnemonic` empty, `subseed_index`
+/// `Some(k >= 1)`, `sub_seed` `Some(sub_seed_64)`). Master mnemonics are NEVER stored in sub-seed
+/// wallets, and both `mnemonic` and `sub_seed` are redacted in `Debug` output.
+#[derive(Clone, Serialize, Deserialize)]
 pub struct WalletData {
     pub version: u8,
     pub network: Network,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub mnemonic: String,
+    /// SIP-0003 slot index (`>= 1`) when this wallet is backed by a sub-seed instead of a mnemonic.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subseed_index: Option<u32>,
+    /// 64-byte SIP-0003 sub-seed (128 lowercase hex chars on disk) when backed by a sub-seed.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "opt_zeroizing_hex64"
+    )]
+    pub sub_seed: Option<Zeroizing<[u8; SUBSEED_LEN]>>,
+    /// Next sequential SIP-0003 slot index to allocate when provisioning from a primary wallet.
+    #[serde(
+        default = "default_next_subseed_index",
+        skip_serializing_if = "is_default_next_subseed_index"
+    )]
+    pub next_subseed_index: u32,
+    /// Non-secret metadata for SIP-0003 child slots provisioned from this primary wallet.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub provisioned_subseeds: BTreeMap<u32, ProvisionedSubSeedRecord>,
     pub default_soft_balance_cap_grains: u64,
     /// Monotonic HD derivation counters per `(federation_id, tree_id)`. NEVER resets backward!
     pub counters: MonotonicCounterTracker,
@@ -408,12 +503,47 @@ pub struct WalletData {
     pub next_local_seq: u64,
 }
 
+impl fmt::Debug for WalletData {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WalletData")
+            .field("version", &self.version)
+            .field("network", &self.network)
+            .field(
+                "mnemonic",
+                if self.mnemonic.is_empty() {
+                    &""
+                } else {
+                    &"<redacted>"
+                },
+            )
+            .field("subseed_index", &self.subseed_index)
+            .field("sub_seed", &self.sub_seed.as_ref().map(|_| "<redacted>"))
+            .field("next_subseed_index", &self.next_subseed_index)
+            .field("provisioned_subseeds", &self.provisioned_subseeds)
+            .field(
+                "default_soft_balance_cap_grains",
+                &self.default_soft_balance_cap_grains,
+            )
+            .field("counters", &self.counters)
+            .field("send_counters", &self.send_counters)
+            .field("federations_count", &self.federations.len())
+            .field("notes_count", &self.notes.len())
+            .field("sent_tokens_count", &self.sent_tokens.len())
+            .field("next_local_seq", &self.next_local_seq)
+            .finish()
+    }
+}
+
 impl WalletData {
     pub fn new(network: Network, mnemonic: String, default_soft_balance_cap_grains: u64) -> Self {
         Self {
             version: 1,
             network,
             mnemonic,
+            subseed_index: None,
+            sub_seed: None,
+            next_subseed_index: 1,
+            provisioned_subseeds: BTreeMap::new(),
             default_soft_balance_cap_grains,
             counters: MonotonicCounterTracker::new(),
             send_counters: MonotonicCounterTracker::new(),
@@ -429,6 +559,78 @@ impl WalletData {
             htlc_secrets: BTreeMap::new(),
             mint_claim_counters: BTreeMap::new(),
             next_local_seq: 1,
+        }
+    }
+
+    /// Construct a SIP-0003 sub-seed-backed wallet database without any master mnemonic.
+    pub fn new_sub_seed(
+        network: Network,
+        subseed_index: u32,
+        sub_seed: [u8; SUBSEED_LEN],
+        default_soft_balance_cap_grains: u64,
+    ) -> Self {
+        Self {
+            version: 1,
+            network,
+            mnemonic: String::new(),
+            subseed_index: Some(subseed_index),
+            sub_seed: Some(Zeroizing::new(sub_seed)),
+            next_subseed_index: 1,
+            provisioned_subseeds: BTreeMap::new(),
+            default_soft_balance_cap_grains,
+            counters: MonotonicCounterTracker::new(),
+            send_counters: MonotonicCounterTracker::new(),
+            federations: BTreeMap::new(),
+            notes: Vec::new(),
+            sent_tokens: BTreeMap::new(),
+            pending_mint_quotes: BTreeMap::new(),
+            recent_issued_mint_quotes: BTreeMap::new(),
+            pending_sends: BTreeMap::new(),
+            pending_melts: BTreeMap::new(),
+            pending_receives: BTreeMap::new(),
+            completed_receives: BTreeMap::new(),
+            htlc_secrets: BTreeMap::new(),
+            mint_claim_counters: BTreeMap::new(),
+            next_local_seq: 1,
+        }
+    }
+
+    /// Return `true` if this wallet is backed by a SIP-0003 sub-seed rather than a master mnemonic.
+    pub fn is_sub_seed(&self) -> bool {
+        self.subseed_index.is_some() || self.sub_seed.is_some()
+    }
+
+    /// Validate wallet key material invariants and resolve the active 64-byte root seed
+    /// (`master_seed_64` for primary mnemonic wallets, or `sub_seed_64` for SIP-0003 sub-seed
+    /// wallets). Rejects wallets having neither, both, partial sub-seed fields, index `0`, or an
+    /// all-zero sub-seed.
+    pub fn resolve_root_seed(&self) -> WalletResult<Zeroizing<[u8; SUBSEED_LEN]>> {
+        let has_mnemonic = !self.mnemonic.trim().is_empty();
+        match (has_mnemonic, self.subseed_index, &self.sub_seed) {
+            (true, None, None) => {
+                let mnemonic = parse_mnemonic_24(&self.mnemonic)?;
+                Ok(mnemonic_to_master_seed(&mnemonic, ""))
+            }
+            (false, Some(index), Some(seed)) => {
+                if index == 0 {
+                    return Err(WalletError::Core(CoreError::InvalidSubSeedIndex(0)));
+                }
+                if **seed == [0u8; SUBSEED_LEN] {
+                    return Err(WalletError::Core(CoreError::InvalidSubSeedToken(
+                        "sub-seed is all zero",
+                    )));
+                }
+                Ok(seed.clone())
+            }
+            (true, _, _) => Err(WalletError::Storage(
+                "corrupt wallet: contains both a mnemonic and sub-seed material".into(),
+            )),
+            (false, None, None) => Err(WalletError::Storage(
+                "corrupt wallet: missing both mnemonic and sub-seed".into(),
+            )),
+            (false, Some(_), None) | (false, None, Some(_)) => Err(WalletError::Storage(
+                "corrupt sub-seed wallet: missing subseed_index or sub_seed".into(),
+            )),
         }
     }
 
@@ -1118,8 +1320,17 @@ mod tests {
 
         let loaded = store.load().unwrap();
         assert_eq!(loaded.mnemonic, mnemonic);
+        assert!(!loaded.is_sub_seed());
+        assert_eq!(loaded.subseed_index, None);
+        assert!(loaded.sub_seed.is_none());
+        assert_eq!(loaded.next_subseed_index, 1);
+        assert!(loaded.provisioned_subseeds.is_empty());
         assert!(loaded.sent_tokens.is_empty());
         assert_eq!(loaded.send_counters.peek(&[0x11u8; 32], 0), 0);
+        // Debug redacts mnemonic.
+        let dbg = format!("{loaded:?}");
+        assert!(!dbg.contains(&mnemonic));
+        assert!(dbg.contains("<redacted>"));
 
         // Legacy PendingSendRecord without `recipient_send_counter` also deserializes cleanly.
         let legacy_pending_send = serde_json::json!({
@@ -1214,5 +1425,106 @@ mod tests {
         assert!(err.to_string().contains("symlink"), "{err}");
         assert!(!target.exists());
         assert!(WalletStore::lock_wallet_dir(&dir).is_err());
+    }
+
+    #[test]
+    fn sub_seed_wallet_data_roundtrip_omits_mnemonic_and_redacts_debug() {
+        let dir = tempfile::tempdir().unwrap();
+        let sub_seed = [0x5Au8; SUBSEED_LEN];
+        let data = WalletData::new_sub_seed(
+            Network::Devnet,
+            3,
+            sub_seed,
+            DEFAULT_SOFT_BALANCE_CAP_GRAINS,
+        );
+        assert!(data.is_sub_seed());
+        assert!(data.mnemonic.is_empty());
+        assert_eq!(data.resolve_root_seed().unwrap().as_ref(), &sub_seed);
+
+        let dbg = format!("{data:?}");
+        assert!(!dbg.contains(&hex::encode(sub_seed)));
+        assert!(dbg.contains("<redacted>"));
+
+        let store = WalletStore::new(dir.path(), None);
+        store.save(&data).unwrap();
+        let raw = fs::read_to_string(store.path()).unwrap();
+        assert!(!raw.contains("\"mnemonic\""));
+        assert!(raw.contains("\"subseed_index\": 3"));
+
+        let loaded = store.load().unwrap();
+        assert!(loaded.is_sub_seed());
+        assert!(loaded.mnemonic.is_empty());
+        assert_eq!(loaded.subseed_index, Some(3));
+        assert_eq!(loaded.resolve_root_seed().unwrap().as_ref(), &sub_seed);
+
+        // Encrypted roundtrip works identically.
+        let enc_dir = tempfile::tempdir().unwrap();
+        let enc_store = WalletStore::new(enc_dir.path(), Some("subseed-pass".into()));
+        enc_store.save(&data).unwrap();
+        let enc_raw = fs::read_to_string(enc_store.path()).unwrap();
+        assert!(!enc_raw.contains(&hex::encode(sub_seed)));
+        let enc_loaded = enc_store.load().unwrap();
+        assert_eq!(enc_loaded.subseed_index, Some(3));
+        assert_eq!(enc_loaded.resolve_root_seed().unwrap().as_ref(), &sub_seed);
+    }
+
+    #[test]
+    fn resolve_root_seed_rejects_corrupt_key_material_combinations() {
+        let mnemonic = generate_mnemonic_24().unwrap().to_string();
+
+        // Neither mnemonic nor sub-seed.
+        let mut neither = WalletData::new(Network::Devnet, String::new(), 1);
+        assert!(matches!(
+            neither.resolve_root_seed(),
+            Err(WalletError::Storage(_))
+        ));
+
+        // Both mnemonic and sub-seed.
+        let mut both = WalletData::new(Network::Devnet, mnemonic.clone(), 1);
+        both.subseed_index = Some(1);
+        both.sub_seed = Some(Zeroizing::new([0x11; SUBSEED_LEN]));
+        assert!(matches!(
+            both.resolve_root_seed(),
+            Err(WalletError::Storage(_))
+        ));
+
+        // Mnemonic + only subseed_index.
+        let mut both_partial = WalletData::new(Network::Devnet, mnemonic, 1);
+        both_partial.subseed_index = Some(1);
+        assert!(matches!(
+            both_partial.resolve_root_seed(),
+            Err(WalletError::Storage(_))
+        ));
+
+        // Sub-seed index without seed bytes.
+        neither.subseed_index = Some(1);
+        assert!(matches!(
+            neither.resolve_root_seed(),
+            Err(WalletError::Storage(_))
+        ));
+
+        // Seed bytes without subseed_index.
+        let mut seed_only = WalletData::new(Network::Devnet, String::new(), 1);
+        seed_only.sub_seed = Some(Zeroizing::new([0x22; SUBSEED_LEN]));
+        assert!(matches!(
+            seed_only.resolve_root_seed(),
+            Err(WalletError::Storage(_))
+        ));
+
+        // Index 0 rejected.
+        let zero_idx = WalletData::new_sub_seed(Network::Devnet, 0, [0x22; SUBSEED_LEN], 1);
+        assert!(matches!(
+            zero_idx.resolve_root_seed(),
+            Err(WalletError::Core(CoreError::InvalidSubSeedIndex(0)))
+        ));
+
+        // All-zero sub-seed rejected.
+        let zero_seed = WalletData::new_sub_seed(Network::Devnet, 1, [0u8; SUBSEED_LEN], 1);
+        assert!(matches!(
+            zero_seed.resolve_root_seed(),
+            Err(WalletError::Core(CoreError::InvalidSubSeedToken(
+                "sub-seed is all zero"
+            )))
+        ));
     }
 }

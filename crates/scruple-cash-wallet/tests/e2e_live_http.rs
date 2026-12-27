@@ -763,3 +763,165 @@ async fn live_http_sha256_htlc_capability_gate_claim_and_refund() {
         HtlcPreimageStatus::SpentWithoutPreimage
     );
 }
+
+#[tokio::test]
+async fn sip0003_subseed_isolation_concurrent_wallets_and_two_pass_restore() {
+    let fed = spawn_live_federation(Network::Devnet, 95).await;
+    let fed_id = fed.engine.federation_id();
+
+    let primary_dir = tempfile::tempdir().unwrap();
+    let sub1_dir = tempfile::tempdir().unwrap();
+    let sub2_dir = tempfile::tempdir().unwrap();
+
+    // 1. Primary human wallet provisions two isolated SIP-0003 sub-seed wallets (slots 1 & 2).
+    let (mut primary, master_mnemonic) = Wallet::init(
+        primary_dir.path(),
+        Network::Devnet,
+        Some("primary-pass".into()),
+        Some(1_000_000),
+    )
+    .unwrap();
+    let (idx1, sub1_token) = primary
+        .provision_next_sub_seed(Some("agent-1".into()))
+        .unwrap();
+    let (idx2, sub2_token) = primary
+        .provision_next_sub_seed(Some("device-2".into()))
+        .unwrap();
+    assert_eq!(idx1, 1);
+    assert_eq!(idx2, 2);
+
+    let mut sub1 = Wallet::from_sub_seed(
+        sub1_dir.path(),
+        Network::Devnet,
+        sub1_token.as_str(),
+        Some("sub1-pass".into()),
+        Some(500_000),
+    )
+    .unwrap();
+    let mut sub2 = Wallet::from_sub_seed(
+        sub2_dir.path(),
+        Network::Devnet,
+        sub2_token.as_str(),
+        None,
+        Some(500_000),
+    )
+    .unwrap();
+
+    // All three join the exact same federation concurrently.
+    for w in [&mut primary, &mut sub1, &mut sub2] {
+        w.join_federation(std::slice::from_ref(&fed.base_url), None)
+            .await
+            .unwrap();
+    }
+
+    // 2. Equal-amount mints starting at counter=0 across Primary, Slot 1, and Slot 2 MUST NOT
+    //    collide on commitments, nullifiers, or recovery hint_tags!
+    fund_wallet(&fed, &mut primary, 100_000).await;
+    fund_wallet(&fed, &mut sub1, 100_000).await;
+    fund_wallet(&fed, &mut sub2, 100_000).await;
+
+    // 3. Equal-amount sends starting at send_counter=0 across all three wallets MUST NOT collide!
+    //    - Primary sends 20,000 (kept unclaimed in outbox -> change 79,999).
+    //    - Slot 1 sends 20,000 (kept unclaimed in outbox -> change 79,999).
+    //    - Slot 2 sends 20,000 to Slot 1, which receives via mandatory swap-on-receipt (+19,999 -> 99,998).
+    let primary_send = primary
+        .send(&fed_id, 20_000, "primary-unclaimed")
+        .await
+        .unwrap();
+    let sub1_send = sub1.send(&fed_id, 20_000, "sub1-unclaimed").await.unwrap();
+    let sub2_send = sub2.send(&fed_id, 20_000, "sub2-to-sub1").await.unwrap();
+    assert_ne!(primary_send.token, sub1_send.token);
+    assert_ne!(sub1_send.token, sub2_send.token);
+
+    let (rx_note, _) = sub1.receive(&sub2_send.token).await.unwrap();
+    assert_eq!(rx_note.amount, 19_999);
+
+    assert_eq!(primary.balance_for_federation(&fed_id), 79_999);
+    assert_eq!(sub1.balance_for_federation(&fed_id), 99_998);
+    assert_eq!(sub2.balance_for_federation(&fed_id), 79_999);
+
+    // 4a. Restore Slot 1 purely from `xslsubA...` token: recovers BOTH unspent notes (99,998)
+    //     AND its unclaimed outgoing sent token (20,000) via two-pass `/v1/restore`!
+    let restore_sub1_token_dir = tempfile::tempdir().unwrap();
+    let (mut restored_sub1_tok, sub1_tok_summaries) = Wallet::restore_from_sub_seed(
+        restore_sub1_token_dir.path(),
+        Network::Devnet,
+        sub1_token.as_str(),
+        None,
+        std::slice::from_ref(&fed.base_url),
+        Some(32),
+    )
+    .await
+    .unwrap();
+    assert!(restored_sub1_tok.is_sub_seed());
+    assert_eq!(restored_sub1_tok.subseed_index(), Some(1));
+    assert_eq!(restored_sub1_tok.mnemonic_opt(), None);
+    assert_eq!(sub1_tok_summaries.len(), 1);
+    assert_eq!(sub1_tok_summaries[0].restored_balance_grains, 99_998);
+    assert_eq!(sub1_tok_summaries[0].unspent_notes_restored, 2);
+    assert_eq!(sub1_tok_summaries[0].unclaimed_sent_tokens_restored, 1);
+    assert_eq!(sub1_tok_summaries[0].unclaimed_sent_grains, 20_000);
+    assert_eq!(restored_sub1_tok.balance_for_federation(&fed_id), 99_998);
+
+    // Restored sub-seed wallet can immediately reclaim its own unclaimed outgoing sent token!
+    let unclaimed_id = restored_sub1_tok
+        .sent_tokens(Some(&fed_id))
+        .first()
+        .expect("restored unclaimed sent token")
+        .id
+        .clone();
+    let (reclaimed, _) = restored_sub1_tok
+        .reclaim_sent_token(&unclaimed_id)
+        .await
+        .unwrap();
+    assert_eq!(reclaimed.amount, 19_999);
+    assert_eq!(
+        restored_sub1_tok.balance_for_federation(&fed_id),
+        99_998 + 19_999
+    );
+
+    // 4b. Restore Slot 1 via SIP-0003 §3.5 targeted recovery from 24-word mnemonic + slot 1:
+    //     recovers the updated balance (119,997) and NEVER persists the master 24-word mnemonic!
+    let restore_sub1_mnem_dir = tempfile::tempdir().unwrap();
+    let (restored_sub1_mnem, sub1_mnem_summaries) = Wallet::restore_sub_seed_from_mnemonic(
+        restore_sub1_mnem_dir.path(),
+        Network::Devnet,
+        &master_mnemonic,
+        1,
+        None,
+        std::slice::from_ref(&fed.base_url),
+        Some(32),
+    )
+    .await
+    .unwrap();
+    assert!(restored_sub1_mnem.is_sub_seed());
+    assert_eq!(restored_sub1_mnem.subseed_index(), Some(1));
+    assert_eq!(restored_sub1_mnem.mnemonic_opt(), None);
+    assert_eq!(
+        sub1_mnem_summaries[0].restored_balance_grains,
+        99_998 + 19_999
+    );
+    assert_eq!(sub1_mnem_summaries[0].unclaimed_sent_tokens_restored, 0);
+    let restored_disk =
+        std::fs::read_to_string(restore_sub1_mnem_dir.path().join("wallet.json")).unwrap();
+    assert!(!restored_disk.contains(&master_mnemonic));
+    assert!(!restored_disk.contains("\"mnemonic\""));
+
+    // 4c. Restore Primary purely from 24-word mnemonic: recovers ONLY Primary's own unspent note
+    //     (79,999) + Primary's own unclaimed sent token (20,000), completely disjoint from slots 1 & 2!
+    let restore_primary_dir = tempfile::tempdir().unwrap();
+    let (restored_primary, primary_summaries) = Wallet::restore_from_mnemonic(
+        restore_primary_dir.path(),
+        Network::Devnet,
+        &master_mnemonic,
+        None,
+        std::slice::from_ref(&fed.base_url),
+        Some(32),
+    )
+    .await
+    .unwrap();
+    assert!(!restored_primary.is_sub_seed());
+    assert_eq!(primary_summaries[0].restored_balance_grains, 79_999);
+    assert_eq!(primary_summaries[0].unclaimed_sent_tokens_restored, 1);
+    assert_eq!(primary_summaries[0].unclaimed_sent_grains, 20_000);
+}

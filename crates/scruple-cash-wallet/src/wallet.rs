@@ -20,19 +20,20 @@ use scruple_cash_core::serde_hex::hex32;
 use scruple_cash_core::{
     compute_commitment, compute_htlc_digest, compute_htlc_sha256_digest,
     compute_melt_bind_digest_with_refund, compute_mint_claim_digest, compute_note_id,
-    compute_nullifier, compute_spend_digest, compute_swap_bind_digest, decrypt_recovery_hint,
-    derive_mint_claim_keypair, derive_multisig_keypair, derive_note_secret,
-    derive_send_note_secret, encrypt_recovery_hint, generate_mnemonic_24, mnemonic_to_master_seed,
-    parse_bech32m_for_network, parse_mnemonic_24, sign_message, CheckStateRequest, CompactNote,
-    CustodyMode, FederationInfo, Hash32, HintTag, HtlcLock, HtlcSha256Lock, HtlcWitness,
-    LockAuthorization, LockDescriptor, LockWitness, MeltQuote, MeltQuoteRequest, MeltRequest,
-    MeltResponse, MeltSpeed, MeltState, MerklePath, MerkleRootResponse, MerkleSubtreeResponse,
-    MintOutputSpec, MintQuote, MintQuoteRequest, MintQuoteState, MintRequest, MintResponse,
-    MonotonicCounterTracker, Network, NullifierState, P2pkWitness, RecoveryHintEnvelope,
-    RestoreRequest, SwapRequest, SwapResponse, TokenV1, TreeState,
-    ADDR_VERSION_MULTISIG_SQISIGN_L1, BEARER_LOCK_HASH, DEFAULT_RESTORE_GAP_LIMIT, DUST_FLOOR,
-    LOCK_TAG_HTLC, LOCK_TAG_HTLC_SHA256, MAX_CHECKSTATE_BATCH, MAX_MEMO_LEN, MAX_RESTORE_BATCH,
-    MAX_SWAP_INPUTS, MAX_URL_LEN, PK_LEN, SIG_LEN, SUITE_PQ_STARK_BLAKE3, TOKEN_VERSION_V1,
+    compute_nullifier, compute_spend_digest, compute_swap_bind_digest, decode_sub_seed_token,
+    decrypt_recovery_hint, derive_mint_claim_keypair, derive_multisig_keypair, derive_note_secret,
+    derive_send_note_secret, derive_sub_seed, encode_sub_seed_token, encrypt_recovery_hint,
+    generate_mnemonic_24, mnemonic_to_master_seed, parse_bech32m_for_network, parse_mnemonic_24,
+    sign_message, CheckStateRequest, CompactNote, CoreError, CustodyMode, FederationInfo, Hash32,
+    HintTag, HtlcLock, HtlcSha256Lock, HtlcWitness, LockAuthorization, LockDescriptor, LockWitness,
+    MeltQuote, MeltQuoteRequest, MeltRequest, MeltResponse, MeltSpeed, MeltState, MerklePath,
+    MerkleRootResponse, MerkleSubtreeResponse, MintOutputSpec, MintQuote, MintQuoteRequest,
+    MintQuoteState, MintRequest, MintResponse, MonotonicCounterTracker, Network, NullifierState,
+    P2pkWitness, RecoveryHintEnvelope, RestoreRequest, SwapRequest, SwapResponse, TokenV1,
+    TreeState, ADDR_VERSION_MULTISIG_SQISIGN_L1, BEARER_LOCK_HASH, DEFAULT_RESTORE_GAP_LIMIT,
+    DUST_FLOOR, LOCK_TAG_HTLC, LOCK_TAG_HTLC_SHA256, MAX_CHECKSTATE_BATCH, MAX_MEMO_LEN,
+    MAX_RESTORE_BATCH, MAX_SWAP_INPUTS, MAX_URL_LEN, PK_LEN, SIG_LEN, SUITE_PQ_STARK_BLAKE3,
+    TOKEN_VERSION_V1,
 };
 use scruple_cash_zk::{
     prove_swap_melt, InputNoteWitness, OutputNoteWitness, SwapMeltPublicInputs, SwapMeltWitness,
@@ -49,8 +50,9 @@ use crate::error::{WalletError, WalletResult};
 use crate::storage::{
     CompletedReceiveRecord, FederationRecord, HtlcSecretRecord, IssuedMintQuoteRef,
     PendingMeltRecord, PendingMintQuoteRecord, PendingOutputNote, PendingReceiveMode,
-    PendingReceiveRecord, PendingSendRecord, SentTokenRecord, SentTokenState, WalletData,
-    WalletNote, WalletNoteState, WalletStore, DEFAULT_SOFT_BALANCE_CAP_GRAINS,
+    PendingReceiveRecord, PendingSendRecord, ProvisionedSubSeedRecord, SentTokenRecord,
+    SentTokenState, SubSeedSlotStatus, WalletData, WalletNote, WalletNoteState, WalletStore,
+    DEFAULT_SOFT_BALANCE_CAP_GRAINS,
 };
 
 /// 1,024-leaf privacy subtree bucket height (`2^10 = 1,024`) per SIP-0002 §6.1 / §8.5.
@@ -307,6 +309,8 @@ struct RestoredHintCandidate {
 pub struct Wallet {
     store: WalletStore,
     data: WalletData,
+    /// Active 64-byte root seed: BIP-39 `master_seed_64` on primary wallets, or SIP-0003
+    /// `sub_seed_64` on isolated sub-seed wallets.
     master_seed: Zeroizing<[u8; 64]>,
     sqisign_keypair_cache: OnceLock<([u8; PK_LEN], Zeroizing<Vec<u8>>)>,
     http_client: OnceLock<reqwest::Client>,
@@ -371,7 +375,36 @@ impl Wallet {
         })
     }
 
-    /// Open an existing persisted wallet and enforce active `--network` match.
+    /// Initialize a new isolated wallet from a SIP-0003 `xslsubA...` sub-seed envelope.
+    ///
+    /// Strictly validates the `xslsubA...` envelope per SIP-0003 §3.4 (rejecting raw mnemonics,
+    /// raw hex, whitespace, index `0`, all-zero seeds, or invalid checksums). Fails if `wallet_dir`
+    /// already has a wallet. Never stores a master mnemonic on disk.
+    pub fn from_sub_seed(
+        wallet_dir: impl AsRef<Path>,
+        network: Network,
+        sub_seed_token: &str,
+        passphrase: Option<String>,
+        default_soft_cap_grains: Option<u64>,
+    ) -> WalletResult<Self> {
+        let decoded = decode_sub_seed_token(sub_seed_token)?;
+        let store = WalletStore::new(wallet_dir, passphrase);
+        ensure_no_wallet(&store)?;
+        let cap = default_soft_cap_grains.unwrap_or(DEFAULT_SOFT_BALANCE_CAP_GRAINS);
+        let data = WalletData::new_sub_seed(network, decoded.subseed_index, decoded.sub_seed, cap);
+        store.save(&data)?;
+        Ok(Self {
+            store,
+            data,
+            master_seed: Zeroizing::new(decoded.sub_seed),
+            sqisign_keypair_cache: OnceLock::new(),
+            http_client: OnceLock::new(),
+            privacy_http_client: OnceLock::new(),
+        })
+    }
+
+    /// Open an existing persisted wallet (primary mnemonic or SIP-0003 sub-seed) and enforce
+    /// active `--network` match.
     pub fn open(
         wallet_dir: impl AsRef<Path>,
         expected_network: Network,
@@ -385,8 +418,7 @@ impl Wallet {
                 actual: data.network.to_string(),
             });
         }
-        let mnemonic = parse_mnemonic_24(&data.mnemonic)?;
-        let master_seed = mnemonic_to_master_seed(&mnemonic, "");
+        let master_seed = data.resolve_root_seed()?;
         Ok(Self {
             store,
             data,
@@ -412,6 +444,12 @@ impl Wallet {
         let store = WalletStore::new(&wallet_dir, passphrase.clone());
         let mut wallet = if store.exists() {
             let existing = Self::open(&wallet_dir, network, passphrase)?;
+            if existing.is_sub_seed() {
+                return Err(WalletError::InvalidArgument(
+                    "existing wallet-dir is a sub-seed wallet, not a primary mnemonic wallet"
+                        .into(),
+                ));
+            }
             let parsed = parse_mnemonic_24(mnemonic_phrase)?;
             if existing.data.mnemonic != parsed.to_string() {
                 return Err(WalletError::InvalidArgument(
@@ -435,12 +473,206 @@ impl Wallet {
         Ok((wallet, summaries))
     }
 
+    /// Restore an isolated SIP-0003 sub-seed wallet from an `xslsubA...` envelope across one or
+    /// more federation URLs using standard two-pass privacy-padded `/v1/restore` + `/v1/checkstate`.
+    pub async fn restore_from_sub_seed(
+        wallet_dir: impl AsRef<Path>,
+        network: Network,
+        sub_seed_token: &str,
+        passphrase: Option<String>,
+        federation_urls: &[String],
+        gap_limit: Option<u32>,
+    ) -> WalletResult<(Self, Vec<RestoreSummary>)> {
+        let decoded = decode_sub_seed_token(sub_seed_token)?;
+        let store = WalletStore::new(&wallet_dir, passphrase.clone());
+        let mut wallet = if store.exists() {
+            let existing = Self::open(&wallet_dir, network, passphrase)?;
+            if !existing.is_sub_seed()
+                || existing.subseed_index() != Some(decoded.subseed_index)
+                || *existing.master_seed != decoded.sub_seed
+            {
+                return Err(WalletError::InvalidArgument(
+                    "existing wallet-dir has a different sub-seed".into(),
+                ));
+            }
+            existing
+        } else {
+            Self::from_sub_seed(&wallet_dir, network, sub_seed_token, passphrase, None)?
+        };
+
+        let gap = gap_limit.unwrap_or(DEFAULT_RESTORE_GAP_LIMIT).max(1);
+        let mut summaries = Vec::new();
+        for url in federation_urls {
+            let info = wallet
+                .join_federation(std::slice::from_ref(url), None)
+                .await?;
+            let summary = wallet.restore_federation(&info.federation_id, gap).await?;
+            summaries.push(summary);
+        }
+        Ok((wallet, summaries))
+    }
+
+    /// Targeted SIP-0003 §3.5 recovery of child slot `subseed_index` (`>= 1`) directly from a
+    /// master 24-word BIP-39 mnemonic. Persists ONLY the derived `sub_seed_64` and `subseed_index`
+    /// in `wallet_dir` — NEVER persists the master 24-word mnemonic.
+    pub async fn restore_sub_seed_from_mnemonic(
+        wallet_dir: impl AsRef<Path>,
+        network: Network,
+        mnemonic_phrase: &str,
+        subseed_index: u32,
+        passphrase: Option<String>,
+        federation_urls: &[String],
+        gap_limit: Option<u32>,
+    ) -> WalletResult<(Self, Vec<RestoreSummary>)> {
+        let mnemonic = parse_mnemonic_24(mnemonic_phrase)?;
+        let master_seed = mnemonic_to_master_seed(&mnemonic, "");
+        let sub_seed = derive_sub_seed(&master_seed, subseed_index)?;
+        let token = encode_sub_seed_token(subseed_index, &sub_seed)?;
+        drop(master_seed);
+        drop(sub_seed);
+        Self::restore_from_sub_seed(
+            wallet_dir,
+            network,
+            token.as_str(),
+            passphrase,
+            federation_urls,
+            gap_limit,
+        )
+        .await
+    }
+
     pub fn network(&self) -> Network {
         self.data.network
     }
 
+    /// Return `true` if this wallet is backed by a SIP-0003 sub-seed instead of a 24-word mnemonic.
+    pub fn is_sub_seed(&self) -> bool {
+        self.data.is_sub_seed()
+    }
+
+    /// Return the SIP-0003 child slot index (`>= 1`) for sub-seed wallets, or `None` for primary
+    /// mnemonic wallets.
+    pub fn subseed_index(&self) -> Option<u32> {
+        self.data.subseed_index
+    }
+
+    /// Return the 24-word BIP-39 mnemonic for primary wallets, or `""` for SIP-0003 sub-seed
+    /// wallets (prefer [`Self::mnemonic_opt`] when handling both wallet types).
     pub fn mnemonic(&self) -> &str {
         &self.data.mnemonic
+    }
+
+    /// Return `Some(mnemonic)` for primary 24-word BIP-39 wallets, or `None` for SIP-0003 sub-seed
+    /// wallets (which never persist a master mnemonic).
+    pub fn mnemonic_opt(&self) -> Option<&str> {
+        if self.is_sub_seed() || self.data.mnemonic.is_empty() {
+            None
+        } else {
+            Some(&self.data.mnemonic)
+        }
+    }
+
+    /// Deterministically derive a SIP-0003 `xslsubA...` provisioning envelope for child slot
+    /// `subseed_index` (`>= 1`).
+    ///
+    /// Refuses `subseed_index == 0` AND refuses if `self` is already a sub-seed wallet (enforcing
+    /// SIP-0003 §3.2 flat hierarchy and §3.5 primary-only allocation).
+    pub fn derive_sub_seed_token(&self, subseed_index: u32) -> WalletResult<Zeroizing<String>> {
+        if self.is_sub_seed() {
+            return Err(WalletError::InvalidArgument(
+                "sub-seed wallets cannot derive nested sub-seeds; provision slots only from the primary mnemonic wallet (SIP-0003)"
+                    .into(),
+            ));
+        }
+        let sub_seed = derive_sub_seed(&self.master_seed, subseed_index)?;
+        Ok(encode_sub_seed_token(subseed_index, &sub_seed)?)
+    }
+
+    /// Allocate the next sequential SIP-0003 child slot (`1, 2, 3, ...`) on a primary wallet,
+    /// persist non-secret slot metadata (`ACTIVE`, optional `label`, creation timestamp), and
+    /// return `(subseed_index, xslsubA_token)`.
+    ///
+    /// Refuses if `self` is already a sub-seed wallet.
+    pub fn provision_next_sub_seed(
+        &mut self,
+        label: Option<String>,
+    ) -> WalletResult<(u32, Zeroizing<String>)> {
+        if self.is_sub_seed() {
+            return Err(WalletError::InvalidArgument(
+                "sub-seed wallets cannot provision nested sub-seeds; provision slots only from the primary mnemonic wallet (SIP-0003)"
+                    .into(),
+            ));
+        }
+        let mut idx = self.data.next_subseed_index.max(1);
+        while self.data.provisioned_subseeds.contains_key(&idx) {
+            idx = idx.checked_add(1).ok_or(CoreError::CounterExhausted)?;
+        }
+        let token = self.derive_sub_seed_token(idx)?;
+        let record = ProvisionedSubSeedRecord {
+            subseed_index: idx,
+            label: label.unwrap_or_default(),
+            created_unix: current_unix_secs(0),
+            status: SubSeedSlotStatus::Active,
+        };
+        self.data.provisioned_subseeds.insert(idx, record);
+        self.data.next_subseed_index = idx.saturating_add(1);
+        self.save()?;
+        Ok((idx, token))
+    }
+
+    /// Record or update the status (`ACTIVE`, `RETIRED`, `COMPROMISED`) and optional label of a
+    /// SIP-0003 child slot on a primary wallet (SIP-0003 §3.5). Advances `next_subseed_index` past
+    /// `subseed_index` so retired or compromised slots are never auto-reassigned.
+    pub fn set_sub_seed_status(
+        &mut self,
+        subseed_index: u32,
+        status: SubSeedSlotStatus,
+        label: Option<String>,
+    ) -> WalletResult<ProvisionedSubSeedRecord> {
+        if self.is_sub_seed() {
+            return Err(WalletError::InvalidArgument(
+                "sub-seed wallets do not manage child sub-seed slots".into(),
+            ));
+        }
+        if subseed_index == 0 {
+            return Err(WalletError::Core(CoreError::InvalidSubSeedIndex(0)));
+        }
+        let now = current_unix_secs(0);
+        let rec = self
+            .data
+            .provisioned_subseeds
+            .entry(subseed_index)
+            .and_modify(|existing| {
+                existing.status = status;
+                if let Some(ref lbl) = label {
+                    existing.label = lbl.clone();
+                }
+            })
+            .or_insert_with(|| ProvisionedSubSeedRecord {
+                subseed_index,
+                label: label.unwrap_or_default(),
+                created_unix: now,
+                status,
+            })
+            .clone();
+        let min_next = subseed_index.saturating_add(1);
+        if self.data.next_subseed_index < min_next {
+            self.data.next_subseed_index = min_next;
+        }
+        self.save()?;
+        Ok(rec)
+    }
+
+    /// Return non-secret metadata for all SIP-0003 child slots provisioned from this primary wallet,
+    /// sorted ascending by `subseed_index`.
+    pub fn provisioned_subseeds(&self) -> Vec<ProvisionedSubSeedRecord> {
+        self.data.provisioned_subseeds.values().cloned().collect()
+    }
+
+    /// Return the next sequential SIP-0003 slot index that [`Self::provision_next_sub_seed`] will
+    /// allocate on a primary wallet (`>= 1`).
+    pub fn next_subseed_index(&self) -> u32 {
+        self.data.next_subseed_index.max(1)
     }
 
     pub fn data(&self) -> &WalletData {
@@ -7680,5 +7912,172 @@ mod tests {
         )
         .expect("3-of-4 upgraded guardians must advertise htlc_preimage_disclosure");
         assert!(quorum_disclosed.htlc_preimage_disclosure);
+    }
+
+    #[test]
+    fn sip_0003_sub_seed_provisioning_isolation_and_primary_only_rules() {
+        // Vector B zero-entropy 24-word mnemonic from SIP-0003 §3.6.
+        let phrase = format!("{}art", "abandon ".repeat(23));
+        const VECTOR_B_SLOT_1: &str = "xslsubAAQEAAADdpX_NsIenK_CIWQ_HLRGyCgtodNE-VFvfCY84YGHNXLWcRfBX9mbMQwZggJTZOcRZyI6kpfeihbg7KWuUha0QA87XVQ";
+
+        let primary_dir = tempfile::tempdir().unwrap();
+        let mut primary = Wallet::from_mnemonic(
+            primary_dir.path(),
+            Network::Devnet,
+            &phrase,
+            Some("primary-pass".into()),
+            None,
+        )
+        .unwrap();
+        assert!(!primary.is_sub_seed());
+        assert_eq!(primary.subseed_index(), None);
+        assert_eq!(primary.mnemonic_opt(), Some(phrase.as_str()));
+
+        // Index 0 is strictly rejected.
+        assert!(matches!(
+            primary.derive_sub_seed_token(0),
+            Err(WalletError::Core(CoreError::InvalidSubSeedIndex(0)))
+        ));
+        assert!(matches!(
+            primary.set_sub_seed_status(0, SubSeedSlotStatus::Retired, None),
+            Err(WalletError::Core(CoreError::InvalidSubSeedIndex(0)))
+        ));
+
+        // Slot 1 matches SIP-0003 Vector B bit-for-bit.
+        let derived_1 = primary.derive_sub_seed_token(1).unwrap();
+        assert_eq!(derived_1.as_str(), VECTOR_B_SLOT_1);
+
+        // Sequential allocation persists metadata and advances next_subseed_index.
+        let (idx1, tok1) = primary
+            .provision_next_sub_seed(Some("agent-alpha".into()))
+            .unwrap();
+        assert_eq!(idx1, 1);
+        assert_eq!(tok1.as_str(), VECTOR_B_SLOT_1);
+        let (idx2, tok2) = primary
+            .provision_next_sub_seed(Some("mobile-phone".into()))
+            .unwrap();
+        assert_eq!(idx2, 2);
+        assert_ne!(tok1.as_str(), tok2.as_str());
+        assert_eq!(primary.next_subseed_index(), 3);
+
+        // Marking slot 4 retired advances next_subseed_index to 5 so slot 4 is never reused.
+        let rec4 = primary
+            .set_sub_seed_status(4, SubSeedSlotStatus::Compromised, Some("lost-vps".into()))
+            .unwrap();
+        assert_eq!(rec4.status, SubSeedSlotStatus::Compromised);
+        assert_eq!(rec4.label, "lost-vps");
+        assert_eq!(primary.next_subseed_index(), 5);
+        let (idx5, _tok5) = primary.provision_next_sub_seed(None).unwrap();
+        assert_eq!(idx5, 5);
+
+        // Metadata survives reopen (and contains no derived sub-seed secrets).
+        let primary_pk = primary.sqisign_pubkey();
+        drop(primary);
+        let reopened_primary = Wallet::open(
+            primary_dir.path(),
+            Network::Devnet,
+            Some("primary-pass".into()),
+        )
+        .unwrap();
+        assert_eq!(reopened_primary.sqisign_pubkey(), primary_pk);
+        assert_eq!(reopened_primary.provisioned_subseeds().len(), 4);
+        assert_eq!(reopened_primary.next_subseed_index(), 6);
+
+        // Initialize sub-seed wallets for slots 1 & 2.
+        let sub1_dir = tempfile::tempdir().unwrap();
+        let sub2_dir = tempfile::tempdir().unwrap();
+        let mut sub1 = Wallet::from_sub_seed(
+            sub1_dir.path(),
+            Network::Devnet,
+            tok1.as_str(),
+            None,
+            Some(1_000_000),
+        )
+        .unwrap();
+        let sub2 = Wallet::from_sub_seed(
+            sub2_dir.path(),
+            Network::Devnet,
+            tok2.as_str(),
+            Some("sub2-pass".into()),
+            None,
+        )
+        .unwrap();
+
+        assert!(sub1.is_sub_seed());
+        assert_eq!(sub1.subseed_index(), Some(1));
+        assert_eq!(sub1.mnemonic_opt(), None);
+        assert_eq!(sub1.mnemonic(), "");
+        assert!(sub2.is_sub_seed());
+        assert_eq!(sub2.subseed_index(), Some(2));
+        assert_eq!(sub2.mnemonic_opt(), None);
+
+        // Key-space isolation: primary, slot 1, and slot 2 all derive distinct SQIsign pubkeys.
+        let sub1_pk = sub1.sqisign_pubkey();
+        let sub2_pk = sub2.sqisign_pubkey();
+        assert_ne!(primary_pk, sub1_pk);
+        assert_ne!(primary_pk, sub2_pk);
+        assert_ne!(sub1_pk, sub2_pk);
+
+        // On-disk sub-seed wallet JSON MUST NEVER contain the master mnemonic.
+        let sub1_raw = std::fs::read_to_string(sub1.store.path()).unwrap();
+        assert!(!sub1_raw.contains("abandon"));
+        assert!(!sub1_raw.contains("\"mnemonic\""));
+
+        // SIP-0003 §3.2 / §3.5: sub-seed wallets MUST refuse deriving or provisioning nested sub-seeds.
+        assert!(matches!(
+            sub1.derive_sub_seed_token(1),
+            Err(WalletError::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            sub1.provision_next_sub_seed(Some("nested".into())),
+            Err(WalletError::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            sub1.set_sub_seed_status(1, SubSeedSlotStatus::Retired, None),
+            Err(WalletError::InvalidArgument(_))
+        ));
+
+        // Refuses overwriting existing sub-seed wallet (even with the same token).
+        let before = std::fs::read(sub1.store.path()).unwrap();
+        drop(sub1);
+        assert!(matches!(
+            Wallet::from_sub_seed(sub1_dir.path(), Network::Devnet, tok1.as_str(), None, None),
+            Err(WalletError::Storage(_))
+        ));
+        assert!(matches!(
+            Wallet::from_sub_seed(sub1_dir.path(), Network::Devnet, tok2.as_str(), None, None),
+            Err(WalletError::Storage(_))
+        ));
+        assert_eq!(
+            std::fs::read(sub1_dir.path().join("wallet.json")).unwrap(),
+            before
+        );
+
+        // Reopen preserves identical sub-seed identity & SQIsign pubkey.
+        let reopened_sub1 = Wallet::open(sub1_dir.path(), Network::Devnet, None).unwrap();
+        assert!(reopened_sub1.is_sub_seed());
+        assert_eq!(reopened_sub1.subseed_index(), Some(1));
+        assert_eq!(reopened_sub1.sqisign_pubkey(), sub1_pk);
+
+        // Strict §3.4 rejection on `from_sub_seed`: refuses mnemonic, hex, whitespace, bad checksum.
+        let bad_dir = tempfile::tempdir().unwrap();
+        for invalid in [
+            phrase.as_str(),
+            &"11".repeat(64),
+            &format!(" {}", tok1.as_str()),
+            &format!("{}\n", tok1.as_str()),
+            "scashA_not_a_subseed",
+        ] {
+            let err = Wallet::from_sub_seed(bad_dir.path(), Network::Devnet, invalid, None, None);
+            assert!(matches!(
+                err,
+                Err(WalletError::Core(CoreError::InvalidSubSeedToken(_)))
+            ));
+            // Never echo secret input in error message.
+            let msg = err.err().unwrap().to_string();
+            assert!(!msg.contains(tok1.as_str()));
+            assert!(!msg.contains("abandon"));
+        }
+        assert!(!bad_dir.path().join("wallet.json").exists());
     }
 }
