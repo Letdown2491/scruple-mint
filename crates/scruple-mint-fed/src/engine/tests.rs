@@ -5917,6 +5917,7 @@ fn pr1_review_active_utxo_reservations_in_builders_and_anti_zombie() {
         rbf_count: 0,
         change_leaf_indices: Vec::new(),
         refund_leaf_index: None,
+        claimed_htlc_preimages: Vec::new(),
         last_epoch_id: 0,
         last_epoch_timestamp: ts,
         guardian_sigs: Vec::new(),
@@ -11263,4 +11264,818 @@ fn htlc_sha256_info_advertisement_rolling_upgrade_toggle_claim_and_refund() {
     // Refund at/after locktime succeeds!
     let refund_resp = fx_enabled.engine.swap(req_refund).unwrap();
     assert_eq!(refund_resp.leaf_indices.len(), 1);
+}
+
+#[test]
+fn htlc_preimage_disclosure_swap_refund_bearer_guard_pruning_and_melt_restriction() {
+    let fx = build_fixture(
+        Network::Devnet,
+        3,
+        4,
+        FedStorage::in_memory().unwrap(),
+        TestDigestStarkVerifier,
+        |cfg| {
+            cfg.enable_sha256_htlc = true;
+            cfg.tree_sunset_secs = 10;
+        },
+    );
+    let fed_id = fx.engine.federation_id();
+    let ts_start = fx.engine.info().unwrap().epoch_timestamp;
+
+    let (rx_pk, rx_sk) = generate_keypair_from_seed([0xD1; 32]);
+    let (rf_pk, rf_sk) = generate_keypair_from_seed([0xD2; 32]);
+    let preimage_02 = [0x22u8; 32];
+    let preimage_03 = [0x33u8; 32];
+    let locktime = ts_start + 200;
+
+    let lock_02 = HtlcLock {
+        htlc_digest: compute_htlc_digest(&preimage_02),
+        receiver_pk: rx_pk,
+        locktime,
+        refund_pk: rf_pk,
+    };
+    let lock_03 = HtlcSha256Lock {
+        htlc_digest: compute_htlc_sha256_digest(&preimage_03),
+        receiver_pk: rx_pk,
+        locktime,
+        refund_pk: rf_pk,
+    };
+
+    let (note_bearer, _, mint_bearer) =
+        fund_and_mint_note(&fx, 40_000, [0xD3; 32], BEARER_LOCK_HASH, false);
+    let (note_02, _, mint_02) =
+        fund_and_mint_note(&fx, 40_000, [0xD4; 32], lock_02.lock_hash(), false);
+    let (note_03, _, mint_03) =
+        fund_and_mint_note(&fx, 40_000, [0xD5; 32], lock_03.lock_hash(), false);
+    let (note_refund, _, mint_refund) =
+        fund_and_mint_note(&fx, 40_000, [0xD6; 32], lock_02.lock_hash(), false);
+    let (note_unspent, _, _) =
+        fund_and_mint_note(&fx, 40_000, [0xD7; 32], lock_02.lock_hash(), false);
+    let (note_melt_claim, _, mint_melt_claim) =
+        fund_and_mint_note(&fx, 50_000, [0xD8; 32], lock_03.lock_hash(), false);
+    let (note_melt_refund, _, mint_melt_refund) =
+        fund_and_mint_note(&fx, 50_000, [0xD9; 32], lock_02.lock_hash(), false);
+
+    let nf_bearer = note_bearer.nullifier().unwrap();
+    let nf_02 = note_02.nullifier().unwrap();
+    let nf_03 = note_03.nullifier().unwrap();
+    let nf_refund = note_refund.nullifier().unwrap();
+    let nf_unspent = note_unspent.nullifier().unwrap();
+
+    // 1. Before any spend: checkstate returns UNSPENT and omits `preimages`.
+    let cs_before = fx
+        .engine
+        .check_state(CheckStateRequest {
+            tree_id: 0,
+            nullifiers: vec![nf_bearer, nf_02, nf_03, nf_refund, nf_unspent],
+        })
+        .unwrap();
+    assert_eq!(cs_before.states, vec![NullifierState::Unspent; 5]);
+    assert!(cs_before.preimages.is_empty());
+    assert!(!serde_json::to_string(&cs_before)
+        .unwrap()
+        .contains("preimages"));
+
+    // 2. Bearer spend with an attached spurious HTLC Claim witness on input 0 MUST NOT record a
+    //    bogus preimage in HTLC_PREIMAGES_TABLE!
+    {
+        let cm_out = Note::new_bearer(fed_id, 0, 39_999, [0xE0; 32])
+            .unwrap()
+            .commitment()
+            .unwrap();
+        let bd = compute_swap_bind_digest("req_bearer_spurious", &[]);
+        let stmt = SwapMeltStatement {
+            federation_id: fed_id,
+            in_tree_id: 0,
+            out_tree_id: 0,
+            anchor_root: mint_bearer.new_root,
+            nullifiers: vec![nf_bearer],
+            out_commitments: vec![cm_out],
+            in_lock_hashes: vec![BEARER_LOCK_HASH],
+            melt_amount: 0,
+            fee: 1,
+            bind_digest: bd,
+        };
+        let req = SwapRequest {
+            request_id: "req_bearer_spurious".into(),
+            in_tree_id: 0,
+            out_tree_id: 0,
+            anchor_root: mint_bearer.new_root,
+            nullifiers: vec![nf_bearer],
+            out_commitments: vec![cm_out],
+            in_lock_hashes: vec![BEARER_LOCK_HASH],
+            fee: 1,
+            bind_digest: bd,
+            stark_proof_b64: BASE64_STD.encode(TestDigestStarkVerifier::make_test_proof(&stmt)),
+            lock_witnesses: vec![LockAuthorization {
+                input_index: 0,
+                descriptor: LockDescriptor::Htlc(lock_02.clone()),
+                witness: LockWitness::Htlc(HtlcWitness::Claim {
+                    preimage: [0xEE; 32],
+                    sig: [0x00; scruple_cash_core::SIG_LEN],
+                }),
+            }],
+            recovery_hints: vec![],
+        };
+        fx.engine.swap(req).unwrap();
+    }
+
+    // 3. Claim 0x02 HTLC via swap, also appending a duplicate bogus `input_index: 0` entry after
+    //    the valid witness: only the verified preimage_02 must be stored!
+    {
+        let cm_out = Note::new_bearer(fed_id, 0, 39_999, [0xE1; 32])
+            .unwrap()
+            .commitment()
+            .unwrap();
+        let bd = compute_swap_bind_digest("req_claim_02", &[]);
+        let sd = compute_spend_digest(&fed_id, 0, 0, &[nf_02], &[cm_out], 0, 1, &bd).unwrap();
+        let stmt = SwapMeltStatement {
+            federation_id: fed_id,
+            in_tree_id: 0,
+            out_tree_id: 0,
+            anchor_root: mint_02.new_root,
+            nullifiers: vec![nf_02],
+            out_commitments: vec![cm_out],
+            in_lock_hashes: vec![lock_02.lock_hash()],
+            melt_amount: 0,
+            fee: 1,
+            bind_digest: bd,
+        };
+        let req = SwapRequest {
+            request_id: "req_claim_02".into(),
+            in_tree_id: 0,
+            out_tree_id: 0,
+            anchor_root: mint_02.new_root,
+            nullifiers: vec![nf_02],
+            out_commitments: vec![cm_out],
+            in_lock_hashes: vec![lock_02.lock_hash()],
+            fee: 1,
+            bind_digest: bd,
+            stark_proof_b64: BASE64_STD.encode(TestDigestStarkVerifier::make_test_proof(&stmt)),
+            lock_witnesses: vec![
+                LockAuthorization {
+                    input_index: 0,
+                    descriptor: LockDescriptor::Htlc(lock_02.clone()),
+                    witness: LockWitness::Htlc(HtlcWitness::Claim {
+                        preimage: preimage_02,
+                        sig: sign_message(&rx_sk, &sd).unwrap(),
+                    }),
+                },
+                LockAuthorization {
+                    input_index: 0,
+                    descriptor: LockDescriptor::Htlc(lock_02.clone()),
+                    witness: LockWitness::Htlc(HtlcWitness::Claim {
+                        preimage: [0xFF; 32],
+                        sig: [0x00; scruple_cash_core::SIG_LEN],
+                    }),
+                },
+            ],
+            recovery_hints: vec![],
+        };
+        fx.engine.swap(req).unwrap();
+    }
+
+    // 4. Claim 0x03 SHA-256 HTLC via swap.
+    {
+        let cm_out = Note::new_bearer(fed_id, 0, 39_999, [0xE2; 32])
+            .unwrap()
+            .commitment()
+            .unwrap();
+        let bd = compute_swap_bind_digest("req_claim_03", &[]);
+        let sd = compute_spend_digest(&fed_id, 0, 0, &[nf_03], &[cm_out], 0, 1, &bd).unwrap();
+        let stmt = SwapMeltStatement {
+            federation_id: fed_id,
+            in_tree_id: 0,
+            out_tree_id: 0,
+            anchor_root: mint_03.new_root,
+            nullifiers: vec![nf_03],
+            out_commitments: vec![cm_out],
+            in_lock_hashes: vec![lock_03.lock_hash()],
+            melt_amount: 0,
+            fee: 1,
+            bind_digest: bd,
+        };
+        let req = SwapRequest {
+            request_id: "req_claim_03".into(),
+            in_tree_id: 0,
+            out_tree_id: 0,
+            anchor_root: mint_03.new_root,
+            nullifiers: vec![nf_03],
+            out_commitments: vec![cm_out],
+            in_lock_hashes: vec![lock_03.lock_hash()],
+            fee: 1,
+            bind_digest: bd,
+            stark_proof_b64: BASE64_STD.encode(TestDigestStarkVerifier::make_test_proof(&stmt)),
+            lock_witnesses: vec![LockAuthorization {
+                input_index: 0,
+                descriptor: LockDescriptor::HtlcSha256(lock_03.clone()),
+                witness: LockWitness::HtlcSha256(HtlcWitness::Claim {
+                    preimage: preimage_03,
+                    sig: sign_message(&rx_sk, &sd).unwrap(),
+                }),
+            }],
+            recovery_hints: vec![],
+        };
+        fx.engine.swap(req).unwrap();
+    }
+
+    // 5. Live `/v1/melt/xsl` MUST reject HTLC `Claim` witnesses (`pre_validate_melt` & `melt`)!
+    {
+        let payout_addr =
+            format_address_bech32m(Network::Devnet, ADDR_VERSION_SQISIGN_L1, &[0x99; 32]);
+        let mq = fx
+            .engine
+            .create_melt_quote(MeltQuoteRequest {
+                address: payout_addr.clone(),
+                amount_grains: 20_000,
+                speed: MeltSpeed::Batched,
+            })
+            .unwrap();
+        let melt_amount = mq.amount_grains + mq.fee_reserve_grains;
+        let nf = note_melt_claim.nullifier().unwrap();
+        let cm_chg = Note::new_bearer(fed_id, 0, note_melt_claim.amount - melt_amount, [0xE3; 32])
+            .unwrap()
+            .commitment()
+            .unwrap();
+        let bd = compute_melt_bind_digest(
+            "req_melt_htlc_claim",
+            &mq.quote_id,
+            ADDR_VERSION_SQISIGN_L1,
+            &[0x99; 32],
+            mq.amount_grains,
+            &[0u8; 32],
+            &BEARER_LOCK_HASH,
+            &[],
+        );
+        let sd =
+            compute_spend_digest(&fed_id, 0, 0, &[nf], &[cm_chg], melt_amount, 0, &bd).unwrap();
+        let stmt = SwapMeltStatement {
+            federation_id: fed_id,
+            in_tree_id: 0,
+            out_tree_id: 0,
+            anchor_root: mint_melt_claim.new_root,
+            nullifiers: vec![nf],
+            out_commitments: vec![cm_chg],
+            in_lock_hashes: vec![lock_03.lock_hash()],
+            melt_amount,
+            fee: 0,
+            bind_digest: bd,
+        };
+        let melt_req = MeltRequest {
+            request_id: "req_melt_htlc_claim".into(),
+            quote_id: mq.quote_id,
+            in_tree_id: 0,
+            out_tree_id: 0,
+            anchor_root: mint_melt_claim.new_root,
+            nullifiers: vec![nf],
+            out_commitments: vec![cm_chg],
+            in_lock_hashes: vec![lock_03.lock_hash()],
+            fee: 0,
+            bind_digest: bd,
+            stark_proof_b64: BASE64_STD.encode(TestDigestStarkVerifier::make_test_proof(&stmt)),
+            lock_witnesses: vec![LockAuthorization {
+                input_index: 0,
+                descriptor: LockDescriptor::HtlcSha256(lock_03.clone()),
+                witness: LockWitness::HtlcSha256(HtlcWitness::Claim {
+                    preimage: preimage_03,
+                    sig: sign_message(&rx_sk, &sd).unwrap(),
+                }),
+            }],
+            refund_note_id: None,
+            refund_lock_hash: None,
+            refund_recovery_hint: None,
+            recovery_hints: vec![],
+        };
+        assert!(matches!(
+            fx.engine.pre_validate_melt(&melt_req),
+            Err(FedError::LockVerificationFailed(_))
+        ));
+        assert!(matches!(
+            fx.engine.melt(melt_req),
+            Err(FedError::LockVerificationFailed(_))
+        ));
+    }
+
+    // 6. Advance clock past locktime: refund via swap (stores NO preimage) and refund via melt (allowed!).
+    fx.engine
+        .set_consensus_timestamp_for_test(locktime + 10)
+        .unwrap();
+    {
+        let cm_out = Note::new_bearer(fed_id, 0, 39_999, [0xE4; 32])
+            .unwrap()
+            .commitment()
+            .unwrap();
+        let bd = compute_swap_bind_digest("req_refund_02", &[]);
+        let sd = compute_spend_digest(&fed_id, 0, 0, &[nf_refund], &[cm_out], 0, 1, &bd).unwrap();
+        let stmt = SwapMeltStatement {
+            federation_id: fed_id,
+            in_tree_id: 0,
+            out_tree_id: 0,
+            anchor_root: mint_refund.new_root,
+            nullifiers: vec![nf_refund],
+            out_commitments: vec![cm_out],
+            in_lock_hashes: vec![lock_02.lock_hash()],
+            melt_amount: 0,
+            fee: 1,
+            bind_digest: bd,
+        };
+        let req = SwapRequest {
+            request_id: "req_refund_02".into(),
+            in_tree_id: 0,
+            out_tree_id: 0,
+            anchor_root: mint_refund.new_root,
+            nullifiers: vec![nf_refund],
+            out_commitments: vec![cm_out],
+            in_lock_hashes: vec![lock_02.lock_hash()],
+            fee: 1,
+            bind_digest: bd,
+            stark_proof_b64: BASE64_STD.encode(TestDigestStarkVerifier::make_test_proof(&stmt)),
+            lock_witnesses: vec![LockAuthorization {
+                input_index: 0,
+                descriptor: LockDescriptor::Htlc(lock_02.clone()),
+                witness: LockWitness::Htlc(HtlcWitness::Refund {
+                    sig: sign_message(&rf_sk, &sd).unwrap(),
+                }),
+            }],
+            recovery_hints: vec![],
+        };
+        fx.engine.swap(req).unwrap();
+    }
+
+    // Refund witness on `/v1/melt/xsl` IS permitted after locktime!
+    {
+        let payout_addr =
+            format_address_bech32m(Network::Devnet, ADDR_VERSION_SQISIGN_L1, &[0x98; 32]);
+        let mq = fx
+            .engine
+            .create_melt_quote(MeltQuoteRequest {
+                address: payout_addr.clone(),
+                amount_grains: 20_000,
+                speed: MeltSpeed::Batched,
+            })
+            .unwrap();
+        let melt_amount = mq.amount_grains + mq.fee_reserve_grains;
+        let nf = note_melt_refund.nullifier().unwrap();
+        let cm_chg = Note::new_bearer(fed_id, 0, note_melt_refund.amount - melt_amount, [0xE5; 32])
+            .unwrap()
+            .commitment()
+            .unwrap();
+        let bd = compute_melt_bind_digest(
+            "req_melt_htlc_refund",
+            &mq.quote_id,
+            ADDR_VERSION_SQISIGN_L1,
+            &[0x98; 32],
+            mq.amount_grains,
+            &[0u8; 32],
+            &BEARER_LOCK_HASH,
+            &[],
+        );
+        let sd =
+            compute_spend_digest(&fed_id, 0, 0, &[nf], &[cm_chg], melt_amount, 0, &bd).unwrap();
+        let stmt = SwapMeltStatement {
+            federation_id: fed_id,
+            in_tree_id: 0,
+            out_tree_id: 0,
+            anchor_root: mint_melt_refund.new_root,
+            nullifiers: vec![nf],
+            out_commitments: vec![cm_chg],
+            in_lock_hashes: vec![lock_02.lock_hash()],
+            melt_amount,
+            fee: 0,
+            bind_digest: bd,
+        };
+        let melt_req = MeltRequest {
+            request_id: "req_melt_htlc_refund".into(),
+            quote_id: mq.quote_id,
+            in_tree_id: 0,
+            out_tree_id: 0,
+            anchor_root: mint_melt_refund.new_root,
+            nullifiers: vec![nf],
+            out_commitments: vec![cm_chg],
+            in_lock_hashes: vec![lock_02.lock_hash()],
+            fee: 0,
+            bind_digest: bd,
+            stark_proof_b64: BASE64_STD.encode(TestDigestStarkVerifier::make_test_proof(&stmt)),
+            lock_witnesses: vec![LockAuthorization {
+                input_index: 0,
+                descriptor: LockDescriptor::Htlc(lock_02.clone()),
+                witness: LockWitness::Htlc(HtlcWitness::Refund {
+                    sig: sign_message(&rf_sk, &sd).unwrap(),
+                }),
+            }],
+            refund_note_id: None,
+            refund_lock_hash: None,
+            refund_recovery_hint: None,
+            recovery_hints: vec![],
+        };
+        let mresp = fx.engine.melt(melt_req).unwrap();
+        assert!(matches!(
+            mresp.state,
+            MeltState::Pending | MeltState::AwaitingRefill
+        ));
+    }
+
+    // 7. Mixed checkstate query verifies exact index alignment:
+    //    [bearer(SPENT/None), 0x02(SPENT/Some(p02)), 0x03(SPENT/Some(p03)), refund(SPENT/None), unspent(UNSPENT/None)].
+    let cs_mixed = fx
+        .engine
+        .check_state(CheckStateRequest {
+            tree_id: 0,
+            nullifiers: vec![nf_bearer, nf_02, nf_03, nf_refund, nf_unspent],
+        })
+        .unwrap();
+    assert_eq!(
+        cs_mixed.states,
+        vec![
+            NullifierState::Spent,
+            NullifierState::Spent,
+            NullifierState::Spent,
+            NullifierState::Spent,
+            NullifierState::Unspent,
+        ]
+    );
+    assert_eq!(
+        cs_mixed.preimages,
+        vec![None, Some(preimage_02), Some(preimage_03), None, None]
+    );
+
+    // Bearer-only and refund-only checkstate omits `preimages` completely from JSON!
+    let cs_no_pre = fx
+        .engine
+        .check_state(CheckStateRequest {
+            tree_id: 0,
+            nullifiers: vec![nf_bearer, nf_refund, nf_unspent],
+        })
+        .unwrap();
+    assert!(cs_no_pre.preimages.is_empty());
+    assert!(!serde_json::to_string(&cs_no_pre)
+        .unwrap()
+        .contains("preimages"));
+
+    // 8. Sunset tree pruning removes HTLC_PREIMAGES_TABLE entries alongside SPENT_NULLIFIERS_TABLE!
+    //    (First clear the pending refund melt on Tree 0 by testing pruning on a clean tree fixture.)
+    let fx_prune = build_fixture(
+        Network::Devnet,
+        3,
+        4,
+        FedStorage::in_memory().unwrap(),
+        TestDigestStarkVerifier,
+        |cfg| {
+            cfg.enable_sha256_htlc = true;
+            cfg.tree_sunset_secs = 10;
+        },
+    );
+    let fed_p = fx_prune.engine.federation_id();
+    let (n_p, _, m_p) =
+        fund_and_mint_note(&fx_prune, 30_000, [0xF1; 32], lock_03.lock_hash(), false);
+    let nf_p = n_p.nullifier().unwrap();
+    let cm_p = Note::new_bearer(fed_p, 0, 29_999, [0xF2; 32])
+        .unwrap()
+        .commitment()
+        .unwrap();
+    let bd_p = compute_swap_bind_digest("req_prune_claim", &[]);
+    let sd_p = compute_spend_digest(&fed_p, 0, 0, &[nf_p], &[cm_p], 0, 1, &bd_p).unwrap();
+    let stmt_p = SwapMeltStatement {
+        federation_id: fed_p,
+        in_tree_id: 0,
+        out_tree_id: 0,
+        anchor_root: m_p.new_root,
+        nullifiers: vec![nf_p],
+        out_commitments: vec![cm_p],
+        in_lock_hashes: vec![lock_03.lock_hash()],
+        melt_amount: 0,
+        fee: 1,
+        bind_digest: bd_p,
+    };
+    fx_prune
+        .engine
+        .swap(SwapRequest {
+            request_id: "req_prune_claim".into(),
+            in_tree_id: 0,
+            out_tree_id: 0,
+            anchor_root: m_p.new_root,
+            nullifiers: vec![nf_p],
+            out_commitments: vec![cm_p],
+            in_lock_hashes: vec![lock_03.lock_hash()],
+            fee: 1,
+            bind_digest: bd_p,
+            stark_proof_b64: BASE64_STD.encode(TestDigestStarkVerifier::make_test_proof(&stmt_p)),
+            lock_witnesses: vec![LockAuthorization {
+                input_index: 0,
+                descriptor: LockDescriptor::HtlcSha256(lock_03),
+                witness: LockWitness::HtlcSha256(HtlcWitness::Claim {
+                    preimage: preimage_03,
+                    sig: sign_message(&rx_sk, &sd_p).unwrap(),
+                }),
+            }],
+            recovery_hints: vec![],
+        })
+        .unwrap();
+    assert_eq!(
+        fx_prune
+            .engine
+            .storage
+            .htlc_preimage_count_for_tree(0)
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        fx_prune.engine.maybe_rotate_active_tree(true).unwrap(),
+        Some(1)
+    );
+    let ts_now = fx_prune.engine.info().unwrap().epoch_timestamp;
+    fx_prune
+        .engine
+        .set_consensus_timestamp_for_test(ts_now + 20)
+        .unwrap();
+    let _snap = fx_prune.engine.prune_sunset_tree(0).unwrap();
+    assert_eq!(
+        fx_prune
+            .engine
+            .storage
+            .htlc_preimage_count_for_tree(0)
+            .unwrap(),
+        0,
+        "pruning sunset tree 0 must wipe HTLC_PREIMAGES_TABLE partition"
+    );
+    let cs_pruned = fx_prune
+        .engine
+        .check_state(CheckStateRequest {
+            tree_id: 0,
+            nullifiers: vec![nf_p],
+        })
+        .unwrap();
+    assert_eq!(cs_pruned.states, vec![NullifierState::Pruned]);
+    assert!(cs_pruned.preimages.is_empty());
+}
+
+#[test]
+fn in_place_upgrade_backfills_pre_upgrade_pending_htlc_claim_melt_and_allows_idempotent_retry() {
+    use crate::distributed::BftProposal;
+
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("fed-upgrade.redb");
+
+    let fx = build_fixture(
+        Network::Devnet,
+        3,
+        4,
+        FedStorage::open(&db_path).unwrap(),
+        TestDigestStarkVerifier,
+        |cfg| {
+            cfg.enable_sha256_htlc = true;
+        },
+    );
+    let fed_id = fx.engine.federation_id();
+
+    let (rx_pk, rx_sk) = generate_keypair_from_seed([0xB1; 32]);
+    let (rf_pk, _) = generate_keypair_from_seed([0xB2; 32]);
+    let preimage = [0x6Cu8; 32];
+    let lock = HtlcSha256Lock {
+        htlc_digest: compute_htlc_sha256_digest(&preimage),
+        receiver_pk: rx_pk,
+        locktime: 1_800_000_600,
+        refund_pk: rf_pk,
+    };
+
+    // Fund Hot Pool + mint an 0x03 HTLC note.
+    let hot_addr = fx.engine.info().unwrap().custody.hot_pool_addrs[0].clone();
+    let (_, hot_h) = parse_bech32m_for_network(&hot_addr, Network::Devnet).unwrap();
+    fx.rpc
+        .credit_confirmed_outputs(vec![Output::new_v2(hot_h, 200_000)]);
+    fx.rpc.mine_empty_blocks(2);
+    fx.engine.sync_vault_utxos_from_l1().unwrap();
+
+    let (note, _, mint_resp) = fund_and_mint_note(&fx, 50_000, [0xB3; 32], lock.lock_hash(), false);
+
+    // Build a valid HTLC-claim MeltRequest and commit it via `apply_melt_in_wtx` + `BFT_LOG_TABLE`
+    // as a pre-upgrade binary would have done, then clear `claimed_htlc_preimages` on disk!
+    let payout_addr = format_address_bech32m(Network::Devnet, ADDR_VERSION_SQISIGN_L1, &[0x97; 32]);
+    let mq = fx
+        .engine
+        .create_melt_quote(MeltQuoteRequest {
+            address: payout_addr,
+            amount_grains: 20_000,
+            speed: MeltSpeed::Batched,
+        })
+        .unwrap();
+    let melt_amount = mq.amount_grains + mq.fee_reserve_grains;
+    let nf = note.nullifier().unwrap();
+    let cm_chg = Note::new_bearer(fed_id, 0, note.amount - melt_amount, [0xB4; 32])
+        .unwrap()
+        .commitment()
+        .unwrap();
+    let bd = compute_melt_bind_digest(
+        "req_pre_upgrade_htlc_melt",
+        &mq.quote_id,
+        ADDR_VERSION_SQISIGN_L1,
+        &[0x97; 32],
+        mq.amount_grains,
+        &[0u8; 32],
+        &BEARER_LOCK_HASH,
+        &[],
+    );
+    let sd = compute_spend_digest(&fed_id, 0, 0, &[nf], &[cm_chg], melt_amount, 0, &bd).unwrap();
+    let stmt = SwapMeltStatement {
+        federation_id: fed_id,
+        in_tree_id: 0,
+        out_tree_id: 0,
+        anchor_root: mint_resp.new_root,
+        nullifiers: vec![nf],
+        out_commitments: vec![cm_chg],
+        in_lock_hashes: vec![lock.lock_hash()],
+        melt_amount,
+        fee: 0,
+        bind_digest: bd,
+    };
+    let melt_req = MeltRequest {
+        request_id: "req_pre_upgrade_htlc_melt".into(),
+        quote_id: mq.quote_id.clone(),
+        in_tree_id: 0,
+        out_tree_id: 0,
+        anchor_root: mint_resp.new_root,
+        nullifiers: vec![nf],
+        out_commitments: vec![cm_chg],
+        in_lock_hashes: vec![lock.lock_hash()],
+        fee: 0,
+        bind_digest: bd,
+        stark_proof_b64: BASE64_STD.encode(TestDigestStarkVerifier::make_test_proof(&stmt)),
+        lock_witnesses: vec![LockAuthorization {
+            input_index: 0,
+            descriptor: LockDescriptor::HtlcSha256(lock),
+            witness: LockWitness::HtlcSha256(HtlcWitness::Claim {
+                preimage,
+                sig: sign_message(&rx_sk, &sd).unwrap(),
+            }),
+        }],
+        refund_note_id: None,
+        refund_lock_hash: None,
+        refund_recovery_hint: None,
+        recovery_hints: vec![],
+    };
+
+    {
+        let mut state = fx.engine.load_state().unwrap();
+        let wtx = fx.engine.storage.begin_write().unwrap();
+        let (_mresp, _, _, _) = fx
+            .engine
+            .apply_melt_in_wtx(
+                &wtx,
+                &mut state,
+                &melt_req,
+                super::ecash::hash_melt_request(&melt_req),
+                MeltState::Pending,
+                None,
+            )
+            .unwrap();
+        // Simulate pre-PR StoredMeltRecord serialized without `claimed_htlc_preimages`!
+        let mut rec = FedStorage::load_melt_in_wtx(&wtx, &mq.quote_id)
+            .unwrap()
+            .unwrap();
+        rec.claimed_htlc_preimages.clear();
+        FedStorage::write_melt_in_wtx(&wtx, &rec).unwrap();
+
+        // Persist the committed BftLogEntry in BFT_LOG_TABLE as a pre-upgrade cluster would have.
+        let mut replica = FedStorage::load_bft_replica_state_in_wtx(&wtx)
+            .unwrap()
+            .unwrap();
+        let next_seq = replica.current_epoch_seq + 1;
+        let entry = BftLogEntry {
+            epoch_seq: next_seq,
+            proposal: BftProposal {
+                federation_id: fed_id,
+                epoch_seq: next_seq,
+                view: 0,
+                prev_epoch_hash: replica.last_epoch_hash,
+                proposer_id: 0,
+                epoch_timestamp: state.epoch_timestamp,
+                action: BftAction::Melt {
+                    req: melt_req.clone(),
+                },
+                high_qc: None,
+                proposer_sig: vec![],
+            },
+            prepare_qc: PrepareQc {
+                federation_id: fed_id,
+                epoch_seq: next_seq,
+                view: 0,
+                proposal_hash: [0x11; 32],
+                action_digest: [0x22; 32],
+                votes: vec![],
+            },
+            pre_commit_qc: PreCommitQc {
+                federation_id: fed_id,
+                epoch_seq: next_seq,
+                view: 0,
+                proposal_hash: [0x11; 32],
+                action_digest: [0x22; 32],
+                votes: vec![],
+            },
+            commit_qc: CommitQc {
+                federation_id: fed_id,
+                epoch_seq: next_seq,
+                view: 0,
+                proposal_hash: [0x11; 32],
+                result_epoch_id: state.epoch_id,
+                result_tree_id: 0,
+                result_leaf_count: 1,
+                result_anchor_root: mint_resp.new_root,
+                epoch_timestamp: state.epoch_timestamp,
+                votes: vec![],
+            },
+            result_epoch_id: state.epoch_id,
+            result_anchor_root: mint_resp.new_root,
+        };
+        replica.current_epoch_seq = next_seq;
+        FedStorage::write_bft_log_entry_in_wtx(&wtx, &entry).unwrap();
+        FedStorage::write_bft_replica_state_in_wtx(&wtx, &replica).unwrap();
+        FedStorage::write_fed_state(&wtx, &state).unwrap();
+        wtx.commit().unwrap();
+    }
+    let rpc = fx.rpc.clone();
+    drop(fx);
+
+    // Reopen FederationEngine on the same DB with the same deterministic config & L1 RPC
+    // (simulating an in-place binary upgrade + restart!).
+    let mut bft_signers = Vec::new();
+    let mut descs = Vec::new();
+    let mut cold_seeds = Vec::new();
+    let mut hot_seeds = Vec::new();
+    for i in 0u8..4 {
+        let bft_kp = GuardianBftKeypair::from_seed(i, &[i + 10; 32]);
+        let cold_seed = [i + 50; 64];
+        let hot_seed = [i + 100; 64];
+        descs.push(GuardianDescriptor {
+            guardian_id: i,
+            name: format!("g{i}"),
+            url: format!("https://g{i}.{}.scruple.test", Network::Devnet.as_str()),
+            mldsa65_pk: bft_kp.public_key.to_vec(),
+            cold_master_pk: derive_multisig_pubkey(&cold_seed, COLD_VAULT_ACCOUNT, 0),
+            hot_master_pk: derive_multisig_pubkey(&hot_seed, crate::vault::HOT_POOL_ACCOUNT, 0),
+        });
+        bft_signers.push(bft_kp);
+        cold_seeds.push(cold_seed);
+        hot_seeds.push(hot_seed);
+    }
+    let mut cfg =
+        FederationConfig::default_for_network(Network::Devnet, 3, descs.clone(), 1_800_000_000);
+    cfg.enable_sha256_htlc = true;
+    let quorum = GuardianQuorum::new(3, &descs, bft_signers).unwrap();
+    let vault_keys =
+        VaultKeyManager::from_seeds_for_setup(Network::Devnet, 3, &cold_seeds, hot_seeds, 4)
+            .unwrap();
+    let reopened = FederationEngine::new(
+        cfg,
+        quorum,
+        vault_keys,
+        FedStorage::open(&db_path).unwrap(),
+        rpc.clone(),
+        TestDigestStarkVerifier,
+    )
+    .unwrap();
+
+    // 1. Startup backfill MUST have recovered `(nf, preimage)` onto the pending StoredMeltRecord!
+    let backfilled = reopened.storage.load_melt(&mq.quote_id).unwrap().unwrap();
+    assert_eq!(backfilled.claimed_htlc_preimages, vec![(nf, preimage)]);
+
+    // 2. Idempotent retries of the pre-upgrade HTLC-claim melt MUST succeed across ALL paths
+    //    (pre_validate_melt, melt, and verify_action_stark_off_lock)!
+    let pv = reopened.pre_validate_melt(&melt_req).unwrap();
+    assert_eq!(pv.quote_id, mq.quote_id);
+    let cached_resp = reopened.melt(melt_req.clone()).unwrap();
+    assert_eq!(cached_resp.state, MeltState::Pending);
+    reopened
+        .verify_action_stark_off_lock(
+            &BftAction::Melt {
+                req: melt_req.clone(),
+            },
+            false,
+        )
+        .unwrap();
+
+    // 3. While still PENDING, checkstate MUST NOT leak the preimage.
+    let cs_pending = reopened
+        .check_state(CheckStateRequest {
+            tree_id: 0,
+            nullifiers: vec![nf],
+        })
+        .unwrap();
+    assert_eq!(cs_pending.states, vec![NullifierState::Pending]);
+    assert!(cs_pending.preimages.is_empty());
+
+    // 4. Once the melt batch confirms on L1, checkstate transitions to SPENT and discloses `preimage`!
+    let brep = reopened.tick_melt_batch().unwrap();
+    assert_eq!(brep.melts_broadcast, 1);
+    rpc.mine_mempool_block();
+    rpc.mine_empty_blocks(5);
+    reopened.tick_l1_sync().unwrap();
+
+    let cs_confirmed = reopened
+        .check_state(CheckStateRequest {
+            tree_id: 0,
+            nullifiers: vec![nf],
+        })
+        .unwrap();
+    assert_eq!(cs_confirmed.states, vec![NullifierState::Spent]);
+    assert_eq!(cs_confirmed.preimages, vec![Some(preimage)]);
 }

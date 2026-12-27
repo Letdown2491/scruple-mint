@@ -12,8 +12,8 @@ use scruple_cash_core::{
 use scruple_cash_wallet::{
     cross_fed_htlc_swap, epoch_attestation_digest, verify_htlc_locktime_margin,
     verify_merkle_root_response, verify_mint_response, verify_quorum_epoch_attestation,
-    verify_swap_response, PendingMintQuoteRecord, SentTokenState, Wallet, WalletError,
-    MIN_HTLC_LOCKTIME_MARGIN_SECS,
+    verify_swap_response, HtlcPreimageStatus, PendingMintQuoteRecord, SentTokenState, Wallet,
+    WalletError, MIN_HTLC_LOCKTIME_MARGIN_SECS,
 };
 use scruple_mint_fed::{GuardianBftKeypair, ScrupleL1Rpc};
 
@@ -332,6 +332,7 @@ async fn wallet_refuses_to_join_or_trust_unsafe_bft_quorum_federations() {
             epoch_timestamp: 1_800_000_000,
             bft_epoch_seq: None,
             supported_lock_tags: vec![],
+            htlc_preimage_disclosure: false,
         };
 
         // 1. Direct attestation verifier MUST refuse unsafe quorum even with `threshold` genuine ML-DSA-65 sigs!
@@ -681,10 +682,43 @@ async fn live_http_sha256_htlc_capability_gate_claim_and_refund() {
         Err(WalletError::Htlc(_))
     ));
 
+    // Before Bob claims, Alice sees `Unspent` via both raw token and outbox `sent_id`.
+    assert_eq!(
+        alice.htlc_check_preimage(&send_claim.token).await.unwrap(),
+        HtlcPreimageStatus::Unspent
+    );
+    assert_eq!(
+        alice
+            .htlc_check_sent_preimage(&send_claim.sent_id)
+            .await
+            .unwrap(),
+        HtlcPreimageStatus::Unspent
+    );
+
     // Valid SHA-256 preimage claim succeeds!
     let (bob_note, _) = bob.htlc_claim(&send_claim.token, preimage).await.unwrap();
     assert_eq!(bob_note.amount, 59_999);
     assert_eq!(bob.balance_for_federation(&fed_id), 59_999);
+
+    // After Bob claims, Alice non-interactively learns & verifies the exact 32-byte preimage!
+    assert_eq!(
+        alice.htlc_check_preimage(&send_claim.token).await.unwrap(),
+        HtlcPreimageStatus::Claimed { preimage }
+    );
+    assert_eq!(
+        alice
+            .htlc_check_sent_preimage(&send_claim.sent_id)
+            .await
+            .unwrap(),
+        HtlcPreimageStatus::Claimed { preimage }
+    );
+
+    // Non-HTLC (bearer) tokens are rejected by `htlc_check_preimage`.
+    let bearer_send = alice.send(&fed_id, 10_000, "bearer-check").await.unwrap();
+    assert!(matches!(
+        alice.htlc_check_preimage(&bearer_send.token).await,
+        Err(WalletError::InvalidArgument(_))
+    ));
 
     // 4. Full 0x03 lock -> outbox guard -> refund after consensus clock passes locktime!
     let (send_refund, lock_refund) = alice
@@ -723,4 +757,9 @@ async fn live_http_sha256_htlc_capability_gate_claim_and_refund() {
         .find(|s| s.id == outbox_rec.id)
         .unwrap();
     assert_eq!(updated_outbox.state, SentTokenState::ReclaimedBySelf);
+    // Refunded HTLC reports SpentWithoutPreimage (no preimage disclosed on refund).
+    assert_eq!(
+        alice.htlc_check_preimage(&send_refund.token).await.unwrap(),
+        HtlcPreimageStatus::SpentWithoutPreimage
+    );
 }

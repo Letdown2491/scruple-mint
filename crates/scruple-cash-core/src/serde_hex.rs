@@ -231,6 +231,67 @@ macro_rules! define_opt_hex_arr_mod {
 }
 
 define_opt_hex_arr_mod!(opt_hex32, hex32, 32, 64, "optional 32-byte (64-hex) value");
+
+pub mod opt_hex32_vec {
+    use super::*;
+
+    struct OptHex32Ref<'a>(&'a Option<[u8; 32]>);
+
+    impl serde::Serialize for OptHex32Ref<'_> {
+        fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+            opt_hex32::serialize(self.0, serializer)
+        }
+    }
+
+    pub fn serialize<S: Serializer>(
+        items: &[Option<[u8; 32]>],
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        let mut seq = serializer.serialize_seq(Some(items.len()))?;
+        for item in items {
+            seq.serialize_element(&OptHex32Ref(item))?;
+        }
+        seq.end()
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Vec<Option<[u8; 32]>>, D::Error> {
+        struct OptHex32Seed;
+
+        impl<'de> de::DeserializeSeed<'de> for OptHex32Seed {
+            type Value = Option<[u8; 32]>;
+
+            fn deserialize<D: Deserializer<'de>>(
+                self,
+                deserializer: D,
+            ) -> Result<Self::Value, D::Error> {
+                opt_hex32::deserialize(deserializer)
+            }
+        }
+
+        struct OptHex32VecVisitor;
+
+        impl<'de> Visitor<'de> for OptHex32VecVisitor {
+            type Value = Vec<Option<[u8; 32]>>;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a sequence of optional 32-byte (64-hex) values")
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                let mut out = Vec::with_capacity(seq.size_hint().unwrap_or(0).min(4096));
+                while let Some(item) = seq.next_element_seed(OptHex32Seed)? {
+                    out.push(item);
+                }
+                Ok(out)
+            }
+        }
+
+        deserializer.deserialize_seq(OptHex32VecVisitor)
+    }
+}
+
 define_opt_hex_arr_mod!(
     opt_hex83,
     hex83,
@@ -307,6 +368,8 @@ mod tests {
         h32: [u8; 32],
         #[serde(default, with = "opt_hex32")]
         oh32: Option<[u8; 32]>,
+        #[serde(default, with = "opt_hex32_vec")]
+        ov32: Vec<Option<[u8; 32]>>,
         #[serde(with = "hex32_vec")]
         v32: Vec<[u8; 32]>,
         #[serde(with = "hex16")]
@@ -330,6 +393,7 @@ mod tests {
         let s = Sample {
             h32: [0x11; 32],
             oh32: Some([0x22; 32]),
+            ov32: vec![None, Some([0x2A; 32]), None],
             v32: vec![[0x33; 32], [0x44; 32]],
             h16: [0x55; 16],
             v16: vec![[0x66; 16]],

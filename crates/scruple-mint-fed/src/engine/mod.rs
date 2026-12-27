@@ -10,6 +10,8 @@ mod melt_batch;
 #[cfg(test)]
 mod tests;
 
+pub(crate) use ecash::extract_claimed_htlc_preimages;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Mutex;
 
@@ -493,6 +495,7 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
                         "persisted database belongs to a different federation_id".into(),
                     ));
                 }
+                let _ = storage.backfill_pending_melt_htlc_preimages()?;
                 let signer = match storage.load_hot_signer()? {
                     Some(mut signer) => {
                         // Sync policy parameters from the active FederationConfig so restarts with
@@ -753,6 +756,7 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
                 .load_bft_replica_state()?
                 .map(|r| r.current_epoch_seq),
             supported_lock_tags: self.config.supported_lock_tags(),
+            htlc_preimage_disclosure: true,
         })
     }
 
@@ -842,12 +846,13 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
                 req.nullifiers.len()
             )));
         }
-        let states = self
+        let (states, preimages) = self
             .storage
-            .check_nullifier_states(req.tree_id, &req.nullifiers)?;
+            .check_nullifier_states_with_preimages(req.tree_id, &req.nullifiers)?;
         Ok(CheckStateResponse {
             tree_id: req.tree_id,
             states,
+            preimages,
         })
     }
 
@@ -1667,6 +1672,7 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
             rbf_count: 0,
             change_leaf_indices: Vec::new(),
             refund_leaf_index: None,
+            claimed_htlc_preimages: Vec::new(),
             last_epoch_id: state.epoch_id,
             last_epoch_timestamp: state.epoch_timestamp,
             guardian_sigs: Vec::new(),

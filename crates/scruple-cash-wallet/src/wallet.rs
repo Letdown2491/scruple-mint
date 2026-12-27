@@ -16,6 +16,7 @@ use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
+use scruple_cash_core::serde_hex::hex32;
 use scruple_cash_core::{
     compute_commitment, compute_htlc_digest, compute_htlc_sha256_digest,
     compute_melt_bind_digest_with_refund, compute_mint_claim_digest, compute_note_id,
@@ -254,6 +255,29 @@ pub struct HtlcInvoice {
     pub amount_grains: u64,
     pub htlc_digest_hex: String,
     pub receiver_pk_hex: String,
+}
+
+/// Result of querying a federation via privacy-padded `/v1/checkstate` for an HTLC note's
+/// claim status and (if claimed) its cryptographically verified 32-byte preimage (SIP-0002 §6.5).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum HtlcPreimageStatus {
+    /// The HTLC note is still unspent (`UNSPENT`).
+    Unspent,
+    /// The HTLC note's nullifier is locked in a pending melt (`PENDING`).
+    Pending,
+    /// The HTLC note was claimed and the returned 32-byte preimage was locally verified against
+    /// the token's lock descriptor digest (`0x02` BLAKE3 or `0x03` SHA-256).
+    Claimed {
+        #[serde(with = "hex32")]
+        preimage: Hash32,
+    },
+    /// The HTLC note is `SPENT`, but no matching claim preimage was disclosed (e.g., it was
+    /// reclaimed via the expired `Refund` path, or claimed on an older mint that does not serve
+    /// HTLC preimages).
+    SpentWithoutPreimage,
+    /// The HTLC note's Merkle tree was sunset-pruned (`PRUNED`).
+    Pruned,
 }
 
 struct InputNoteSpec {
@@ -803,10 +827,13 @@ impl Wallet {
             return Ok(info);
         }
 
+        let total_guardians = client.urls().len();
         let mut set = spawn_guardian_fanout(client, |c, idx| async move { c.info_at(idx).await });
         let mut valid_infos: Vec<FederationInfo> = Vec::new();
+        let mut completed = 0usize;
         let mut last_err: Option<WalletError> = None;
         while let Some(joined) = set.join_next().await {
+            completed += 1;
             match joined {
                 Ok(Ok(info)) => {
                     if let Err(e) = self.validate_single_info(&info, expected_fed_id) {
@@ -815,9 +842,12 @@ impl Wallet {
                     }
                     valid_infos.push(info);
                     // Early-exit as soon as >= M distinct guardians agree on all security-critical
-                    // FederationInfo fields (including guardian_id->pk, fees, active & retired trees,
-                    // status, migration metadata, limits, l1_policy, and vault addresses).
-                    if let Some(chosen) = try_extract_quorum_info(&valid_infos) {
+                    // FederationInfo fields AND `htlc_preimage_disclosure` quorum is decided
+                    // (either already >= M, or remaining guardians cannot reach M).
+                    let remaining = total_guardians.saturating_sub(completed);
+                    if let Some(chosen) =
+                        try_extract_quorum_info_with_remaining(&valid_infos, remaining)
+                    {
                         return Ok(chosen);
                     }
                 }
@@ -873,7 +903,12 @@ impl Wallet {
                 .and_modify(|e| e.0 += 1)
                 .or_insert((1, info.trees.active_tree_id, info));
         }
-        let chosen = tree_state_counts
+        let threshold = group[0].custody.threshold as usize;
+        let disclosure_votes = group
+            .iter()
+            .filter(|info| info.htlc_preimage_disclosure)
+            .count();
+        let mut chosen = tree_state_counts
             .into_values()
             .max_by_key(|(count, active_tid, _)| (*count, *active_tid))
             .map(|(_, _, info)| info.clone())
@@ -882,6 +917,7 @@ impl Wallet {
                     "no consistent /v1/info response matched quorum policy".into(),
                 )
             })?;
+        chosen.htlc_preimage_disclosure = disclosure_votes >= threshold;
         Ok(chosen)
     }
 
@@ -5133,6 +5169,13 @@ impl Wallet {
     ///
     /// Rejects `locktime_offset_secs == 0` (C9) and verifies that the federation's quorum-verified
     /// `/v1/info` advertises support for `LOCK_TAG_HTLC_SHA256` (`0x03`) before locking funds.
+    ///
+    /// **Note for Lightning hold-invoice sellers (SIP-0002 §7.3):** This method intentionally does
+    /// not require `FederationInfo::htlc_preimage_disclosure`, since submarine-swap payers and
+    /// invoice-generating sellers do not need the mint to disclose the preimage. Callers who rely
+    /// on learning the preimage from `/v1/checkstate` after the receiver claims (such as hold-invoice
+    /// sellers) MUST check `FederationInfo::htlc_preimage_disclosure == true` via quorum `/v1/info`
+    /// before locking funds.
     pub async fn htlc_create_sha256_note(
         &mut self,
         fed_id: &Hash32,
@@ -5168,6 +5211,191 @@ impl Wallet {
             )
             .await?;
         Ok((send_res, htlc_lock))
+    }
+
+    /// Query a joined federation via privacy-padded `/v1/checkstate` (SIP-0002 §6.5 & §8.5) to
+    /// check whether an HTLC `scashA...` note (`0x02` BLAKE3 or `0x03` SHA-256) has been claimed
+    /// and, if so, return its cryptographically verified 32-byte preimage.
+    ///
+    /// Because valid preimages are self-authenticating against the token's `htlc_digest`, a
+    /// single honest guardian returning a matching preimage suffices (no quorum required). Any
+    /// guardian returning a mismatched preimage or malformed response is rejected locally.
+    pub async fn htlc_check_preimage(&self, token_str: &str) -> WalletResult<HtlcPreimageStatus> {
+        let tok = TokenV1::decode_string(token_str.trim())?;
+        if tok.notes.len() != 1 {
+            return Err(WalletError::InvalidArgument(format!(
+                "HTLC preimage lookup requires a single-note HTLC token (got {} notes)",
+                tok.notes.len()
+            )));
+        }
+        let note = &tok.notes[0];
+        let lock_bytes = note.lock_desc.as_deref().ok_or_else(|| {
+            WalletError::InvalidArgument("token note has no lock descriptor (bearer note)".into())
+        })?;
+        let lock_desc = LockDescriptor::from_bytes(lock_bytes)?;
+        if !matches!(
+            lock_desc,
+            LockDescriptor::Htlc(_) | LockDescriptor::HtlcSha256(_)
+        ) {
+            return Err(WalletError::InvalidArgument(
+                "token note is not locked with an HTLC (0x02 or 0x03)".into(),
+            ));
+        }
+
+        let lock_hash = lock_desc.lock_hash();
+        let note_id = compute_note_id(&note.secret);
+        let cm = compute_commitment(&tok.fed_id, note.tree_id, note.amount, &lock_hash, &note_id)?;
+        let nf = compute_nullifier(&tok.fed_id, note.tree_id, &cm, &note.secret);
+
+        let client = self.client_for(&tok.fed_id)?;
+        let threshold = self.federation_threshold(&tok.fed_id)?;
+        let num_guardians = client.urls().len();
+
+        if num_guardians == 1 {
+            let (padded, real_positions) = build_padded_checkstate_batch(&[nf]);
+            let padded_len = padded.len();
+            let pos = real_positions[0];
+            let resp = client
+                .check_state_at(
+                    &CheckStateRequest {
+                        tree_id: note.tree_id,
+                        nullifiers: padded,
+                    },
+                    0,
+                )
+                .await?;
+            let (st, preimage) =
+                extract_htlc_checkstate_entry(&resp, padded_len, pos, &lock_desc, "guardian 0")?;
+            if let Some(preimage) = preimage {
+                return Ok(HtlcPreimageStatus::Claimed { preimage });
+            }
+            return Ok(match st {
+                NullifierState::Unspent => HtlcPreimageStatus::Unspent,
+                NullifierState::Pending => HtlcPreimageStatus::Pending,
+                NullifierState::Spent => HtlcPreimageStatus::SpentWithoutPreimage,
+                NullifierState::Pruned => HtlcPreimageStatus::Pruned,
+            });
+        }
+
+        // Independent freshly-shuffled decoy batch per guardian (§8.5).
+        let mut set = spawn_guardian_fanout(&client, |c, idx| {
+            let (padded, real_positions) = build_padded_checkstate_batch(&[nf]);
+            let padded_len = padded.len();
+            let pos = real_positions[0];
+            let tree_id = note.tree_id;
+            let lock_desc = lock_desc.clone();
+            async move {
+                let resp = c
+                    .check_state_at(
+                        &CheckStateRequest {
+                            tree_id,
+                            nullifiers: padded,
+                        },
+                        idx,
+                    )
+                    .await?;
+                extract_htlc_checkstate_entry(
+                    &resp,
+                    padded_len,
+                    pos,
+                    &lock_desc,
+                    &format!("guardian {idx}"),
+                )
+            }
+        });
+
+        let mut counts = [0usize; 4];
+        let mut responded = 0usize;
+        let mut last_err: Option<WalletError> = None;
+        let mut spent_quorum_deadline: Option<Instant> = None;
+
+        loop {
+            let next = if let Some(deadline) = spent_quorum_deadline {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    break;
+                }
+                match tokio::time::timeout(remaining, set.join_next()).await {
+                    Ok(item) => item,
+                    Err(_) => break,
+                }
+            } else {
+                set.join_next().await
+            };
+            let Some(joined) = next else {
+                break;
+            };
+            match joined {
+                Ok(Ok((_, Some(preimage)))) => {
+                    // Cryptographically self-authenticating: one honest guardian suffices.
+                    return Ok(HtlcPreimageStatus::Claimed { preimage });
+                }
+                Ok(Ok((st, None))) => {
+                    responded += 1;
+                    let slot = match st {
+                        NullifierState::Unspent => 0,
+                        NullifierState::Pending => 1,
+                        NullifierState::Spent => 2,
+                        NullifierState::Pruned => 3,
+                    };
+                    counts[slot] += 1;
+                    if counts[0] >= threshold || counts[1] >= threshold || counts[3] >= threshold {
+                        break;
+                    }
+                    if (counts[2] >= threshold || (counts[2] + counts[3]) >= threshold)
+                        && spent_quorum_deadline.is_none()
+                    {
+                        // During rolling upgrades, wait briefly for remaining guardians in case
+                        // an upgraded guardian discloses the preimage.
+                        spent_quorum_deadline = Some(Instant::now() + Duration::from_secs(2));
+                    }
+                }
+                Ok(Err(e)) => {
+                    last_err = Some(e);
+                }
+                Err(e) => {
+                    last_err = Some(WalletError::Transport(format!(
+                        "checkstate task join error: {e}"
+                    )));
+                }
+            }
+        }
+
+        if responded < threshold {
+            return Err(last_err.unwrap_or_else(|| {
+                WalletError::Transport(format!(
+                    "insufficient guardians responded to /v1/checkstate ({responded} < threshold {threshold})"
+                ))
+            }));
+        }
+
+        if counts[0] >= threshold {
+            Ok(HtlcPreimageStatus::Unspent)
+        } else if counts[1] >= threshold {
+            Ok(HtlcPreimageStatus::Pending)
+        } else if counts[2] >= threshold {
+            Ok(HtlcPreimageStatus::SpentWithoutPreimage)
+        } else if counts[3] >= threshold {
+            Ok(HtlcPreimageStatus::Pruned)
+        } else if (counts[2] + counts[3]) >= threshold {
+            Ok(HtlcPreimageStatus::SpentWithoutPreimage)
+        } else {
+            Err(WalletError::InvalidResponse(
+                "checkstate failed to reach >= M distinct guardian quorum agreement".into(),
+            ))
+        }
+    }
+
+    /// Convenience wrapper around [`Self::htlc_check_preimage`] for an outgoing HTLC note tracked
+    /// in the wallet's `sent_tokens` outbox by its local `sent_id`.
+    pub async fn htlc_check_sent_preimage(
+        &self,
+        sent_id: &str,
+    ) -> WalletResult<HtlcPreimageStatus> {
+        let rec = self.data.sent_tokens.get(sent_id).ok_or_else(|| {
+            WalletError::InvalidArgument(format!("unknown sent token id '{sent_id}'"))
+        })?;
+        self.htlc_check_preimage(&rec.token).await
     }
 
     // -----------------------------------------------------------------------
@@ -5958,6 +6186,42 @@ fn evict_oldest_if_over<V, K: Ord>(
     }
 }
 
+fn extract_htlc_checkstate_entry(
+    resp: &scruple_cash_core::CheckStateResponse,
+    padded_len: usize,
+    pos: usize,
+    lock_desc: &LockDescriptor,
+    guardian_label: &str,
+) -> WalletResult<(NullifierState, Option<Hash32>)> {
+    if resp.states.len() != padded_len {
+        return Err(WalletError::InvalidResponse(format!(
+            "{guardian_label} checkstate returned {} states, expected {padded_len}",
+            resp.states.len()
+        )));
+    }
+    if !resp.preimages.is_empty() && resp.preimages.len() != padded_len {
+        return Err(WalletError::InvalidResponse(format!(
+            "{guardian_label} checkstate returned {} preimages, expected {padded_len}",
+            resp.preimages.len()
+        )));
+    }
+    let st = resp.states[pos];
+    if let Some(candidate) = resp.preimages.get(pos).copied().flatten() {
+        if st != NullifierState::Spent {
+            return Err(WalletError::InvalidResponse(format!(
+                "{guardian_label} returned HTLC preimage for non-SPENT note ({st:?})"
+            )));
+        }
+        if !lock_desc.verify_htlc_preimage(&candidate) {
+            return Err(WalletError::InvalidResponse(format!(
+                "{guardian_label} returned HTLC preimage failing lock digest verification"
+            )));
+        }
+        return Ok((st, Some(candidate)));
+    }
+    Ok((st, None))
+}
+
 async fn fetch_attested_latest_root_with_client(
     client: &FederationClient,
     info: &FederationInfo,
@@ -6283,6 +6547,13 @@ fn reverify_root_if_guardians_changed(
 }
 
 fn try_extract_quorum_info(valid_infos: &[FederationInfo]) -> Option<FederationInfo> {
+    try_extract_quorum_info_with_remaining(valid_infos, 0)
+}
+
+fn try_extract_quorum_info_with_remaining(
+    valid_infos: &[FederationInfo],
+    remaining_guardians: usize,
+) -> Option<FederationInfo> {
     let mut by_digest: BTreeMap<Hash32, Vec<&FederationInfo>> = BTreeMap::new();
     for info in valid_infos {
         by_digest
@@ -6293,7 +6564,15 @@ fn try_extract_quorum_info(valid_infos: &[FederationInfo]) -> Option<FederationI
     for group in by_digest.into_values() {
         let threshold = group[0].custody.threshold as usize;
         if group.len() >= threshold {
-            return Some(group[0].clone());
+            let disclosure_votes = group.iter().filter(|i| i.htlc_preimage_disclosure).count();
+            // Do not early-exit while additional in-flight guardians could still tip
+            // `htlc_preimage_disclosure` across `threshold` (e.g., 3-of-4 rolling upgrade).
+            if disclosure_votes < threshold && disclosure_votes + remaining_guardians >= threshold {
+                continue;
+            }
+            let mut chosen = group[0].clone();
+            chosen.htlc_preimage_disclosure = disclosure_votes >= threshold;
+            return Some(chosen);
         }
     }
     None
@@ -6549,6 +6828,7 @@ mod tests {
             epoch_timestamp: 1_800_000_000,
             bft_epoch_seq: Some(0),
             supported_lock_tags: vec![],
+            htlc_preimage_disclosure: false,
         };
 
         for (i, amt) in [60u64, 50, 40, 20].into_iter().enumerate() {
@@ -6662,6 +6942,7 @@ mod tests {
             epoch_timestamp: 1_800_000_000,
             bft_epoch_seq: Some(10),
             supported_lock_tags: vec![],
+            htlc_preimage_disclosure: false,
         };
 
         // Case 1: Fast Byzantine G0 swaps guardian_id 0 <-> 1 while keeping identical
@@ -6887,6 +7168,7 @@ mod tests {
             epoch_timestamp: 1_800_000_000,
             bft_epoch_seq: Some(0),
             supported_lock_tags: vec![],
+            htlc_preimage_disclosure: false,
         };
         wallet.data.federations.insert(
             hex::encode(fed_id),
@@ -7224,6 +7506,7 @@ mod tests {
             epoch_timestamp: 1_800_000_000,
             bft_epoch_seq: Some(0),
             supported_lock_tags: vec![],
+            htlc_preimage_disclosure: false,
         };
         let body = serde_json::to_string(&info).unwrap();
         let http_resp = format!(
@@ -7307,6 +7590,7 @@ mod tests {
             epoch_timestamp: 1_800_000_000,
             bft_epoch_seq: Some(1),
             supported_lock_tags: vec![],
+            htlc_preimage_disclosure: false,
         };
 
         let mut upgraded_disabled = legacy_honest.clone();
@@ -7336,12 +7620,65 @@ mod tests {
 
         // 3. Once >= 3 guardians enable 0x03, quorum advertises 0x03.
         let enabled = try_extract_quorum_info(&[
-            upgraded_disabled,
+            upgraded_disabled.clone(),
             sha256_enabled.clone(),
             sha256_enabled.clone(),
             sha256_enabled,
         ])
         .expect("3-of-4 enabled quorum should agree on [1, 2, 3]");
         assert!(enabled.supports_lock_tag(LOCK_TAG_HTLC_SHA256));
+
+        // 4. `htlc_preimage_disclosure` capability quorum & rolling-upgrade behavior:
+        let mut disclosed = upgraded_disabled.clone();
+        disclosed.htlc_preimage_disclosure = true;
+
+        // 4a. Mixed rolling upgrade (2 old + 2 new) STILL reaches /v1/info quorum without error,
+        //     safely reporting `htlc_preimage_disclosure = false` until >= M guardians upgrade.
+        let mixed = try_extract_quorum_info(&[
+            upgraded_disabled.clone(),
+            upgraded_disabled.clone(),
+            disclosed.clone(),
+            disclosed.clone(),
+        ])
+        .expect("2-of-4 rolling upgrade must still reach /v1/info quorum");
+        assert!(!mixed.htlc_preimage_disclosure);
+
+        // 4b. Single Byzantine guardian spoofing `true` with 2 old guardians (1 remaining) can
+        //     early-exit with `false` (1 + 1 < 3).
+        let spoofed = try_extract_quorum_info_with_remaining(
+            &[
+                disclosed.clone(),
+                upgraded_disabled.clone(),
+                upgraded_disabled.clone(),
+            ],
+            1,
+        )
+        .expect("1 spoofed + 2 old cannot reach threshold 3");
+        assert!(!spoofed.htlc_preimage_disclosure);
+
+        // 4c. 2 upgraded + 1 old with 1 guardian still in flight MUST NOT early-exit as `false`
+        //     because the 4th guardian can still tip quorum to `true`.
+        assert!(try_extract_quorum_info_with_remaining(
+            &[
+                disclosed.clone(),
+                disclosed.clone(),
+                upgraded_disabled.clone(),
+            ],
+            1,
+        )
+        .is_none());
+
+        // 4d. Once the 3rd upgraded guardian responds, quorum advertises `true`.
+        let quorum_disclosed = try_extract_quorum_info_with_remaining(
+            &[
+                disclosed.clone(),
+                disclosed.clone(),
+                upgraded_disabled,
+                disclosed,
+            ],
+            0,
+        )
+        .expect("3-of-4 upgraded guardians must advertise htlc_preimage_disclosure");
+        assert!(quorum_disclosed.htlc_preimage_disclosure);
     }
 }

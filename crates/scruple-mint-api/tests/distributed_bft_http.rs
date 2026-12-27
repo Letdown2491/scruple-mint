@@ -3745,6 +3745,113 @@ async fn distributed_bft_sha256_htlc_rolling_upgrade_claim_and_refund() {
     // 2a. Claim 0x03 note before locktime across 4-guardian BFT cluster.
     let (nf_claim, root_claim) =
         mint_locked_note(&nodes, &rpc_en, &client, lock_hash, 60_000, [0xC1; 32]).await;
+
+    // Before claim: all 4 guardians report UNSPENT and omit `preimages` from JSON.
+    for node in &nodes {
+        let raw = client
+            .post_raw(
+                &format!("{}/v1/checkstate", node.public_url),
+                &CheckStateRequest {
+                    tree_id: 0,
+                    nullifiers: vec![nf_claim],
+                },
+            )
+            .await;
+        assert_eq!(raw.status().as_u16(), 200);
+        let text = raw.text().await.unwrap();
+        assert!(
+            !text.contains("preimages"),
+            "unspent response must omit preimages: {text}"
+        );
+        let cs: CheckStateResponse = serde_json::from_str(&text).unwrap();
+        assert_eq!(cs.states, vec![NullifierState::Unspent]);
+        assert!(cs.preimages.is_empty());
+    }
+
+    // Attempting to claim the 0x03 HTLC directly via `/v1/melt/xsl` MUST be rejected (HTTP 400 / 1004)!
+    {
+        let payout_addr =
+            format_address_bech32m(Network::Devnet, ADDR_VERSION_SQISIGN_L1, &[0x99; 32]);
+        let mq: scruple_cash_core::MeltQuote = client
+            .post_json(
+                &format!("{}/v1/melt/quote/xsl", nodes[0].public_url),
+                &scruple_cash_core::MeltQuoteRequest {
+                    address: payout_addr.clone(),
+                    amount_grains: 20_000,
+                    speed: scruple_cash_core::MeltSpeed::Batched,
+                },
+            )
+            .await;
+        let melt_amount = mq.amount_grains + mq.fee_reserve_grains;
+        let cm_chg = compute_commitment(
+            &fed_id,
+            0,
+            60_000 - melt_amount,
+            &BEARER_LOCK_HASH,
+            &compute_note_id(&[0xCD; 32]),
+        )
+        .unwrap();
+        let bd = scruple_cash_core::compute_melt_bind_digest(
+            "bft_htlc_melt_rejected",
+            &mq.quote_id,
+            ADDR_VERSION_SQISIGN_L1,
+            &[0x99; 32],
+            mq.amount_grains,
+            &[0u8; 32],
+            &BEARER_LOCK_HASH,
+            &[],
+        );
+        let sd = compute_spend_digest(&fed_id, 0, 0, &[nf_claim], &[cm_chg], melt_amount, 0, &bd)
+            .unwrap();
+        let stmt = SwapMeltStatement {
+            federation_id: fed_id,
+            in_tree_id: 0,
+            out_tree_id: 0,
+            anchor_root: root_claim,
+            nullifiers: vec![nf_claim],
+            out_commitments: vec![cm_chg],
+            in_lock_hashes: vec![lock_hash],
+            melt_amount,
+            fee: 0,
+            bind_digest: bd,
+        };
+        let melt_req = scruple_cash_core::MeltRequest {
+            request_id: "bft_htlc_melt_rejected".into(),
+            quote_id: mq.quote_id,
+            in_tree_id: 0,
+            out_tree_id: 0,
+            anchor_root: root_claim,
+            nullifiers: vec![nf_claim],
+            out_commitments: vec![cm_chg],
+            in_lock_hashes: vec![lock_hash],
+            fee: 0,
+            bind_digest: bd,
+            stark_proof_b64: BASE64_STD.encode(TestDigestStarkVerifier::make_test_proof(&stmt)),
+            lock_witnesses: vec![LockAuthorization {
+                input_index: 0,
+                descriptor: LockDescriptor::HtlcSha256(lock.clone()),
+                witness: LockWitness::HtlcSha256(HtlcWitness::Claim {
+                    preimage,
+                    sig: sign_message(&rx_sk, &sd).unwrap(),
+                }),
+            }],
+            refund_note_id: None,
+            refund_lock_hash: None,
+            refund_recovery_hint: None,
+            recovery_hints: vec![],
+        };
+        let melt_resp = client
+            .post_raw(&format!("{}/v1/melt/xsl", nodes[1].public_url), &melt_req)
+            .await;
+        let melt_status = melt_resp.status().as_u16();
+        let melt_body = melt_resp.text().await.unwrap();
+        assert_eq!(
+            melt_status, 400,
+            "HTLC claim on melt must fail 400: {melt_body}"
+        );
+        assert!(melt_body.contains("1004"), "{melt_body}");
+    }
+
     let swap_claim = build_sha256_swap(
         fed_id,
         "bft_sha256_claim",
@@ -3764,6 +3871,32 @@ async fn distributed_bft_sha256_htlc_rolling_upgrade_claim_and_refund() {
         .await;
     assert_eq!(claim_resp.leaf_indices.len(), 1);
     assert!(claim_resp.guardian_sigs.len() >= 3);
+
+    // Sync followers briefly and verify ALL 4 BFT guardians disclose the exact claim preimage!
+    for node in &nodes {
+        let _ = node.driver.sync_from_peers().await;
+    }
+    for (idx, node) in nodes.iter().enumerate() {
+        let cs: CheckStateResponse = client
+            .post_json(
+                &format!("{}/v1/checkstate", node.public_url),
+                &CheckStateRequest {
+                    tree_id: 0,
+                    nullifiers: vec![[0xEE; 32], nf_claim],
+                },
+            )
+            .await;
+        assert_eq!(
+            cs.states,
+            vec![NullifierState::Unspent, NullifierState::Spent],
+            "guardian {idx} must mark claimed 0x03 note SPENT"
+        );
+        assert_eq!(
+            cs.preimages,
+            vec![None, Some(preimage)],
+            "guardian {idx} must disclose exact 0x03 claim preimage"
+        );
+    }
 
     // 2b. Refund 0x03 note: rejected before locktime, succeeds across all 4 guardians after AdvanceClock!
     let (nf_refund, root_refund) =

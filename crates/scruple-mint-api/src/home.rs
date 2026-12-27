@@ -1649,6 +1649,7 @@ mod tests {
             epoch_timestamp: 1_800_000_000,
             bft_epoch_seq: None,
             supported_lock_tags: vec![],
+            htlc_preimage_disclosure: false,
         };
 
         let reserves = VaultReservesSnapshot {
