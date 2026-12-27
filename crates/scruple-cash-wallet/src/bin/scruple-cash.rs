@@ -32,6 +32,12 @@ enum CliMeltSpeed {
     Immediate,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum CliHtlcHashType {
+    Blake3,
+    Sha256,
+}
+
 impl From<CliMeltSpeed> for MeltSpeed {
     fn from(s: CliMeltSpeed) -> Self {
         match s {
@@ -178,7 +184,8 @@ enum Commands {
         #[arg(long)]
         fed_id: String,
     },
-    /// Generate a fresh HTLC invoice (preimage saved in wallet) or lock an HTLC scashA... note.
+    /// Generate a fresh HTLC invoice (preimage saved in wallet) or lock an HTLC scashA... note
+    /// (BLAKE3 tag 0x02 by default, or Lightning-compatible SHA-256 tag 0x03 via --sha256 / --hash-type sha256).
     HtlcCreate {
         /// Generate a receiver HTLC invoice (preimage + htlc_digest + receiver_pk) instead of locking a note.
         #[arg(long, default_value_t = false)]
@@ -189,7 +196,7 @@ enum Commands {
         /// Amount in grains.
         #[arg(long)]
         amount: u64,
-        /// 64-hex BLAKE3 htlc_digest (required when locking a note).
+        /// 64-hex htlc_digest (BLAKE3 digest or SHA-256 payment hash; required when locking a note).
         #[arg(long)]
         htlc_digest: Option<String>,
         /// 166-hex (83-byte) receiver SQIsign Level 1 public key (required when locking a note).
@@ -198,11 +205,17 @@ enum Commands {
         /// Locktime offset in seconds from federation BFT consensus epoch_timestamp.
         #[arg(long, default_value_t = 600)]
         locktime_secs: u64,
+        /// HTLC hash algorithm: blake3 (0x02, default) or sha256 (0x03, Lightning-compatible).
+        #[arg(long, value_enum, default_value_t = CliHtlcHashType::Blake3)]
+        hash_type: CliHtlcHashType,
+        /// Shorthand for `--hash-type sha256` (create a Lightning-compatible SHA-256 HTLC note, tag 0x03).
+        #[arg(long, default_value_t = false)]
+        sha256: bool,
         /// Optional memo embedded in scashA token.
         #[arg(long, default_value = "")]
         memo: String,
     },
-    /// Claim a post-quantum BLAKE3 + SQIsign HTLC scashA... note by supplying the 32-byte preimage.
+    /// Claim a post-quantum BLAKE3 (0x02) or SHA-256 (0x03) HTLC scashA... note by supplying the 32-byte preimage.
     HtlcClaim {
         /// Portable scashA... HTLC token string.
         token: String,
@@ -210,7 +223,7 @@ enum Commands {
         #[arg(long)]
         preimage: String,
     },
-    /// Refund an expired HTLC/P2PK scashA... note after BFT epoch_timestamp >= locktime.
+    /// Refund an expired HTLC (0x02 / 0x03) or P2PK scashA... note after BFT epoch_timestamp >= locktime.
     HtlcRefund {
         /// Portable scashA... HTLC token string.
         token: String,
@@ -434,9 +447,18 @@ async fn run(cli: Cli) -> Result<(), String> {
             htlc_digest,
             receiver_pk,
             locktime_secs,
+            hash_type,
+            sha256,
             memo,
         } => {
+            let use_sha256 = sha256 || hash_type == CliHtlcHashType::Sha256;
             if invoice {
+                if use_sha256 {
+                    return Err(
+                        "--sha256 / --hash-type sha256 is only supported when locking an HTLC note (omit --invoice and pass the 32-byte SHA-256 payment hash via --htlc-digest)"
+                            .into(),
+                    );
+                }
                 let (inv, preimage) = if let Some(ref fid_hex) = fed_id {
                     let fid = parse_hex_array::<32>(fid_hex, "fed_id")?;
                     wallet
@@ -470,15 +492,28 @@ async fn run(cli: Cli) -> Result<(), String> {
                         .ok_or("--receiver-pk is required when creating an HTLC note")?,
                     "receiver_pk",
                 )?;
-                let (send_res, lock) = wallet
-                    .htlc_create_note(&fid, amount, digest, rx_pk, locktime_secs, &memo)
-                    .await
-                    .map_err(|e| e.to_string())?;
-                print_json(&serde_json::json!({
-                    "token": send_res.token,
-                    "amount_grains": send_res.amount_grains,
-                    "lock": lock,
-                }))
+                if use_sha256 {
+                    let (send_res, lock) = wallet
+                        .htlc_create_sha256_note(&fid, amount, digest, rx_pk, locktime_secs, &memo)
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    print_json(&serde_json::json!({
+                        "token": send_res.token,
+                        "amount_grains": send_res.amount_grains,
+                        "hash_type": "sha256",
+                        "lock": lock,
+                    }))
+                } else {
+                    let (send_res, lock) = wallet
+                        .htlc_create_note(&fid, amount, digest, rx_pk, locktime_secs, &memo)
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    print_json(&serde_json::json!({
+                        "token": send_res.token,
+                        "amount_grains": send_res.amount_grains,
+                        "lock": lock,
+                    }))
+                }
             }
         }
         Commands::HtlcClaim { token, preimage } => {

@@ -30,8 +30,8 @@ use crate::vault::{ConservationInputs, VaultTier, VaultUtxoRecord, MAX_MELTS_PER
 
 use super::ecash::{
     hash_melt_request, hash_mint_request, hash_swap_request, melt_record_to_quote,
-    melt_record_to_response, validate_melt_shape, validate_swap_shape, verify_input_locks,
-    MintCheck,
+    melt_record_to_response, validate_enabled_lock_witnesses, validate_melt_shape,
+    validate_swap_shape, verify_input_locks, MintCheck,
 };
 use super::l1_sync::{
     derive_supplemental_quote_id, is_supplemental_quote_id, plan_confirm_deposit_chunks,
@@ -325,7 +325,7 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
         };
 
         // Perform heavy STARK verification & optional L1 conservation/UTXO/tx RPC checks off-lock (#7).
-        self.verify_action_stark_off_lock(&proposal.action)?;
+        self.verify_action_stark_off_lock(&proposal.action, false)?;
         let off_lock_ctx = self.prefetch_action_l1_context_off_lock(&proposal.action, false)?;
 
         let mut guard = self.inner.lock().unwrap();
@@ -548,7 +548,7 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
         }
 
         // Defensive off-lock STARK verification & optional L1 conservation/UTXO/tx RPC checks (#7).
-        self.verify_action_stark_off_lock(&proposal.action)?;
+        self.verify_action_stark_off_lock(&proposal.action, false)?;
         let off_lock_ctx = self.prefetch_action_l1_context_off_lock(&proposal.action, false)?;
 
         let mut guard = self.inner.lock().unwrap();
@@ -822,7 +822,7 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
             self.extract_commit_qc_mint_quote_sigs(&entry.proposal.action, &entry.commit_qc, true)?;
 
         // Verify STARK proofs and prefetch L1 verification context off-lock before acquiring state mutex.
-        self.verify_action_stark_off_lock(&entry.proposal.action)?;
+        self.verify_action_stark_off_lock(&entry.proposal.action, true)?;
         let off_lock_ctx =
             self.prefetch_action_l1_context_off_lock(&entry.proposal.action, true)?;
 
@@ -1399,10 +1399,12 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
         Ok(())
     }
 
-    fn verify_action_stark_off_lock(&self, action: &BftAction) -> FedResult<()> {
+    fn verify_action_stark_off_lock(&self, action: &BftAction, is_replay: bool) -> FedResult<()> {
+        let allow_sha256_htlc = is_replay || self.config.enable_sha256_htlc;
         match action {
             BftAction::Swap { req } => {
                 validate_swap_shape(req, &self.config.fees, &self.config.limits)?;
+                validate_enabled_lock_witnesses(&req.lock_witnesses, allow_sha256_htlc)?;
                 if self
                     .cached_swap_response_with_hash(req, hash_swap_request(req))?
                     .is_some()
@@ -1413,6 +1415,7 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
             }
             BftAction::Melt { req } => {
                 validate_melt_shape(req, &self.config.limits)?;
+                validate_enabled_lock_witnesses(&req.lock_witnesses, allow_sha256_htlc)?;
                 if self
                     .cached_melt_response_with_hash(req, hash_melt_request(req))?
                     .is_some()
@@ -2076,6 +2079,7 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
                     &req.bind_digest,
                     &req.lock_witnesses,
                     proposal_ts,
+                    is_replay || self.config.enable_sha256_htlc,
                 )?;
                 Ok(empty)
             }
@@ -2166,6 +2170,7 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
                     &req.bind_digest,
                     &req.lock_witnesses,
                     proposal_ts,
+                    is_replay || self.config.enable_sha256_htlc,
                 )?;
                 Ok(empty)
             }

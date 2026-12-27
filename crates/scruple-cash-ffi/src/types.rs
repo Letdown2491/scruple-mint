@@ -5,9 +5,9 @@ use std::sync::Arc;
 
 use scruple_cash_core::{
     compute_commitment, compute_note_id, compute_nullifier, CustodyMode, FederationInfo,
-    FederationStatus, GuardianDescriptor, HtlcLock, LockDescriptor, MeltQuote, MeltResponse,
-    MeltSpeed, MeltState, MintQuote, MintQuoteState, MintResponse, Network, RetiredTreeInfo,
-    SwapResponse, TokenV1, BEARER_LOCK_HASH,
+    FederationStatus, GuardianDescriptor, HtlcLock, HtlcSha256Lock, LockDescriptor, MeltQuote,
+    MeltResponse, MeltSpeed, MeltState, MintQuote, MintQuoteState, MintResponse, Network,
+    RetiredTreeInfo, SwapResponse, TokenV1, BEARER_LOCK_HASH,
 };
 use scruple_cash_wallet::{
     FederationBalance, FederationRecord, HtlcInvoice, MeltSubmission, PendingMeltRecord,
@@ -205,6 +205,12 @@ pub enum FfiTokenLockInfo {
         locktime: u64,
         refund_pk_hex: String,
     },
+    HtlcSha256 {
+        htlc_digest_hex: String,
+        receiver_pk_hex: String,
+        locktime: u64,
+        refund_pk_hex: String,
+    },
 }
 
 // ---------------------------------------------------------------------------
@@ -272,6 +278,7 @@ pub struct FfiFederationInfo {
     pub melt_timeout_secs: u64,
     pub epoch_id: u64,
     pub epoch_timestamp: u64,
+    pub supported_lock_tags: Vec<u8>,
 }
 
 impl From<&FederationInfo> for FfiFederationInfo {
@@ -300,6 +307,7 @@ impl From<&FederationInfo> for FfiFederationInfo {
             melt_timeout_secs: info.l1_policy.melt_timeout_secs,
             epoch_id: info.epoch_id,
             epoch_timestamp: info.epoch_timestamp,
+            supported_lock_tags: info.effective_supported_lock_tags(),
         }
     }
 }
@@ -818,6 +826,16 @@ impl FfiHtlcNoteResult {
             locktime: lock.locktime,
         }
     }
+
+    pub fn new_sha256(send: SendResult, lock: HtlcSha256Lock) -> Self {
+        Self {
+            send: send.into(),
+            htlc_digest_hex: hex::encode(lock.htlc_digest),
+            receiver_pk_hex: hex::encode(lock.receiver_pk),
+            refund_pk_hex: hex::encode(lock.refund_pk),
+            locktime: lock.locktime,
+        }
+    }
 }
 
 #[derive(uniffi::Record)]
@@ -882,6 +900,12 @@ impl TryFrom<TokenV1> for FfiTokenInfo {
                             refund_pk_hex: hex::encode(p.refund_pk),
                         },
                         LockDescriptor::Htlc(h) => FfiTokenLockInfo::Htlc {
+                            htlc_digest_hex: hex::encode(h.htlc_digest),
+                            receiver_pk_hex: hex::encode(h.receiver_pk),
+                            locktime: h.locktime,
+                            refund_pk_hex: hex::encode(h.refund_pk),
+                        },
+                        LockDescriptor::HtlcSha256(h) => FfiTokenLockInfo::HtlcSha256 {
                             htlc_digest_hex: hex::encode(h.htlc_digest),
                             receiver_pk_hex: hex::encode(h.receiver_pk),
                             locktime: h.locktime,

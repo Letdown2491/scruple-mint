@@ -7,10 +7,10 @@ use std::time::Duration;
 use tokio::sync::Mutex;
 
 use scruple_cash_core::{
-    blake3_hash, compute_context_secret, compute_htlc_digest, generate_mnemonic_24,
-    parse_address_for_network, parse_mnemonic_24, Hash32, LockDescriptor, Network, P2pkLock,
-    TokenV1, ADDR_VERSION_MULTISIG_SQISIGN_L1, DEFAULT_RESTORE_GAP_LIMIT, DUST_FLOOR,
-    GRAINS_PER_SCRUPLE, PK_LEN,
+    blake3_hash, compute_context_secret, compute_htlc_digest, compute_htlc_sha256_digest,
+    generate_mnemonic_24, parse_address_for_network, parse_mnemonic_24, Hash32, LockDescriptor,
+    Network, P2pkLock, TokenV1, ADDR_VERSION_MULTISIG_SQISIGN_L1, DEFAULT_RESTORE_GAP_LIMIT,
+    DUST_FLOOR, GRAINS_PER_SCRUPLE, PK_LEN,
 };
 use scruple_cash_wallet::{Wallet, WalletStore};
 
@@ -538,7 +538,36 @@ impl FfiWallet {
         Ok(FfiHtlcNoteResult::new(send_res, lock))
     }
 
-    /// Claim an incoming HTLC `scashA...` note by supplying the 32-byte preimage hex.
+    /// Lock a Lightning-compatible SHA-256 HTLC note (tag `0x03`) on `federation_id` with
+    /// `locktime_offset_secs > 0`. Refuses if the federation does not advertise tag `0x03`.
+    pub async fn htlc_create_sha256_note(
+        &self,
+        federation_id: String,
+        amount_grains: u64,
+        payment_hash_hex: String,
+        receiver_pk_hex: String,
+        locktime_offset_secs: u64,
+        memo: String,
+    ) -> FfiResult<FfiHtlcNoteResult> {
+        let fed_id = parse_hash32_hex("federation_id", &federation_id)?;
+        let payment_hash = parse_hash32_hex("payment_hash_hex", &payment_hash_hex)?;
+        let receiver_pk = parse_pk83_hex("receiver_pk_hex", &receiver_pk_hex)?;
+        let mut w = self.inner.lock().await;
+        let (send_res, lock) = w
+            .htlc_create_sha256_note(
+                &fed_id,
+                amount_grains,
+                payment_hash,
+                receiver_pk,
+                locktime_offset_secs,
+                &memo,
+            )
+            .await?;
+        Ok(FfiHtlcNoteResult::new_sha256(send_res, lock))
+    }
+
+    /// Claim an incoming HTLC (BLAKE3 `0x02` or SHA-256 `0x03`) `scashA...` note by supplying the
+    /// 32-byte preimage hex.
     pub async fn htlc_claim(
         &self,
         token: String,
@@ -550,7 +579,8 @@ impl FfiWallet {
         Ok(FfiReceiveResult::new(&note, &swap))
     }
 
-    /// Reclaim an expired HTLC or P2PK `scashA...` note after consensus `epoch_timestamp >= locktime`.
+    /// Reclaim an expired HTLC (`0x02` or `0x03`) or P2PK `scashA...` note after consensus
+    /// `epoch_timestamp >= locktime`.
     pub async fn htlc_refund(&self, token: String) -> FfiResult<FfiReceiveResult> {
         let mut w = self.inner.lock().await;
         let (note, swap) = w.htlc_refund(token.trim()).await?;
@@ -712,6 +742,14 @@ pub fn validate_mnemonic(phrase: String) -> bool {
 pub fn compute_htlc_digest_hex(preimage_hex: String) -> FfiResult<String> {
     let preimage = parse_hash32_hex("preimage_hex", &preimage_hex)?;
     Ok(hex::encode(compute_htlc_digest(&preimage)))
+}
+
+/// Compute the Lightning-compatible SHA-256 HTLC digest (`64-hex`) from a 32-byte preimage
+/// (`64-hex`): `SHA256(preimage_32)`.
+#[uniffi::export]
+pub fn compute_htlc_sha256_digest_hex(preimage_hex: String) -> FfiResult<String> {
+    let preimage = parse_hash32_hex("preimage_hex", &preimage_hex)?;
+    Ok(hex::encode(compute_htlc_sha256_digest(&preimage)))
 }
 
 /// Compute a raw BLAKE3-256 digest (`64-hex`) over arbitrary bytes.

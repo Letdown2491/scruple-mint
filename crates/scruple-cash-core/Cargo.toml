@@ -21,6 +21,7 @@ rand.workspace = true
 rand_chacha.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 sqisign-rs.workspace = true
 sqisign-verify.workspace = true
 thiserror.workspace = true

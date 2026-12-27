@@ -3,14 +3,15 @@ use std::sync::OnceLock;
 use base64::engine::general_purpose::STANDARD as BASE64_STD;
 use base64::Engine;
 use scruple_cash_core::{
-    compute_commitment, compute_htlc_digest, compute_melt_bind_digest,
+    compute_commitment, compute_htlc_digest, compute_htlc_sha256_digest, compute_melt_bind_digest,
     compute_melt_bind_digest_with_refund, compute_mint_claim_digest, compute_note_id,
     compute_spend_digest, compute_swap_bind_digest, decrypt_recovery_hint, derive_multisig_keypair,
     derive_multisig_pubkey, encrypt_recovery_hint, format_address_bech32m,
     generate_keypair_from_seed, parse_bech32m_for_network, sign_message, verify_merkle_path,
-    HtlcLock, HtlcWitness, LockAuthorization, LockDescriptor, LockWitness, MeltQuoteRequest,
-    MeltRequest, MintOutputSpec, MintQuoteRequest, MintRequest, MintResponse, Note, NullifierState,
-    SwapRequest, SwapResponse, ADDR_VERSION_SQISIGN_L1, BEARER_LOCK_HASH, PK_LEN, TREE_DEPTH,
+    HtlcLock, HtlcSha256Lock, HtlcWitness, LockAuthorization, LockDescriptor, LockWitness,
+    MeltQuoteRequest, MeltRequest, MintOutputSpec, MintQuoteRequest, MintRequest, MintResponse,
+    Note, NullifierState, SwapRequest, SwapResponse, ADDR_VERSION_SQISIGN_L1, BEARER_LOCK_HASH,
+    LOCK_TAG_HTLC, LOCK_TAG_HTLC_SHA256, LOCK_TAG_P2PK, PK_LEN, TREE_DEPTH,
 };
 
 use super::l1_sync::split_deposit_amount;
@@ -11029,4 +11030,237 @@ fn distributed_bft_restart_policy_sync_converges_live_and_replay() {
         matches!(err, FedError::PolicyViolation(ref msg) if msg.contains("hourly outflow rate limit")),
         "expected hourly rate-limit rejection proving pre-restart outflow_log was preserved, got {err:?}"
     );
+}
+
+#[test]
+fn htlc_sha256_info_advertisement_rolling_upgrade_toggle_claim_and_refund() {
+    let fx_disabled = build_fixture(
+        Network::Testnet,
+        3,
+        4,
+        FedStorage::in_memory().unwrap(),
+        TestDigestStarkVerifier,
+        |cfg| {
+            // Safe rolling-upgrade default: `enable_sha256_htlc` defaults to `false`.
+            assert!(!cfg.enable_sha256_htlc);
+        },
+    );
+    let fx_enabled = build_fixture(
+        Network::Testnet,
+        3,
+        4,
+        FedStorage::in_memory().unwrap(),
+        TestDigestStarkVerifier,
+        |cfg| {
+            cfg.enable_sha256_htlc = true;
+        },
+    );
+
+    // 1. `/v1/info` advertises [1, 2] by default (safe rolling upgrade) and [1, 2, 3] when enabled;
+    //    `federation_id` stays identical while `policy_fingerprint` reflects the toggle.
+    let info_enabled = fx_enabled.engine.info().unwrap();
+    let info_disabled = fx_disabled.engine.info().unwrap();
+    assert_eq!(
+        info_enabled.supported_lock_tags,
+        vec![LOCK_TAG_P2PK, LOCK_TAG_HTLC, LOCK_TAG_HTLC_SHA256]
+    );
+    assert!(info_enabled.supports_lock_tag(LOCK_TAG_HTLC_SHA256));
+    assert_eq!(
+        info_disabled.supported_lock_tags,
+        vec![LOCK_TAG_P2PK, LOCK_TAG_HTLC]
+    );
+    assert!(!info_disabled.supports_lock_tag(LOCK_TAG_HTLC_SHA256));
+    assert_eq!(
+        fx_enabled.engine.federation_id(),
+        fx_disabled.engine.federation_id()
+    );
+    assert_ne!(
+        fx_enabled.engine.policy_fingerprint(),
+        fx_disabled.engine.policy_fingerprint()
+    );
+
+    let (rx_pk, rx_sk) = generate_keypair_from_seed([0xE1; 32]);
+    let (rf_pk, rf_sk) = generate_keypair_from_seed([0xE2; 32]);
+    let preimage = [0x42u8; 32];
+    let payment_hash = compute_htlc_sha256_digest(&preimage);
+    let locktime = 1_800_000_500u64;
+    let lock = HtlcSha256Lock {
+        htlc_digest: payment_hash,
+        receiver_pk: rx_pk,
+        locktime,
+        refund_pk: rf_pk,
+    };
+    let lock_hash = lock.lock_hash();
+
+    let build_locked_swap =
+        |fx: &TestFedFixture<TestDigestStarkVerifier>,
+         req_id: &str,
+         note: &Note,
+         anchor_root: Hash32,
+         out_secret: Hash32,
+         witness_builder: &dyn Fn(&Hash32) -> LockWitness| {
+            let nf = note.nullifier().unwrap();
+            let cm_out =
+                Note::new_bearer(fx.engine.federation_id(), 0, note.amount - 1, out_secret)
+                    .unwrap()
+                    .commitment()
+                    .unwrap();
+            let bd = compute_swap_bind_digest(req_id, &[]);
+            let sd = compute_spend_digest(
+                &fx.engine.federation_id(),
+                0,
+                0,
+                &[nf],
+                &[cm_out],
+                0,
+                1,
+                &bd,
+            )
+            .unwrap();
+            let stmt = SwapMeltStatement {
+                federation_id: fx.engine.federation_id(),
+                in_tree_id: 0,
+                out_tree_id: 0,
+                anchor_root,
+                nullifiers: vec![nf],
+                out_commitments: vec![cm_out],
+                in_lock_hashes: vec![lock_hash],
+                melt_amount: 0,
+                fee: 1,
+                bind_digest: bd,
+            };
+            SwapRequest {
+                request_id: req_id.into(),
+                in_tree_id: 0,
+                out_tree_id: 0,
+                anchor_root,
+                nullifiers: vec![nf],
+                out_commitments: vec![cm_out],
+                in_lock_hashes: vec![lock_hash],
+                fee: 1,
+                bind_digest: bd,
+                stark_proof_b64: BASE64_STD.encode(TestDigestStarkVerifier::make_test_proof(&stmt)),
+                lock_witnesses: vec![LockAuthorization {
+                    input_index: 0,
+                    descriptor: LockDescriptor::HtlcSha256(lock.clone()),
+                    witness: witness_builder(&sd),
+                }],
+                recovery_hints: vec![],
+            }
+        };
+
+    // 2. When `enable_sha256_htlc == false`, both `pre_validate_swap` and `swap` reject 0x03!
+    let (note_dis, _, mint_dis) =
+        fund_and_mint_note(&fx_disabled, 50_000, [0xE3; 32], lock_hash, false);
+    let req_dis = build_locked_swap(
+        &fx_disabled,
+        "req_sha256_disabled",
+        &note_dis,
+        mint_dis.new_root,
+        [0xE4; 32],
+        &|sd| {
+            LockWitness::HtlcSha256(HtlcWitness::Claim {
+                preimage,
+                sig: sign_message(&rx_sk, sd).unwrap(),
+            })
+        },
+    );
+    assert!(matches!(
+        fx_disabled.engine.pre_validate_swap(&req_dis),
+        Err(FedError::LockVerificationFailed(_))
+    ));
+    assert!(matches!(
+        fx_disabled.engine.swap(req_dis),
+        Err(FedError::LockVerificationFailed(_))
+    ));
+
+    // 3. When `enable_sha256_htlc == true`:
+    //    a) Claim before locktime: wrong preimage fails, valid SHA-256 preimage succeeds!
+    let (note_claim, _, mint_claim) =
+        fund_and_mint_note(&fx_enabled, 50_000, [0xE5; 32], lock_hash, false);
+    let req_bad_pre = build_locked_swap(
+        &fx_enabled,
+        "req_sha256_bad_pre",
+        &note_claim,
+        mint_claim.new_root,
+        [0xE6; 32],
+        &|sd| {
+            LockWitness::HtlcSha256(HtlcWitness::Claim {
+                preimage: [0x99u8; 32],
+                sig: sign_message(&rx_sk, sd).unwrap(),
+            })
+        },
+    );
+    assert!(matches!(
+        fx_enabled.engine.swap(req_bad_pre),
+        Err(FedError::LockVerificationFailed(_))
+    ));
+    let req_good_claim = build_locked_swap(
+        &fx_enabled,
+        "req_sha256_good_claim",
+        &note_claim,
+        mint_claim.new_root,
+        [0xE7; 32],
+        &|sd| {
+            LockWitness::HtlcSha256(HtlcWitness::Claim {
+                preimage,
+                sig: sign_message(&rx_sk, sd).unwrap(),
+            })
+        },
+    );
+    let claim_resp = fx_enabled.engine.swap(req_good_claim).unwrap();
+    assert_eq!(claim_resp.leaf_indices.len(), 1);
+
+    //    b) Refund path: rejected before locktime; after consensus clock advances past locktime,
+    //       claim is rejected and refund succeeds!
+    let (note_refund, _, mint_refund) =
+        fund_and_mint_note(&fx_enabled, 40_000, [0xE8; 32], lock_hash, false);
+    let req_refund = build_locked_swap(
+        &fx_enabled,
+        "req_sha256_refund",
+        &note_refund,
+        mint_refund.new_root,
+        [0xE9; 32],
+        &|sd| {
+            LockWitness::HtlcSha256(HtlcWitness::Refund {
+                sig: sign_message(&rf_sk, sd).unwrap(),
+            })
+        },
+    );
+    assert!(matches!(
+        fx_enabled.engine.swap(req_refund.clone()),
+        Err(FedError::LockVerificationFailed(_))
+    ));
+
+    fx_enabled
+        .engine
+        .advance_consensus_clock(&[1_800_000_260, 1_800_000_270, 1_800_000_280])
+        .unwrap();
+    fx_enabled
+        .engine
+        .advance_consensus_clock(&[1_800_000_500, 1_800_000_505, 1_800_000_510])
+        .unwrap();
+
+    // Claim at/after locktime is rejected!
+    let req_late_claim = build_locked_swap(
+        &fx_enabled,
+        "req_sha256_late_claim",
+        &note_refund,
+        mint_refund.new_root,
+        [0xEA; 32],
+        &|sd| {
+            LockWitness::HtlcSha256(HtlcWitness::Claim {
+                preimage,
+                sig: sign_message(&rx_sk, sd).unwrap(),
+            })
+        },
+    );
+    assert!(matches!(
+        fx_enabled.engine.swap(req_late_claim),
+        Err(FedError::LockVerificationFailed(_))
+    ));
+
+    // Refund at/after locktime succeeds!
+    let refund_resp = fx_enabled.engine.swap(req_refund).unwrap();
+    assert_eq!(refund_resp.leaf_indices.len(), 1);
 }

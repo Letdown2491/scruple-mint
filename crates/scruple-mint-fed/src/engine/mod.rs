@@ -21,9 +21,9 @@ use scruple_cash_core::{
     FederationInfo, FederationStatus, FeePolicy, GuardianDescriptor, GuardianSignature, Hash32,
     L1Policy, MeltSpeed, MeltState, MerklePathResponse, MerkleRootResponse, MerkleSubtreeResponse,
     MintLimits, MintQuote, MintQuoteState, Network, RecoveryHintEnvelope, RestoreRequest,
-    RestoreResponse, TreeState, TreesInfo, DUST_FLOOR, MAX_CHECKSTATE_BATCH,
-    MAX_NOTE_AMOUNT_EXCLUSIVE, MAX_RESTORE_BATCH, MAX_STARK_PROOF_BYTES, MAX_TREE_LEAVES,
-    SUITE_PQ_STARK_BLAKE3, TREE_ROTATION_THRESHOLD_LEAVES,
+    RestoreResponse, TreeState, TreesInfo, DUST_FLOOR, LOCK_TAG_HTLC, LOCK_TAG_HTLC_SHA256,
+    LOCK_TAG_P2PK, MAX_CHECKSTATE_BATCH, MAX_NOTE_AMOUNT_EXCLUSIVE, MAX_RESTORE_BATCH,
+    MAX_STARK_PROOF_BYTES, MAX_TREE_LEAVES, SUITE_PQ_STARK_BLAKE3, TREE_ROTATION_THRESHOLD_LEAVES,
 };
 
 use crate::bft::{
@@ -129,6 +129,13 @@ pub struct FederationConfig {
     pub initial_epoch_timestamp: u64,
     pub max_active_unpaid_mint_quotes: usize,
     pub max_active_unpaid_melt_quotes: usize,
+    /// Operator rolling-upgrade safety flag controlling Lightning-compatible SHA-256 HTLC locks
+    /// (tag `0x03`). Defaults to `false` for safe opt-in rolling upgrades across existing
+    /// federations: when `false`, `/v1/info` advertises `[0x01, 0x02]` (matching legacy guardians)
+    /// and swap/melt lock verification rejects `LockDescriptor::HtlcSha256` before BFT commit.
+    /// Fresh federations created via `init-federation` / `assemble-federation` explicitly enable
+    /// this flag unless `--disable-sha256-htlc` is passed.
+    pub enable_sha256_htlc: bool,
 }
 
 impl FederationConfig {
@@ -187,6 +194,16 @@ impl FederationConfig {
             initial_epoch_timestamp,
             max_active_unpaid_mint_quotes: DEFAULT_MAX_ACTIVE_UNPAID_MINT_QUOTES,
             max_active_unpaid_melt_quotes: DEFAULT_MAX_ACTIVE_UNPAID_MELT_QUOTES,
+            enable_sha256_htlc: false,
+        }
+    }
+
+    /// Return the canonical conditional lock descriptor wire tags advertised by this config.
+    pub fn supported_lock_tags(&self) -> Vec<u8> {
+        if self.enable_sha256_htlc {
+            vec![LOCK_TAG_P2PK, LOCK_TAG_HTLC, LOCK_TAG_HTLC_SHA256]
+        } else {
+            vec![LOCK_TAG_P2PK, LOCK_TAG_HTLC]
         }
     }
 
@@ -332,6 +349,7 @@ impl FederationConfig {
         h.update(&self.max_clock_step_secs.to_le_bytes());
         h.update(&(self.max_active_unpaid_mint_quotes as u64).to_le_bytes());
         h.update(&(self.max_active_unpaid_melt_quotes as u64).to_le_bytes());
+        h.update(&[u8::from(self.enable_sha256_htlc)]);
 
         *h.finalize().as_bytes()
     }
@@ -734,6 +752,7 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
                 .storage
                 .load_bft_replica_state()?
                 .map(|r| r.current_epoch_seq),
+            supported_lock_tags: self.config.supported_lock_tags(),
         })
     }
 

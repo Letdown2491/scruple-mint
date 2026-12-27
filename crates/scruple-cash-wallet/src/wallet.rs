@@ -17,20 +17,21 @@ use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
 use scruple_cash_core::{
-    compute_commitment, compute_htlc_digest, compute_melt_bind_digest_with_refund,
-    compute_mint_claim_digest, compute_note_id, compute_nullifier, compute_spend_digest,
-    compute_swap_bind_digest, decrypt_recovery_hint, derive_mint_claim_keypair,
-    derive_multisig_keypair, derive_note_secret, derive_send_note_secret, encrypt_recovery_hint,
-    generate_mnemonic_24, mnemonic_to_master_seed, parse_bech32m_for_network, parse_mnemonic_24,
-    sign_message, CheckStateRequest, CompactNote, CustodyMode, FederationInfo, Hash32, HintTag,
-    HtlcLock, HtlcWitness, LockAuthorization, LockDescriptor, LockWitness, MeltQuote,
-    MeltQuoteRequest, MeltRequest, MeltResponse, MeltSpeed, MeltState, MerklePath,
-    MerkleRootResponse, MerkleSubtreeResponse, MintOutputSpec, MintQuote, MintQuoteRequest,
-    MintQuoteState, MintRequest, MintResponse, MonotonicCounterTracker, Network, NullifierState,
-    P2pkWitness, RecoveryHintEnvelope, RestoreRequest, SwapRequest, SwapResponse, TokenV1,
-    TreeState, ADDR_VERSION_MULTISIG_SQISIGN_L1, BEARER_LOCK_HASH, DEFAULT_RESTORE_GAP_LIMIT,
-    DUST_FLOOR, MAX_CHECKSTATE_BATCH, MAX_MEMO_LEN, MAX_RESTORE_BATCH, MAX_SWAP_INPUTS,
-    MAX_URL_LEN, PK_LEN, SUITE_PQ_STARK_BLAKE3, TOKEN_VERSION_V1,
+    compute_commitment, compute_htlc_digest, compute_htlc_sha256_digest,
+    compute_melt_bind_digest_with_refund, compute_mint_claim_digest, compute_note_id,
+    compute_nullifier, compute_spend_digest, compute_swap_bind_digest, decrypt_recovery_hint,
+    derive_mint_claim_keypair, derive_multisig_keypair, derive_note_secret,
+    derive_send_note_secret, encrypt_recovery_hint, generate_mnemonic_24, mnemonic_to_master_seed,
+    parse_bech32m_for_network, parse_mnemonic_24, sign_message, CheckStateRequest, CompactNote,
+    CustodyMode, FederationInfo, Hash32, HintTag, HtlcLock, HtlcSha256Lock, HtlcWitness,
+    LockAuthorization, LockDescriptor, LockWitness, MeltQuote, MeltQuoteRequest, MeltRequest,
+    MeltResponse, MeltSpeed, MeltState, MerklePath, MerkleRootResponse, MerkleSubtreeResponse,
+    MintOutputSpec, MintQuote, MintQuoteRequest, MintQuoteState, MintRequest, MintResponse,
+    MonotonicCounterTracker, Network, NullifierState, P2pkWitness, RecoveryHintEnvelope,
+    RestoreRequest, SwapRequest, SwapResponse, TokenV1, TreeState,
+    ADDR_VERSION_MULTISIG_SQISIGN_L1, BEARER_LOCK_HASH, DEFAULT_RESTORE_GAP_LIMIT, DUST_FLOOR,
+    LOCK_TAG_HTLC, LOCK_TAG_HTLC_SHA256, MAX_CHECKSTATE_BATCH, MAX_MEMO_LEN, MAX_RESTORE_BATCH,
+    MAX_SWAP_INPUTS, MAX_URL_LEN, PK_LEN, SIG_LEN, SUITE_PQ_STARK_BLAKE3, TOKEN_VERSION_V1,
 };
 use scruple_cash_zk::{
     prove_swap_melt, InputNoteWitness, OutputNoteWitness, SwapMeltPublicInputs, SwapMeltWitness,
@@ -83,6 +84,100 @@ enum ReceiveMode {
     Plain,
     HtlcClaim(Hash32),
     Refund,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HtlcHashKind {
+    Blake3,
+    Sha256,
+}
+
+impl HtlcHashKind {
+    fn compute_digest(self, preimage: &Hash32) -> Hash32 {
+        match self {
+            Self::Blake3 => compute_htlc_digest(preimage),
+            Self::Sha256 => compute_htlc_sha256_digest(preimage),
+        }
+    }
+
+    fn wrap_witness(self, witness: HtlcWitness) -> LockWitness {
+        match self {
+            Self::Blake3 => LockWitness::Htlc(witness),
+            Self::Sha256 => LockWitness::HtlcSha256(witness),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct HtlcLockView {
+    kind: HtlcHashKind,
+    htlc_digest: Hash32,
+    receiver_pk: [u8; PK_LEN],
+    locktime: u64,
+    refund_pk: [u8; PK_LEN],
+}
+
+fn extract_htlc_lock(desc: &LockDescriptor) -> Option<HtlcLockView> {
+    match desc {
+        LockDescriptor::Htlc(h) => Some(HtlcLockView {
+            kind: HtlcHashKind::Blake3,
+            htlc_digest: h.htlc_digest,
+            receiver_pk: h.receiver_pk,
+            locktime: h.locktime,
+            refund_pk: h.refund_pk,
+        }),
+        LockDescriptor::HtlcSha256(h) => Some(HtlcLockView {
+            kind: HtlcHashKind::Sha256,
+            htlc_digest: h.htlc_digest,
+            receiver_pk: h.receiver_pk,
+            locktime: h.locktime,
+            refund_pk: h.refund_pk,
+        }),
+        LockDescriptor::P2pk(_) => None,
+    }
+}
+
+fn build_htlc_witness(
+    htlc: &HtlcLockView,
+    sig: [u8; SIG_LEN],
+    refund_path: bool,
+    htlc_preimage: Option<Hash32>,
+) -> WalletResult<LockWitness> {
+    let inner = if refund_path {
+        HtlcWitness::Refund { sig }
+    } else {
+        let preimage = htlc_preimage.ok_or_else(|| {
+            WalletError::Htlc(
+                "HTLC claim requires explicit 32-byte preimage via htlc_claim()".into(),
+            )
+        })?;
+        if htlc.kind.compute_digest(&preimage) != htlc.htlc_digest {
+            return Err(WalletError::Htlc(
+                "supplied preimage does not match HTLC digest".into(),
+            ));
+        }
+        HtlcWitness::Claim { preimage, sig }
+    };
+    Ok(htlc.kind.wrap_witness(inner))
+}
+
+fn build_lock_witness(
+    desc: &LockDescriptor,
+    sig: [u8; SIG_LEN],
+    refund_path: bool,
+    htlc_preimage: Option<Hash32>,
+) -> WalletResult<LockWitness> {
+    match desc {
+        LockDescriptor::P2pk(_) => Ok(if refund_path {
+            LockWitness::P2pk(P2pkWitness::Refund { sig })
+        } else {
+            LockWitness::P2pk(P2pkWitness::Receiver { sig })
+        }),
+        LockDescriptor::Htlc(_) | LockDescriptor::HtlcSha256(_) => {
+            let htlc = extract_htlc_lock(desc).expect("HTLC variant");
+            build_htlc_witness(&htlc, sig, refund_path, htlc_preimage)
+        }
+    }
 }
 
 /// Summary of wallet balances across all joined federations.
@@ -1912,6 +2007,16 @@ impl Wallet {
             Some(pair) => pair,
             None => self.sync_notes_and_federation(fed_id).await?,
         };
+        if let Some(ref desc) = lock_descriptor {
+            let tag = desc.tag();
+            if !info.supports_lock_tag(tag) {
+                return Err(WalletError::Htlc(format!(
+                    "federation {} does not advertise support for lock tag 0x{tag:02x} (supported: {:?}); refusing to lock funds",
+                    hex::encode(fed_id),
+                    info.effective_supported_lock_tags()
+                )));
+            }
+        }
         let swap_fee = info.fees.swap_fee_grains;
         validate_swap_fee(swap_fee)?;
         if amount_grains <= swap_fee {
@@ -2606,8 +2711,7 @@ impl Wallet {
             let lock_hash = match &cn.lock_desc {
                 Some(raw) => {
                     let desc = LockDescriptor::from_bytes(raw)?;
-                    if matches!(mode, ReceiveMode::Plain) && matches!(desc, LockDescriptor::Htlc(_))
-                    {
+                    if matches!(mode, ReceiveMode::Plain) && extract_htlc_lock(&desc).is_some() {
                         return Err(WalletError::Htlc(
                             "HTLC-locked notes cannot be claimed via plain receive(); use htlc_claim() or htlc_refund()"
                                 .into(),
@@ -2622,7 +2726,7 @@ impl Wallet {
             note_lock_hashes.push(lock_hash);
         }
 
-        if let ReceiveMode::HtlcClaim(preimage) = mode {
+        let claimed_htlc = if let ReceiveMode::HtlcClaim(preimage) = mode {
             // C8 Gate 1: Prevent bundling an underpaid HTLC with decoy notes to leak preimage!
             if token.notes.len() != 1 {
                 return Err(WalletError::Htlc(format!(
@@ -2631,14 +2735,11 @@ impl Wallet {
                 )));
             }
             let htlc = match parsed_locks.first() {
-                Some((0, LockDescriptor::Htlc(h))) => h,
-                _ => {
-                    return Err(WalletError::Htlc(
-                        "htlc_claim requires an HTLC-locked note".into(),
-                    ));
-                }
-            };
-            if compute_htlc_digest(&preimage) != htlc.htlc_digest {
+                Some((0, desc)) => extract_htlc_lock(desc),
+                _ => None,
+            }
+            .ok_or_else(|| WalletError::Htlc("htlc_claim requires an HTLC-locked note".into()))?;
+            if htlc.kind.compute_digest(&preimage) != htlc.htlc_digest {
                 return Err(WalletError::Htlc(
                     "supplied preimage does not match HTLC digest".into(),
                 ));
@@ -2666,7 +2767,10 @@ impl Wallet {
                         .into(),
                 ));
             }
-        }
+            Some(htlc)
+        } else {
+            None
+        };
 
         let in_tree_id = token.notes[0].tree_id;
         if token.notes.iter().any(|n| n.tree_id != in_tree_id) {
@@ -2753,10 +2857,7 @@ impl Wallet {
             };
         let attested_epoch_ts = self.attested_epoch_timestamp(&fed_id)?;
 
-        if let ReceiveMode::HtlcClaim(_) = mode {
-            let Some((_, LockDescriptor::Htlc(htlc))) = parsed_locks.first() else {
-                unreachable!("validated above");
-            };
+        if let Some(htlc) = claimed_htlc {
             // C8 Gate 4 + C9: Require `htlc.locktime == 0 || attested_epoch_ts < htlc.locktime`!
             if htlc.locktime != 0 && attested_epoch_ts >= htlc.locktime {
                 return Err(WalletError::Htlc(format!(
@@ -2777,18 +2878,19 @@ impl Wallet {
         } else if matches!(mode, ReceiveMode::Refund) {
             let my_pk = self.sqisign_pubkey();
             for (_, desc) in &parsed_locks {
-                if let LockDescriptor::Htlc(htlc) = desc {
-                    if htlc.refund_pk != my_pk {
-                        return Err(WalletError::Htlc(
-                            "HTLC refund_pk does not match this wallet's SQIsign pubkey".into(),
-                        ));
-                    }
-                    if htlc.locktime == 0 || attested_epoch_ts < htlc.locktime {
-                        return Err(WalletError::Htlc(format!(
-                            "HTLC locktime {} not yet reached at attested epoch_timestamp {attested_epoch_ts}",
-                            htlc.locktime
-                        )));
-                    }
+                let Some(htlc) = extract_htlc_lock(desc) else {
+                    continue;
+                };
+                if htlc.refund_pk != my_pk {
+                    return Err(WalletError::Htlc(
+                        "HTLC refund_pk does not match this wallet's SQIsign pubkey".into(),
+                    ));
+                }
+                if htlc.locktime == 0 || attested_epoch_ts < htlc.locktime {
+                    return Err(WalletError::Htlc(format!(
+                        "HTLC locktime {} not yet reached at attested epoch_timestamp {attested_epoch_ts}",
+                        htlc.locktime
+                    )));
                 }
             }
         }
@@ -2913,33 +3015,7 @@ impl Wallet {
                 )?;
                 for (input_index, desc) in &parsed_locks {
                     let sig = sign_message(my_sk, &spend_digest)?;
-                    let witness = match desc {
-                        LockDescriptor::P2pk(_) => {
-                            if refund_path {
-                                LockWitness::P2pk(P2pkWitness::Refund { sig })
-                            } else {
-                                LockWitness::P2pk(P2pkWitness::Receiver { sig })
-                            }
-                        }
-                        LockDescriptor::Htlc(htlc) => {
-                            if refund_path {
-                                LockWitness::Htlc(HtlcWitness::Refund { sig })
-                            } else {
-                                let preimage = htlc_preimage.ok_or_else(|| {
-                                    WalletError::Htlc(
-                                        "HTLC claim requires explicit 32-byte preimage via htlc_claim()"
-                                            .into(),
-                                    )
-                                })?;
-                                if compute_htlc_digest(&preimage) != htlc.htlc_digest {
-                                    return Err(WalletError::Htlc(
-                                        "supplied preimage does not match HTLC digest".into(),
-                                    ));
-                                }
-                                LockWitness::Htlc(HtlcWitness::Claim { preimage, sig })
-                            }
-                        }
-                    };
+                    let witness = build_lock_witness(desc, sig, refund_path, htlc_preimage)?;
                     lock_witnesses.push(LockAuthorization {
                         input_index: *input_index,
                         descriptor: desc.clone(),
@@ -4981,6 +5057,36 @@ impl Wallet {
         Ok((invoice, preimage))
     }
 
+    async fn prepare_htlc_lock_context(
+        &mut self,
+        fed_id: &Hash32,
+        amount_grains: u64,
+        locktime_offset_secs: u64,
+        memo: &str,
+        required_tag: u8,
+    ) -> WalletResult<(FederationInfo, VerifiedMerkleRoot, u64, [u8; PK_LEN])> {
+        if locktime_offset_secs == 0 {
+            return Err(WalletError::InvalidArgument(
+                "HTLC locktime_offset_secs must be > 0 to prevent permanent lockup".into(),
+            ));
+        }
+        let _ = self.validate_send_token_fields(fed_id, amount_grains, memo)?;
+        let (info, root_resp) = self.sync_notes_and_federation(fed_id).await?;
+        if !info.supports_lock_tag(required_tag) {
+            return Err(WalletError::Htlc(format!(
+                "federation {} does not advertise support for lock tag 0x{required_tag:02x} (supported: {:?}); refusing to lock funds",
+                hex::encode(fed_id),
+                info.effective_supported_lock_tags()
+            )));
+        }
+        let attested_ts = self.attested_epoch_timestamp(fed_id)?;
+        let locktime = attested_ts
+            .checked_add(locktime_offset_secs)
+            .ok_or_else(|| WalletError::InvalidArgument("HTLC locktime overflow".into()))?;
+        let refund_pk = self.sqisign_pubkey();
+        Ok((info, root_resp, locktime, refund_pk))
+    }
+
     /// Create a post-quantum BLAKE3 + SQIsign HTLC note on `fed_id` locked to
     /// `(htlc_digest, receiver_pk, locktime = attested_epoch_timestamp + locktime_offset_secs, refund_pk = self.sqisign_pubkey())`.
     /// Rejects `locktime_offset_secs == 0` to prevent accidental permanent lockup (C9).
@@ -4993,18 +5099,15 @@ impl Wallet {
         locktime_offset_secs: u64,
         memo: &str,
     ) -> WalletResult<(SendResult, HtlcLock)> {
-        if locktime_offset_secs == 0 {
-            return Err(WalletError::InvalidArgument(
-                "HTLC locktime_offset_secs must be > 0 to prevent permanent lockup".into(),
-            ));
-        }
-        let _ = self.validate_send_token_fields(fed_id, amount_grains, memo)?;
-        let (info, root_resp) = self.sync_notes_and_federation(fed_id).await?;
-        let attested_ts = self.attested_epoch_timestamp(fed_id)?;
-        let locktime = attested_ts
-            .checked_add(locktime_offset_secs)
-            .ok_or_else(|| WalletError::InvalidArgument("HTLC locktime overflow".into()))?;
-        let refund_pk = self.sqisign_pubkey();
+        let (info, root_resp, locktime, refund_pk) = self
+            .prepare_htlc_lock_context(
+                fed_id,
+                amount_grains,
+                locktime_offset_secs,
+                memo,
+                LOCK_TAG_HTLC,
+            )
+            .await?;
         let htlc_lock = HtlcLock {
             htlc_digest,
             receiver_pk,
@@ -5017,6 +5120,48 @@ impl Wallet {
                 amount_grains,
                 memo,
                 Some(LockDescriptor::Htlc(htlc_lock.clone())),
+                None,
+                Some((info, root_resp)),
+            )
+            .await?;
+        Ok((send_res, htlc_lock))
+    }
+
+    /// Create a Lightning-compatible SHA-256 HTLC note (tag `0x03`) on `fed_id` locked to
+    /// `(payment_hash, receiver_pk, locktime = attested_epoch_timestamp + locktime_offset_secs, refund_pk = self.sqisign_pubkey())`.
+    ///
+    /// Rejects `locktime_offset_secs == 0` (C9) and verifies that the federation's quorum-verified
+    /// `/v1/info` advertises support for `LOCK_TAG_HTLC_SHA256` (`0x03`) before locking funds.
+    pub async fn htlc_create_sha256_note(
+        &mut self,
+        fed_id: &Hash32,
+        amount_grains: u64,
+        payment_hash: Hash32,
+        receiver_pk: [u8; PK_LEN],
+        locktime_offset_secs: u64,
+        memo: &str,
+    ) -> WalletResult<(SendResult, HtlcSha256Lock)> {
+        let (info, root_resp, locktime, refund_pk) = self
+            .prepare_htlc_lock_context(
+                fed_id,
+                amount_grains,
+                locktime_offset_secs,
+                memo,
+                LOCK_TAG_HTLC_SHA256,
+            )
+            .await?;
+        let htlc_lock = HtlcSha256Lock {
+            htlc_digest: payment_hash,
+            receiver_pk,
+            locktime,
+            refund_pk,
+        };
+        let send_res = self
+            .send_with_lock_secret_and_sync(
+                fed_id,
+                amount_grains,
+                memo,
+                Some(LockDescriptor::HtlcSha256(htlc_lock.clone())),
                 None,
                 Some((info, root_resp)),
             )
@@ -6074,6 +6219,13 @@ fn federation_info_quorum_digest(info: &FederationInfo, include_trees: bool) -> 
     h.update(&info.l1_policy.melt_timeout_secs.to_le_bytes());
     h.update(&info.l1_policy.late_deposit_monitor_secs.to_le_bytes());
 
+    // Canonical effective supported lock tags: empty (legacy mint) normalizes to [0x01, 0x02]
+    // so mixed old + new-disabled guardians agree during rolling upgrades, while a single
+    // Byzantine guardian advertising 0x03 cannot defeat quorum capability verification.
+    let lock_tags = info.effective_supported_lock_tags();
+    h.update(&(lock_tags.len() as u32).to_le_bytes());
+    h.update(&lock_tags);
+
     if include_trees {
         h.update(&info.trees.active_tree_id.to_le_bytes());
         let mut retired: Vec<_> = info.trees.retired_trees.iter().collect();
@@ -6273,6 +6425,7 @@ async fn prove_blocking(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use scruple_cash_core::LOCK_TAG_P2PK;
 
     #[test]
     fn from_mnemonic_never_replaces_an_existing_wallet() {
@@ -6367,6 +6520,7 @@ mod tests {
             epoch_id: 1,
             epoch_timestamp: 1_800_000_000,
             bft_epoch_seq: Some(0),
+            supported_lock_tags: vec![],
         };
 
         for (i, amt) in [60u64, 50, 40, 20].into_iter().enumerate() {
@@ -6479,6 +6633,7 @@ mod tests {
             epoch_id: 10,
             epoch_timestamp: 1_800_000_000,
             bft_epoch_seq: Some(10),
+            supported_lock_tags: vec![],
         };
 
         // Case 1: Fast Byzantine G0 swaps guardian_id 0 <-> 1 while keeping identical
@@ -6703,6 +6858,7 @@ mod tests {
             epoch_id: 1,
             epoch_timestamp: 1_800_000_000,
             bft_epoch_seq: Some(0),
+            supported_lock_tags: vec![],
         };
         wallet.data.federations.insert(
             hex::encode(fed_id),
@@ -7039,6 +7195,7 @@ mod tests {
             epoch_id: 1,
             epoch_timestamp: 1_800_000_000,
             bft_epoch_seq: Some(0),
+            supported_lock_tags: vec![],
         };
         let body = serde_json::to_string(&info).unwrap();
         let http_resp = format!(
@@ -7062,5 +7219,101 @@ mod tests {
         assert!(wallet.data().federations.is_empty());
         let reopened = Wallet::open(dir.path(), Network::Devnet, None).unwrap();
         assert!(reopened.data().federations.is_empty());
+    }
+
+    #[test]
+    fn quorum_info_enforces_supported_lock_tags_agreement_and_rolling_upgrade_compat() {
+        let legacy_honest = FederationInfo {
+            federation_id: [0x77u8; 32],
+            network: Network::Devnet,
+            suite_id: SUITE_PQ_STARK_BLAKE3,
+            status: scruple_cash_core::FederationStatus::Active,
+            migration_target_fed_id: None,
+            migration_deadline_unix: None,
+            custody: scruple_cash_core::CustodyConfig {
+                mode: CustodyMode::FederatedXsl2Tiered,
+                threshold: 3,
+                guardians_total: 4,
+                guardians: (0u8..4)
+                    .map(|id| scruple_cash_core::GuardianDescriptor {
+                        guardian_id: id,
+                        name: format!("g{id}"),
+                        url: format!("https://g{id}.example.com"),
+                        mldsa65_pk: vec![id + 1; 32],
+                        cold_master_pk: [id + 10; PK_LEN],
+                        hot_master_pk: [id + 20; PK_LEN],
+                    })
+                    .collect(),
+                cold_vault_addrs: vec!["dxsl1z_cold".into()],
+                hot_pool_addrs: vec!["dxsl1z_hot".into()],
+                hot_pool_cap_grains: 1_000_000,
+                hot_hourly_rate_limit_grains: 100_000,
+                hot_daily_rate_limit_grains: 500_000,
+                hot_refill_threshold_grains: 50_000,
+            },
+            trees: scruple_cash_core::TreesInfo {
+                active_tree_id: 0,
+                retired_trees: vec![],
+            },
+            fees: scruple_cash_core::FeePolicy {
+                swap_fee_grains: 1,
+                min_melt_fee_reserve_grains: 1_000,
+            },
+            limits: scruple_cash_core::MintLimits {
+                min_mint_grains: 1_000,
+                max_mint_grains: 100_000_000,
+                min_melt_grains: 1_000,
+                max_melt_grains: 100_000_000,
+                max_stark_proof_bytes: 65_536,
+                max_total_deposits_grains: None,
+            },
+            l1_policy: scruple_cash_core::L1Policy {
+                standard_confirmations: 1,
+                fast_confirmations: None,
+                fast_mint_max_grains: 0,
+                melt_batch_interval_secs: 60,
+                melt_timeout_secs: 3600,
+                late_deposit_monitor_secs: 3600,
+            },
+            epoch_id: 1,
+            epoch_timestamp: 1_800_000_000,
+            bft_epoch_seq: Some(1),
+            supported_lock_tags: vec![],
+        };
+
+        let mut upgraded_disabled = legacy_honest.clone();
+        upgraded_disabled.supported_lock_tags = vec![LOCK_TAG_P2PK, LOCK_TAG_HTLC];
+
+        let mut sha256_enabled = legacy_honest.clone();
+        sha256_enabled.supported_lock_tags =
+            vec![LOCK_TAG_P2PK, LOCK_TAG_HTLC, LOCK_TAG_HTLC_SHA256];
+
+        // 1. Mixed legacy ([]) + upgraded-disabled ([1, 2]) guardians agree on effective [1, 2].
+        let rolling = try_extract_quorum_info(&[
+            legacy_honest.clone(),
+            legacy_honest.clone(),
+            upgraded_disabled.clone(),
+            sha256_enabled.clone(),
+        ])
+        .expect("3-of-4 rolling-upgrade quorum should agree on [1, 2]");
+        assert!(!rolling.supports_lock_tag(LOCK_TAG_HTLC_SHA256));
+
+        // 2. Single Byzantine guardian advertising [1, 2, 3] cannot form quorum with 2 disabled.
+        assert!(try_extract_quorum_info(&[
+            sha256_enabled.clone(),
+            upgraded_disabled.clone(),
+            upgraded_disabled.clone(),
+        ])
+        .is_none());
+
+        // 3. Once >= 3 guardians enable 0x03, quorum advertises 0x03.
+        let enabled = try_extract_quorum_info(&[
+            upgraded_disabled,
+            sha256_enabled.clone(),
+            sha256_enabled.clone(),
+            sha256_enabled,
+        ])
+        .expect("3-of-4 enabled quorum should agree on [1, 2, 3]");
+        assert!(enabled.supports_lock_tag(LOCK_TAG_HTLC_SHA256));
     }
 }

@@ -13,10 +13,11 @@ use scruple_cash_core::{
     compute_spend_digest, compute_swap_bind_digest, parse_bech32m_for_network,
     validate_and_compute_mint_commitments, validate_non_negative_amount, validate_public_key_curve,
     validate_recovery_hint_ciphertext, verify_mint_claim_signature, FederationStatus, FeePolicy,
-    GuardianSignature, Hash32, LockAuthorization, MeltQuote, MeltQuoteRequest, MeltRequest,
-    MeltResponse, MeltState, MintLimits, MintQuote, MintQuoteRequest, MintQuoteState, MintRequest,
-    MintResponse, NullifierState, RecoveryHintEnvelope, SwapRequest, SwapResponse, TreeState,
-    BEARER_LOCK_HASH, DUST_FLOOR, MAX_SWAP_INPUTS, MAX_SWAP_OUTPUTS, MIN_SWAP_INPUTS,
+    GuardianSignature, Hash32, LockAuthorization, LockDescriptor, LockWitness, MeltQuote,
+    MeltQuoteRequest, MeltRequest, MeltResponse, MeltState, MintLimits, MintQuote,
+    MintQuoteRequest, MintQuoteState, MintRequest, MintResponse, NullifierState,
+    RecoveryHintEnvelope, SwapRequest, SwapResponse, TreeState, BEARER_LOCK_HASH, DUST_FLOOR,
+    MAX_SWAP_INPUTS, MAX_SWAP_OUTPUTS, MIN_SWAP_INPUTS,
 };
 
 use crate::bft::{StarkVerifier, SwapMeltStatement};
@@ -272,6 +273,7 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
     /// verification and BEFORE forwarding to BFT consensus.
     pub fn pre_validate_swap(&self, req: &SwapRequest) -> FedResult<()> {
         validate_swap_shape(req, &self.config.fees, &self.config.limits)?;
+        validate_enabled_lock_witnesses(&req.lock_witnesses, self.config.enable_sha256_htlc)?;
         let state = self.load_state()?;
         self.validate_trees_and_anchor(
             state.active_tree_id,
@@ -287,6 +289,7 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
     /// immediately without ever entering STARK verification or BFT leader forwarding.
     pub fn pre_validate_melt(&self, req: &MeltRequest) -> FedResult<MeltQuote> {
         validate_melt_shape(req, &self.config.limits)?;
+        validate_enabled_lock_witnesses(&req.lock_witnesses, self.config.enable_sha256_htlc)?;
         let state = self.load_state()?;
         let quote = self.load_unpaid_melt_for_ts(&req.quote_id, state.epoch_timestamp)?;
         self.validate_trees_and_anchor(
@@ -352,6 +355,7 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
             &req.bind_digest,
             &req.lock_witnesses,
             state.epoch_timestamp,
+            self.config.enable_sha256_htlc,
         )?;
 
         let wtx = self.storage.begin_write()?;
@@ -483,6 +487,7 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
             &req.bind_digest,
             &req.lock_witnesses,
             state.epoch_timestamp,
+            self.config.enable_sha256_htlc,
         )?;
 
         // Check unreserved Hot Pool liquidity to decide PENDING vs AWAITING_REFILL.
@@ -1340,6 +1345,25 @@ pub(super) fn validate_melt_shape(req: &MeltRequest, limits: &MintLimits) -> Fed
     Ok(())
 }
 
+pub(super) fn validate_enabled_lock_witnesses(
+    lock_witnesses: &[LockAuthorization],
+    allow_sha256_htlc: bool,
+) -> FedResult<()> {
+    if !allow_sha256_htlc {
+        for auth in lock_witnesses {
+            if matches!(auth.descriptor, LockDescriptor::HtlcSha256(_))
+                || matches!(auth.witness, LockWitness::HtlcSha256(_))
+            {
+                return Err(FedError::LockVerificationFailed(format!(
+                    "input {}: SHA-256 HTLC locks (tag 0x03) are disabled on this federation",
+                    auth.input_index
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn verify_input_locks(
     federation_id: &Hash32,
@@ -1353,7 +1377,9 @@ pub(super) fn verify_input_locks(
     bind_digest: &Hash32,
     lock_witnesses: &[LockAuthorization],
     epoch_timestamp: u64,
+    allow_sha256_htlc: bool,
 ) -> FedResult<()> {
+    validate_enabled_lock_witnesses(lock_witnesses, allow_sha256_htlc)?;
     if !in_lock_hashes.iter().any(|h| *h != BEARER_LOCK_HASH) {
         return Ok(());
     }
