@@ -171,17 +171,36 @@ pub struct FederationInfo {
     pub supported_lock_tags: Vec<u8>,
 }
 
+/// Return the canonical sorted, deduplicated list of supported conditional lock descriptor wire
+/// tags advertised by a federation (SIP-0002 §6.1).
+///
+/// Older mints that omit `supported_lock_tags` (empty slice) implicitly support only
+/// `[LOCK_TAG_P2PK, LOCK_TAG_HTLC]` (`[0x01, 0x02]`).
+pub fn effective_supported_lock_tags(tags: &[u8]) -> Vec<u8> {
+    if tags.is_empty() {
+        vec![LOCK_TAG_P2PK, LOCK_TAG_HTLC]
+    } else {
+        let mut normalized = tags.to_vec();
+        normalized.sort_unstable();
+        normalized.dedup();
+        normalized
+    }
+}
+
 impl FederationInfo {
+    /// Return the canonical sorted, deduplicated list of supported conditional lock descriptor
+    /// wire tags for this federation (normalizing an omitted/empty `supported_lock_tags` from
+    /// older mints to `[LOCK_TAG_P2PK, LOCK_TAG_HTLC]`).
+    pub fn effective_supported_lock_tags(&self) -> Vec<u8> {
+        effective_supported_lock_tags(&self.supported_lock_tags)
+    }
+
     /// Return whether this federation advertises support for conditional lock descriptor `tag`.
     ///
     /// Older mints that omit `supported_lock_tags` (empty vector) implicitly support only
     /// [`LOCK_TAG_P2PK`] (`0x01`) and [`LOCK_TAG_HTLC`] (`0x02`).
     pub fn supports_lock_tag(&self, tag: u8) -> bool {
-        if self.supported_lock_tags.is_empty() {
-            tag == LOCK_TAG_P2PK || tag == LOCK_TAG_HTLC
-        } else {
-            self.supported_lock_tags.contains(&tag)
-        }
+        self.effective_supported_lock_tags().contains(&tag)
     }
 }
 
@@ -590,6 +609,28 @@ mod tests {
         assert!(!json.contains("supported_lock_tags"));
         // Backward compatibility: older mints omitting supported_lock_tags implicitly support [0x01, 0x02] only.
         assert!(parsed.supported_lock_tags.is_empty());
+        assert_eq!(
+            parsed.effective_supported_lock_tags(),
+            vec![LOCK_TAG_P2PK, LOCK_TAG_HTLC]
+        );
+        assert_eq!(
+            effective_supported_lock_tags(&[]),
+            vec![LOCK_TAG_P2PK, LOCK_TAG_HTLC]
+        );
+        assert_eq!(
+            effective_supported_lock_tags(&[
+                crate::locks::LOCK_TAG_HTLC_SHA256,
+                LOCK_TAG_P2PK,
+                LOCK_TAG_HTLC,
+                LOCK_TAG_P2PK,
+                crate::locks::LOCK_TAG_HTLC_SHA256,
+            ]),
+            vec![
+                LOCK_TAG_P2PK,
+                LOCK_TAG_HTLC,
+                crate::locks::LOCK_TAG_HTLC_SHA256,
+            ]
+        );
         assert!(parsed.supports_lock_tag(LOCK_TAG_P2PK));
         assert!(parsed.supports_lock_tag(LOCK_TAG_HTLC));
         assert!(!parsed.supports_lock_tag(crate::locks::LOCK_TAG_HTLC_SHA256));
@@ -603,9 +644,33 @@ mod tests {
         let legacy_json = serde_json::to_string(&with_legacy_tags).unwrap();
         assert!(legacy_json.contains("\"supported_lock_tags\":[1,2]"));
         let parsed_legacy: FederationInfo = serde_json::from_str(&legacy_json).unwrap();
+        assert_eq!(
+            parsed_legacy.effective_supported_lock_tags(),
+            vec![LOCK_TAG_P2PK, LOCK_TAG_HTLC]
+        );
         assert!(parsed_legacy.supports_lock_tag(LOCK_TAG_P2PK));
         assert!(parsed_legacy.supports_lock_tag(LOCK_TAG_HTLC));
         assert!(!parsed_legacy.supports_lock_tag(crate::locks::LOCK_TAG_HTLC_SHA256));
+
+        // Unsorted / duplicate explicit tags normalize canonically.
+        let with_unsorted_tags = FederationInfo {
+            supported_lock_tags: vec![
+                crate::locks::LOCK_TAG_HTLC_SHA256,
+                LOCK_TAG_HTLC,
+                LOCK_TAG_P2PK,
+                LOCK_TAG_HTLC,
+            ],
+            ..info.clone()
+        };
+        assert_eq!(
+            with_unsorted_tags.effective_supported_lock_tags(),
+            vec![
+                LOCK_TAG_P2PK,
+                LOCK_TAG_HTLC,
+                crate::locks::LOCK_TAG_HTLC_SHA256,
+            ]
+        );
+        assert!(with_unsorted_tags.supports_lock_tag(crate::locks::LOCK_TAG_HTLC_SHA256));
 
         // Explicit [1, 2, 3] advertises 0x03.
         let with_sha256_tags = FederationInfo {
@@ -619,6 +684,14 @@ mod tests {
         let sha_json = serde_json::to_string(&with_sha256_tags).unwrap();
         assert!(sha_json.contains("\"supported_lock_tags\":[1,2,3]"));
         let parsed_sha: FederationInfo = serde_json::from_str(&sha_json).unwrap();
+        assert_eq!(
+            parsed_sha.effective_supported_lock_tags(),
+            vec![
+                LOCK_TAG_P2PK,
+                LOCK_TAG_HTLC,
+                crate::locks::LOCK_TAG_HTLC_SHA256,
+            ]
+        );
         assert!(parsed_sha.supports_lock_tag(LOCK_TAG_P2PK));
         assert!(parsed_sha.supports_lock_tag(LOCK_TAG_HTLC));
         assert!(parsed_sha.supports_lock_tag(crate::locks::LOCK_TAG_HTLC_SHA256));

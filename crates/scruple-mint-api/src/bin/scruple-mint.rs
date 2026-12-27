@@ -157,6 +157,10 @@ enum Commands {
         /// Optional soft cap on total federation deposits / liabilities in grains (omit for unlimited).
         #[arg(long)]
         max_total_deposits: Option<u64>,
+        /// Disable Lightning-compatible SHA-256 HTLC locks (tag 0x03) in the generated
+        /// federation.json (fresh federations default to enabling 0x03).
+        #[arg(long, default_value_t = false)]
+        disable_sha256_htlc: bool,
         /// Explicitly allow overwriting an existing federation.json / guardian_keys.json.
         #[arg(long, default_value_t = false)]
         force: bool,
@@ -201,6 +205,10 @@ enum Commands {
         /// Optional soft cap on total federation deposits / liabilities in grains (omit for unlimited).
         #[arg(long)]
         max_total_deposits: Option<u64>,
+        /// Disable Lightning-compatible SHA-256 HTLC locks (tag 0x03) in the generated
+        /// federation.json (fresh federations default to enabling 0x03).
+        #[arg(long, default_value_t = false)]
+        disable_sha256_htlc: bool,
         /// Explicitly allow overwriting an existing federation.json.
         #[arg(long, default_value_t = false)]
         force: bool,
@@ -334,12 +342,14 @@ enum Commands {
         /// when `--peer-bind` is omitted (not recommended; prefer a private WireGuard `--peer-bind`).
         #[arg(long, default_value_t = false)]
         allow_public_peer_routes: bool,
-        /// Disable Lightning-compatible SHA-256 HTLC locks (tag 0x03) during rolling upgrades
-        /// (advertises only tags [1, 2] in /v1/info and rejects 0x03 spends before BFT commit).
+        /// Disable Lightning-compatible SHA-256 HTLC locks (tag 0x03), overriding
+        /// `enable_sha256_htlc: true` in federation.json (advertises only tags [1, 2] in /v1/info
+        /// and rejects 0x03 spends before BFT commit).
         #[arg(long, default_value_t = false, conflicts_with = "enable_sha256_htlc")]
         disable_sha256_htlc: bool,
         /// Explicitly enable Lightning-compatible SHA-256 HTLC locks (tag 0x03), overriding
-        /// `enable_sha256_htlc: false` in federation.json.
+        /// `enable_sha256_htlc: false` (or an omitted legacy field) in federation.json once all
+        /// guardians are upgraded.
         #[arg(long, default_value_t = false, conflicts_with = "disable_sha256_htlc")]
         enable_sha256_htlc: bool,
         #[command(flatten)]
@@ -614,6 +624,7 @@ fn read_cold_seed_hex(seed_file: Option<&PathBuf>) -> Result<Zeroizing<String>, 
     Ok(Zeroizing::new(line))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn init_federation_from_cli(
     cli: &Cli,
     network: Network,
@@ -621,6 +632,7 @@ fn init_federation_from_cli(
     cold_pool_size: u32,
     standard_confirmations: Option<u64>,
     max_total_deposits_grains: Option<u64>,
+    enable_sha256_htlc: bool,
     force: bool,
 ) -> Result<InitFederationOutput, String> {
     let (threshold, guardians_total) = resolve_quorum(cli.mode, cli.threshold, cli.guardians)?;
@@ -638,6 +650,7 @@ fn init_federation_from_cli(
             standard_confirmations,
             max_total_deposits_grains,
             cold_pool_size,
+            enable_sha256_htlc,
             force,
         },
     )
@@ -684,6 +697,7 @@ async fn run(cli: Cli) -> Result<(), String> {
             cold_pool_size,
             standard_confirmations,
             max_total_deposits,
+            disable_sha256_htlc,
             force,
         } => {
             let base_url = public_url
@@ -696,6 +710,7 @@ async fn run(cli: Cli) -> Result<(), String> {
                 *cold_pool_size,
                 *standard_confirmations,
                 *max_total_deposits,
+                !*disable_sha256_htlc,
                 *force,
             )?;
             print_json(&output)?;
@@ -741,6 +756,7 @@ async fn run(cli: Cli) -> Result<(), String> {
             public_files,
             standard_confirmations,
             max_total_deposits,
+            disable_sha256_htlc,
             force,
         } => {
             let n = u8::try_from(public_files.len())
@@ -769,6 +785,7 @@ async fn run(cli: Cli) -> Result<(), String> {
                         .unwrap_or(DEFAULT_DAILY_LIMIT_GRAINS),
                     standard_confirmations: *standard_confirmations,
                     max_total_deposits_grains: *max_total_deposits,
+                    enable_sha256_htlc: !*disable_sha256_htlc,
                     force: *force,
                 },
             )
@@ -1186,6 +1203,7 @@ async fn run(cli: Cli) -> Result<(), String> {
                     DEFAULT_COLD_HD_COUNT,
                     None,
                     None,
+                    !*disable_sha256_htlc,
                     false,
                 )?;
             }
@@ -1345,14 +1363,16 @@ async fn run(cli: Cli) -> Result<(), String> {
                 .map_err(|e| format!("failed to bind {}: {e}", cli.bind))?;
             let bound = listener.local_addr().map_err(|e| e.to_string())?;
             eprintln!(
-                "[scruple-mint] serving federation {} (policy {}, {network}, {}) on http://{bound} (L1 RPC: {rpc_url})",
+                "[scruple-mint] serving federation {} (policy {}, {network}, {}, enable_sha256_htlc={}, supported_lock_tags={:?}) on http://{bound} (L1 RPC: {rpc_url})",
                 hex::encode(engine.federation_id()),
                 hex::encode(engine.policy_fingerprint()),
                 if loaded.distributed {
                     "distributed-bft"
                 } else {
                     "single-host"
-                }
+                },
+                engine.config().enable_sha256_htlc,
+                engine.config().supported_lock_tags(),
             );
 
             let sig_tx = shutdown_tx.clone();
@@ -1422,5 +1442,79 @@ mod tests {
             resolve_quorum(CliMode::Federated, Some(5), Some(7)).unwrap(),
             (5, 7)
         );
+    }
+
+    #[test]
+    fn cli_sha256_htlc_flags_parse_cleanly_for_init_assemble_and_serve() {
+        let init_default = Cli::try_parse_from(["scruple-mint", "init-federation"]).unwrap();
+        assert!(matches!(
+            init_default.command,
+            Commands::InitFederation {
+                disable_sha256_htlc: false,
+                ..
+            }
+        ));
+
+        let init_disabled =
+            Cli::try_parse_from(["scruple-mint", "init-federation", "--disable-sha256-htlc"])
+                .unwrap();
+        assert!(matches!(
+            init_disabled.command,
+            Commands::InitFederation {
+                disable_sha256_htlc: true,
+                ..
+            }
+        ));
+
+        let assemble_default = Cli::try_parse_from([
+            "scruple-mint",
+            "assemble-federation",
+            "--public-files",
+            "g1.json",
+        ])
+        .unwrap();
+        assert!(matches!(
+            assemble_default.command,
+            Commands::AssembleFederation {
+                disable_sha256_htlc: false,
+                ..
+            }
+        ));
+
+        let assemble_disabled = Cli::try_parse_from([
+            "scruple-mint",
+            "assemble-federation",
+            "--public-files",
+            "g1.json",
+            "--disable-sha256-htlc",
+        ])
+        .unwrap();
+        assert!(matches!(
+            assemble_disabled.command,
+            Commands::AssembleFederation {
+                disable_sha256_htlc: true,
+                ..
+            }
+        ));
+
+        let serve_enable =
+            Cli::try_parse_from(["scruple-mint", "serve", "--enable-sha256-htlc"]).unwrap();
+        assert!(matches!(
+            serve_enable.command,
+            Commands::Serve {
+                enable_sha256_htlc: true,
+                disable_sha256_htlc: false,
+                ..
+            }
+        ));
+
+        // Conflicting --enable-sha256-htlc and --disable-sha256-htlc rejected by clap.
+        assert!(Cli::try_parse_from([
+            "scruple-mint",
+            "serve",
+            "--enable-sha256-htlc",
+            "--disable-sha256-htlc",
+        ])
+        .is_err());
     }
 }

@@ -582,13 +582,10 @@ async fn live_http_sha256_htlc_capability_gate_claim_and_refund() {
             .unwrap();
     let payment_hash = compute_htlc_sha256_digest(&preimage);
 
-    // 1. Federation with `enable_sha256_htlc = false` advertises [1, 2] only;
-    //    wallet MUST refuse both `htlc_create_sha256_note` and direct `send_with_lock(HtlcSha256)`
-    //    without spending funds or leaving pending sends behind!
-    let fed_disabled = spawn_live_federation_with_cfg(Network::Devnet, 91, |cfg| {
-        cfg.enable_sha256_htlc = false;
-    })
-    .await;
+    // 1. Default federation (`enable_sha256_htlc = false` for safe rolling upgrades) advertises
+    //    [1, 2] only; wallet MUST refuse both `htlc_create_sha256_note` and direct
+    //    `send_with_lock(HtlcSha256)` without spending funds or leaving pending sends behind!
+    let fed_disabled = spawn_live_federation(Network::Devnet, 91).await;
     let disabled_id = fed_disabled.fed_id;
 
     let alice_dir = tempfile::tempdir().unwrap();
@@ -637,8 +634,11 @@ async fn live_http_sha256_htlc_capability_gate_claim_and_refund() {
     assert_eq!(alice.balance_for_federation(&disabled_id), 100_000);
     assert!(alice.data().pending_sends.is_empty());
 
-    // 2. Default federation (`enable_sha256_htlc = true`) advertises [1, 2, 3].
-    let fed = spawn_live_federation(Network::Devnet, 92).await;
+    // 2. Opt-in federation (`enable_sha256_htlc = true`) advertises [1, 2, 3].
+    let fed = spawn_live_federation_with_cfg(Network::Devnet, 92, |cfg| {
+        cfg.enable_sha256_htlc = true;
+    })
+    .await;
     let fed_id = fed.fed_id;
     let info_en = alice
         .join_federation(std::slice::from_ref(&fed.base_url), None)

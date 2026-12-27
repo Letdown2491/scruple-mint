@@ -45,12 +45,11 @@ pub struct InitFederationParams {
     /// Optional soft cap on total federation deposits / liabilities in grains (`None` = unlimited).
     pub max_total_deposits_grains: Option<u64>,
     pub cold_pool_size: u32,
+    /// Whether to enable Lightning-compatible SHA-256 HTLC locks (tag `0x03`) in the newly
+    /// generated `federation.json` (defaults to `true` on fresh `scruple-mint init-federation`).
+    pub enable_sha256_htlc: bool,
     /// When `false`, refuse to overwrite an existing `federation.json` or `guardian_keys.json`.
     pub force: bool,
-}
-
-fn default_enable_sha256_htlc() -> bool {
-    true
 }
 
 /// Public federation configuration persisted in `<data-dir>/federation.json`.
@@ -87,8 +86,11 @@ pub struct FederationFileConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_active_unpaid_melt_quotes: Option<usize>,
     /// Operator rolling-upgrade safety flag for Lightning-compatible SHA-256 HTLC locks (`0x03`).
-    /// Defaults to `true` for older `federation.json` files that omit this field.
-    #[serde(default = "default_enable_sha256_htlc")]
+    /// Defaults to `false` for legacy `federation.json` files that omit this field so rolling
+    /// binary upgrades continue advertising `[1, 2]` until all guardians are upgraded and opt in.
+    /// Brand-new federations created via `init-federation` / `assemble-federation` explicitly
+    /// write `true` unless `--disable-sha256-htlc` is passed.
+    #[serde(default)]
     pub enable_sha256_htlc: bool,
     /// Pre-derived air-gapped Cold Reserve SQIsign pubkey batches (`index -> hex(pk83)[]`).
     pub cold_pubkey_batches: BTreeMap<u32, Vec<String>>,
@@ -181,6 +183,9 @@ pub struct AssembleFederationParams {
     pub standard_confirmations: Option<u64>,
     /// Optional soft cap on total federation deposits / liabilities in grains (`None` = unlimited).
     pub max_total_deposits_grains: Option<u64>,
+    /// Whether to enable Lightning-compatible SHA-256 HTLC locks (tag `0x03`) in the newly
+    /// generated `federation.json` (defaults to `true` on fresh `scruple-mint assemble-federation`).
+    pub enable_sha256_htlc: bool,
     pub force: bool,
 }
 
@@ -496,6 +501,7 @@ pub fn init_federation_dir(
         fed_cfg.l1_policy.standard_confirmations = confs;
     }
     fed_cfg.limits.max_total_deposits_grains = params.max_total_deposits_grains;
+    fed_cfg.enable_sha256_htlc = params.enable_sha256_htlc;
     let fed_id = fed_cfg.validate()?;
     let policy_fingerprint = hex::encode(fed_cfg.policy_fingerprint());
 
@@ -712,6 +718,7 @@ pub fn assemble_federation_dir(
         fed_cfg.l1_policy.standard_confirmations = confs;
     }
     fed_cfg.limits.max_total_deposits_grains = params.max_total_deposits_grains;
+    fed_cfg.enable_sha256_htlc = params.enable_sha256_htlc;
     let validated_fed_id = fed_cfg.validate()?;
     debug_assert_eq!(validated_fed_id, fed_id);
     let policy_fingerprint = hex::encode(fed_cfg.policy_fingerprint());
@@ -913,9 +920,13 @@ pub struct PolicyOverrides {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use scruple_cash_core::{LOCK_TAG_HTLC, LOCK_TAG_HTLC_SHA256, LOCK_TAG_P2PK};
+    use scruple_mint_fed::MockScrupleL1Rpc;
 
     #[test]
-    fn federation_file_config_defaults_and_overrides_enable_sha256_htlc() {
+    fn federation_file_config_safe_rolling_upgrade_defaults_and_fresh_init_enable_sha256_htlc() {
+        // 1. Fresh federation initialized with `enable_sha256_htlc: true` explicitly writes `true`
+        //    to `federation.json` and advertises `[1, 2, 3]`.
         let dir = tempfile::tempdir().unwrap();
         let _ = init_federation_dir(
             dir.path(),
@@ -931,6 +942,7 @@ mod tests {
                 standard_confirmations: None,
                 max_total_deposits_grains: None,
                 cold_pool_size: 8,
+                enable_sha256_htlc: true,
                 force: false,
             },
         )
@@ -941,21 +953,189 @@ mod tests {
             serde_json::from_slice(&fs::read(&cfg_path).unwrap()).unwrap();
         assert_eq!(raw_val["enable_sha256_htlc"], serde_json::json!(true));
 
-        // Legacy federation.json omitting `enable_sha256_htlc` MUST default to `true`.
+        {
+            let loaded = load_federation_auto(
+                dir.path(),
+                MockScrupleL1Rpc::new(Network::Devnet),
+                Some(Network::Devnet),
+                None,
+            )
+            .unwrap();
+            let info = loaded.engine.info().unwrap();
+            assert_eq!(
+                info.supported_lock_tags,
+                vec![LOCK_TAG_P2PK, LOCK_TAG_HTLC, LOCK_TAG_HTLC_SHA256]
+            );
+            assert!(info.supports_lock_tag(LOCK_TAG_HTLC_SHA256));
+        }
+
+        // `--disable-sha256-htlc` CLI override disables 0x03 on a `true` federation.json.
+        {
+            let loaded_dis = load_federation_auto(
+                dir.path(),
+                MockScrupleL1Rpc::new(Network::Devnet),
+                Some(Network::Devnet),
+                Some(PolicyOverrides {
+                    enable_sha256_htlc: Some(false),
+                    ..PolicyOverrides::default()
+                }),
+            )
+            .unwrap();
+            let info_dis = loaded_dis.engine.info().unwrap();
+            assert_eq!(
+                info_dis.supported_lock_tags,
+                vec![LOCK_TAG_P2PK, LOCK_TAG_HTLC]
+            );
+            assert!(!info_dis.supports_lock_tag(LOCK_TAG_HTLC_SHA256));
+        }
+
+        // 2. Legacy `federation.json` omitting `enable_sha256_htlc` MUST default safely to `false`
+        //    (`supported_lock_tags == [1, 2]`) so rolling binary upgrades never split `/v1/info`
+        //    quorum or break lagging guardians!
         raw_val
             .as_object_mut()
             .unwrap()
             .remove("enable_sha256_htlc");
-        let parsed: FederationFileConfig = serde_json::from_value(raw_val).unwrap();
-        assert!(parsed.enable_sha256_htlc);
-        let (fed_cfg_default, _, _) = parsed.clone().into_federation_config(None);
-        assert!(fed_cfg_default.enable_sha256_htlc);
+        let parsed: FederationFileConfig = serde_json::from_value(raw_val.clone()).unwrap();
+        assert!(!parsed.enable_sha256_htlc);
+        let (fed_cfg_legacy, _, _) = parsed.clone().into_federation_config(None);
+        assert!(!fed_cfg_legacy.enable_sha256_htlc);
+        assert_eq!(
+            fed_cfg_legacy.supported_lock_tags(),
+            vec![LOCK_TAG_P2PK, LOCK_TAG_HTLC]
+        );
 
-        // PolicyOverrides::enable_sha256_htlc = Some(false) disables it for rolling upgrades.
-        let (fed_cfg_disabled, _, _) = parsed.into_federation_config(Some(PolicyOverrides {
-            enable_sha256_htlc: Some(false),
-            ..PolicyOverrides::default()
-        }));
-        assert!(!fed_cfg_disabled.enable_sha256_htlc);
+        // Persist the legacy JSON (without `enable_sha256_htlc`) and boot a real FederationEngine.
+        fs::write(&cfg_path, serde_json::to_vec_pretty(&raw_val).unwrap()).unwrap();
+        {
+            let loaded_legacy = load_federation_auto(
+                dir.path(),
+                MockScrupleL1Rpc::new(Network::Devnet),
+                Some(Network::Devnet),
+                None,
+            )
+            .unwrap();
+            let info_legacy = loaded_legacy.engine.info().unwrap();
+            assert!(!loaded_legacy.engine.config().enable_sha256_htlc);
+            assert_eq!(
+                info_legacy.supported_lock_tags,
+                vec![LOCK_TAG_P2PK, LOCK_TAG_HTLC]
+            );
+            assert!(!info_legacy.supports_lock_tag(LOCK_TAG_HTLC_SHA256));
+        }
+
+        // `--enable-sha256-htlc` CLI override opts a legacy `federation.json` into `[1, 2, 3]`.
+        {
+            let loaded_opt_in = load_federation_auto(
+                dir.path(),
+                MockScrupleL1Rpc::new(Network::Devnet),
+                Some(Network::Devnet),
+                Some(PolicyOverrides {
+                    enable_sha256_htlc: Some(true),
+                    ..PolicyOverrides::default()
+                }),
+            )
+            .unwrap();
+            let info_opt_in = loaded_opt_in.engine.info().unwrap();
+            assert!(loaded_opt_in.engine.config().enable_sha256_htlc);
+            assert_eq!(
+                info_opt_in.supported_lock_tags,
+                vec![LOCK_TAG_P2PK, LOCK_TAG_HTLC, LOCK_TAG_HTLC_SHA256]
+            );
+            assert!(info_opt_in.supports_lock_tag(LOCK_TAG_HTLC_SHA256));
+        }
+
+        // 3. Fresh init with `enable_sha256_htlc: false` explicitly writes `false`.
+        let dir_dis = tempfile::tempdir().unwrap();
+        let _ = init_federation_dir(
+            dir_dis.path(),
+            InitFederationParams {
+                network: Network::Devnet,
+                mode: CustodyMode::SingleNodeDev,
+                threshold: 1,
+                guardians_total: 1,
+                base_url: "http://127.0.0.1:3338".into(),
+                hot_pool_cap_grains: 50_000_000_000,
+                hot_hourly_rate_limit_grains: 5_000_000_000,
+                hot_daily_rate_limit_grains: 25_000_000_000,
+                standard_confirmations: None,
+                max_total_deposits_grains: None,
+                cold_pool_size: 8,
+                enable_sha256_htlc: false,
+                force: false,
+            },
+        )
+        .unwrap();
+        let raw_dis: serde_json::Value =
+            serde_json::from_slice(&fs::read(dir_dis.path().join(FEDERATION_CONFIG_FILE)).unwrap())
+                .unwrap();
+        assert_eq!(raw_dis["enable_sha256_htlc"], serde_json::json!(false));
+
+        // 4. Fresh distributed `assemble_federation_dir` writes `enable_sha256_htlc` explicitly.
+        let dist_dir = tempfile::tempdir().unwrap();
+        let mut g_dirs = Vec::new();
+        let mut bundles = Vec::new();
+        for gid in 1u8..=4 {
+            let gd = dist_dir.path().join(format!("g{gid}"));
+            let pb = dist_dir.path().join(format!("g{gid}.pub.json"));
+            let _ = init_guardian_dir(
+                &gd,
+                &pb,
+                InitGuardianParams {
+                    network: Network::Devnet,
+                    guardian_id: gid,
+                    name: format!("g{gid}"),
+                    api_url: format!("http://127.0.0.1:{}", 3340 + gid as u16),
+                    peer_url: format!("http://127.0.0.1:{}", 4340 + gid as u16),
+                    cold_hd_count: 16,
+                    hot_hd_count: 16,
+                    force: false,
+                },
+            )
+            .unwrap();
+            g_dirs.push(gd);
+            bundles.push(pb);
+        }
+        let _ = assemble_federation_dir(
+            &g_dirs[0],
+            &bundles,
+            AssembleFederationParams {
+                network: Network::Devnet,
+                threshold: 3,
+                hot_pool_cap_grains: 50_000_000_000,
+                hot_hourly_rate_limit_grains: 5_000_000_000,
+                hot_daily_rate_limit_grains: 25_000_000_000,
+                standard_confirmations: None,
+                max_total_deposits_grains: None,
+                enable_sha256_htlc: true,
+                force: false,
+            },
+        )
+        .unwrap();
+        let raw_dist_en: serde_json::Value =
+            serde_json::from_slice(&fs::read(g_dirs[0].join(FEDERATION_CONFIG_FILE)).unwrap())
+                .unwrap();
+        assert_eq!(raw_dist_en["enable_sha256_htlc"], serde_json::json!(true));
+
+        let _ = assemble_federation_dir(
+            &g_dirs[1],
+            &bundles,
+            AssembleFederationParams {
+                network: Network::Devnet,
+                threshold: 3,
+                hot_pool_cap_grains: 50_000_000_000,
+                hot_hourly_rate_limit_grains: 5_000_000_000,
+                hot_daily_rate_limit_grains: 25_000_000_000,
+                standard_confirmations: None,
+                max_total_deposits_grains: None,
+                enable_sha256_htlc: false,
+                force: false,
+            },
+        )
+        .unwrap();
+        let raw_dist_dis: serde_json::Value =
+            serde_json::from_slice(&fs::read(g_dirs[1].join(FEDERATION_CONFIG_FILE)).unwrap())
+                .unwrap();
+        assert_eq!(raw_dist_dis["enable_sha256_htlc"], serde_json::json!(false));
     }
 }

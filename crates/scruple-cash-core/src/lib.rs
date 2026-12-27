@@ -67,13 +67,13 @@ pub use params::{
     TREE_ROTATION_THRESHOLD_LEAVES,
 };
 pub use protocol::{
-    CheckStateRequest, CheckStateResponse, CustodyConfig, CustodyMode, FederationInfo,
-    FederationStatus, FeePolicy, GuardianDescriptor, GuardianSignature, L1Policy, MeltQuote,
-    MeltQuoteRequest, MeltRequest, MeltResponse, MeltSpeed, MeltState, MerklePathResponse,
-    MerkleRootResponse, MerkleSubtreeResponse, MintLimits, MintOutputSpec, MintQuote,
-    MintQuoteRequest, MintQuoteState, MintRequest, MintResponse, NullifierState, RecoveryHint,
-    RecoveryHintEnvelope, RestoreHintEntry, RestoreRequest, RestoreResponse, RetiredTreeInfo,
-    SwapRequest, SwapResponse, TreeState, TreesInfo,
+    effective_supported_lock_tags, CheckStateRequest, CheckStateResponse, CustodyConfig,
+    CustodyMode, FederationInfo, FederationStatus, FeePolicy, GuardianDescriptor,
+    GuardianSignature, L1Policy, MeltQuote, MeltQuoteRequest, MeltRequest, MeltResponse, MeltSpeed,
+    MeltState, MerklePathResponse, MerkleRootResponse, MerkleSubtreeResponse, MintLimits,
+    MintOutputSpec, MintQuote, MintQuoteRequest, MintQuoteState, MintRequest, MintResponse,
+    NullifierState, RecoveryHint, RecoveryHintEnvelope, RestoreHintEntry, RestoreRequest,
+    RestoreResponse, RetiredTreeInfo, SwapRequest, SwapResponse, TreeState, TreesInfo,
 };
 pub use sqisign::{
     check_signature_hints_fast, derive_child_seed, derive_multisig_child_seed,

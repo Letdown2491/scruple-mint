@@ -11034,14 +11034,6 @@ fn distributed_bft_restart_policy_sync_converges_live_and_replay() {
 
 #[test]
 fn htlc_sha256_info_advertisement_rolling_upgrade_toggle_claim_and_refund() {
-    let fx_enabled = build_fixture(
-        Network::Testnet,
-        3,
-        4,
-        FedStorage::in_memory().unwrap(),
-        TestDigestStarkVerifier,
-        |_| {},
-    );
     let fx_disabled = build_fixture(
         Network::Testnet,
         3,
@@ -11049,11 +11041,22 @@ fn htlc_sha256_info_advertisement_rolling_upgrade_toggle_claim_and_refund() {
         FedStorage::in_memory().unwrap(),
         TestDigestStarkVerifier,
         |cfg| {
-            cfg.enable_sha256_htlc = false;
+            // Safe rolling-upgrade default: `enable_sha256_htlc` defaults to `false`.
+            assert!(!cfg.enable_sha256_htlc);
+        },
+    );
+    let fx_enabled = build_fixture(
+        Network::Testnet,
+        3,
+        4,
+        FedStorage::in_memory().unwrap(),
+        TestDigestStarkVerifier,
+        |cfg| {
+            cfg.enable_sha256_htlc = true;
         },
     );
 
-    // 1. `/v1/info` advertises [1, 2, 3] by default and [1, 2] when disabled;
+    // 1. `/v1/info` advertises [1, 2] by default (safe rolling upgrade) and [1, 2, 3] when enabled;
     //    `federation_id` stays identical while `policy_fingerprint` reflects the toggle.
     let info_enabled = fx_enabled.engine.info().unwrap();
     let info_disabled = fx_disabled.engine.info().unwrap();

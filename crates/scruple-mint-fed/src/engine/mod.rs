@@ -130,8 +130,11 @@ pub struct FederationConfig {
     pub max_active_unpaid_mint_quotes: usize,
     pub max_active_unpaid_melt_quotes: usize,
     /// Operator rolling-upgrade safety flag controlling Lightning-compatible SHA-256 HTLC locks
-    /// (tag `0x03`). Defaults to `true`. When `false`, `/v1/info` advertises only `[0x01, 0x02]`
+    /// (tag `0x03`). Defaults to `false` for safe opt-in rolling upgrades across existing
+    /// federations: when `false`, `/v1/info` advertises `[0x01, 0x02]` (matching legacy guardians)
     /// and swap/melt lock verification rejects `LockDescriptor::HtlcSha256` before BFT commit.
+    /// Fresh federations created via `init-federation` / `assemble-federation` explicitly enable
+    /// this flag unless `--disable-sha256-htlc` is passed.
     pub enable_sha256_htlc: bool,
 }
 
@@ -191,7 +194,16 @@ impl FederationConfig {
             initial_epoch_timestamp,
             max_active_unpaid_mint_quotes: DEFAULT_MAX_ACTIVE_UNPAID_MINT_QUOTES,
             max_active_unpaid_melt_quotes: DEFAULT_MAX_ACTIVE_UNPAID_MELT_QUOTES,
-            enable_sha256_htlc: true,
+            enable_sha256_htlc: false,
+        }
+    }
+
+    /// Return the canonical conditional lock descriptor wire tags advertised by this config.
+    pub fn supported_lock_tags(&self) -> Vec<u8> {
+        if self.enable_sha256_htlc {
+            vec![LOCK_TAG_P2PK, LOCK_TAG_HTLC, LOCK_TAG_HTLC_SHA256]
+        } else {
+            vec![LOCK_TAG_P2PK, LOCK_TAG_HTLC]
         }
     }
 
@@ -740,11 +752,7 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
                 .storage
                 .load_bft_replica_state()?
                 .map(|r| r.current_epoch_seq),
-            supported_lock_tags: if self.config.enable_sha256_htlc {
-                vec![LOCK_TAG_P2PK, LOCK_TAG_HTLC, LOCK_TAG_HTLC_SHA256]
-            } else {
-                vec![LOCK_TAG_P2PK, LOCK_TAG_HTLC]
-            },
+            supported_lock_tags: self.config.supported_lock_tags(),
         })
     }
 

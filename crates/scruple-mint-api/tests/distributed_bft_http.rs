@@ -458,6 +458,7 @@ fn distributed_ceremony_init_guardian_assemble_and_load_auto() {
             hot_daily_rate_limit_grains: 25_000_000_000,
             standard_confirmations: None,
             max_total_deposits_grains: None,
+            enable_sha256_htlc: true,
             force: false,
         },
     )
@@ -481,6 +482,7 @@ fn distributed_ceremony_init_guardian_assemble_and_load_auto() {
                 hot_daily_rate_limit_grains: 45_678_901_234,
                 standard_confirmations: None,
                 max_total_deposits_grains: None,
+                enable_sha256_htlc: true,
                 force: false,
             },
         )
@@ -2041,6 +2043,7 @@ async fn mainnet_pilot_governance_policy_cap_and_cold_refill_end_to_end() {
             hot_daily_rate_limit_grains: 2_000_000,
             standard_confirmations: Some(6),
             max_total_deposits_grains: Some(1_000_000),
+            enable_sha256_htlc: true,
             force: true,
         },
     )
@@ -2060,6 +2063,7 @@ async fn mainnet_pilot_governance_policy_cap_and_cold_refill_end_to_end() {
                 hot_daily_rate_limit_grains: 2_000_000,
                 standard_confirmations: Some(24),
                 max_total_deposits_grains: Some(1_000_000),
+                enable_sha256_htlc: true,
                 force: true,
             },
         )
@@ -3522,7 +3526,7 @@ async fn distributed_bft_sha256_htlc_rolling_upgrade_claim_and_refund() {
             }
         };
 
-    // --- Part 1: Rolling-upgrade disabled cluster (`enable_sha256_htlc = false`) ---
+    // --- Part 1: Default safe rolling-upgrade cluster (`enable_sha256_htlc = false` by default) ---
     let tmp_dis = tempfile::tempdir().unwrap();
     let db_dis = make_db_paths(tmp_dis.path(), "sha256_dis", 4);
     let rpc_dis = MockScrupleL1Rpc::new(Network::Devnet);
@@ -3530,7 +3534,7 @@ async fn distributed_bft_sha256_htlc_rolling_upgrade_claim_and_refund() {
         spawn_four_server_cluster_with_opts(rpc_dis.clone(), &db_dis, initial_ts, true, |cfg| {
             cfg.fees.swap_fee_grains = 1;
             cfg.fees.min_melt_fee_reserve_grains = 5_000;
-            cfg.enable_sha256_htlc = false;
+            assert!(!cfg.enable_sha256_htlc);
         })
         .await;
     let client = TestHttpClient::new();
@@ -3580,7 +3584,7 @@ async fn distributed_bft_sha256_htlc_rolling_upgrade_claim_and_refund() {
     }
     shutdown_cluster(&nodes_dis);
 
-    // --- Part 2: Enabled 4-node distributed BFT cluster (`enable_sha256_htlc = true`) ---
+    // --- Part 2: Enabled 4-node distributed BFT cluster (`enable_sha256_htlc = true` opt-in) ---
     let tmp_en = tempfile::tempdir().unwrap();
     let db_en = make_db_paths(tmp_en.path(), "sha256_en", 4);
     let rpc_en = MockScrupleL1Rpc::new(Network::Devnet);
@@ -3588,7 +3592,7 @@ async fn distributed_bft_sha256_htlc_rolling_upgrade_claim_and_refund() {
         spawn_four_server_cluster_with_opts(rpc_en.clone(), &db_en, initial_ts, true, |cfg| {
             cfg.fees.swap_fee_grains = 1;
             cfg.fees.min_melt_fee_reserve_grains = 5_000;
-            assert!(cfg.enable_sha256_htlc);
+            cfg.enable_sha256_htlc = true;
         })
         .await;
     for node in &nodes {

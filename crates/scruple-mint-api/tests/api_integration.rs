@@ -137,6 +137,7 @@ fn default_init_params(
         standard_confirmations: None,
         max_total_deposits_grains: None,
         cold_pool_size,
+        enable_sha256_htlc: true,
         force: false,
     }
 }

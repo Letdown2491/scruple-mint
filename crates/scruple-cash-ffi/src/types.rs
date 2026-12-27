@@ -7,7 +7,7 @@ use scruple_cash_core::{
     compute_commitment, compute_note_id, compute_nullifier, CustodyMode, FederationInfo,
     FederationStatus, GuardianDescriptor, HtlcLock, HtlcSha256Lock, LockDescriptor, MeltQuote,
     MeltResponse, MeltSpeed, MeltState, MintQuote, MintQuoteState, MintResponse, Network,
-    RetiredTreeInfo, SwapResponse, TokenV1, BEARER_LOCK_HASH, LOCK_TAG_HTLC, LOCK_TAG_P2PK,
+    RetiredTreeInfo, SwapResponse, TokenV1, BEARER_LOCK_HASH,
 };
 use scruple_cash_wallet::{
     FederationBalance, FederationRecord, HtlcInvoice, MeltSubmission, PendingMeltRecord,
@@ -283,11 +283,6 @@ pub struct FfiFederationInfo {
 
 impl From<&FederationInfo> for FfiFederationInfo {
     fn from(info: &FederationInfo) -> Self {
-        let supported_lock_tags = if info.supported_lock_tags.is_empty() {
-            vec![LOCK_TAG_P2PK, LOCK_TAG_HTLC]
-        } else {
-            info.supported_lock_tags.clone()
-        };
         Self {
             federation_id: hex::encode(info.federation_id),
             network: info.network.into(),
@@ -312,7 +307,7 @@ impl From<&FederationInfo> for FfiFederationInfo {
             melt_timeout_secs: info.l1_policy.melt_timeout_secs,
             epoch_id: info.epoch_id,
             epoch_timestamp: info.epoch_timestamp,
-            supported_lock_tags,
+            supported_lock_tags: info.effective_supported_lock_tags(),
         }
     }
 }

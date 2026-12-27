@@ -1646,6 +1646,7 @@ async fn distributed_four_server_single_key_bft_real_wallet_stark_failover_and_r
                 hot_daily_rate_limit_grains: 25_000_000_000,
                 standard_confirmations: None,
                 max_total_deposits_grains: None,
+                enable_sha256_htlc: true,
                 force: false,
             },
         )

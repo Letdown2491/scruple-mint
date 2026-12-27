@@ -112,6 +112,69 @@ pub enum P2pkWitness {
     },
 }
 
+/// Borrowed view of the shared HTLC lock fields common to both BLAKE3 (`0x02`) and SHA-256 (`0x03`).
+struct HtlcLockFields<'a> {
+    htlc_digest: &'a Hash32,
+    receiver_pk: &'a [u8; PK_LEN],
+    locktime: u64,
+    refund_pk: &'a [u8; PK_LEN],
+}
+
+fn htlc_lock_hash(domain: &[u8], fields: &HtlcLockFields<'_>) -> Hash32 {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(domain);
+    hasher.update(fields.htlc_digest);
+    hasher.update(fields.receiver_pk);
+    hasher.update(&fields.locktime.to_le_bytes());
+    hasher.update(fields.refund_pk);
+    *hasher.finalize().as_bytes()
+}
+
+fn verify_htlc_spend(
+    fields: &HtlcLockFields<'_>,
+    digest_fn: fn(&Hash32) -> Hash32,
+    spend_digest: &Hash32,
+    witness: &HtlcWitness,
+    epoch_timestamp: u64,
+) -> CoreResult<()> {
+    match witness {
+        HtlcWitness::Claim { preimage, sig } => {
+            if fields.locktime > 0 && epoch_timestamp >= fields.locktime {
+                return Err(CoreError::LocktimeExpired {
+                    epoch_timestamp,
+                    locktime: fields.locktime,
+                });
+            }
+            if digest_fn(preimage) != *fields.htlc_digest {
+                return Err(CoreError::HtlcPreimageMismatch);
+            }
+            verify_sqisign_sig(fields.receiver_pk, spend_digest, sig)
+        }
+        HtlcWitness::Refund { sig } => {
+            ensure_refund_locktime_reached(fields.locktime, epoch_timestamp)?;
+            verify_sqisign_sig(fields.refund_pk, spend_digest, sig)
+        }
+    }
+}
+
+fn encode_htlc_lock(tag: u8, fields: &HtlcLockFields<'_>, enc: &mut Encoder) {
+    enc.write_u8(tag);
+    enc.write_bytes(fields.htlc_digest);
+    enc.write_bytes(fields.receiver_pk);
+    enc.write_u64_le(fields.locktime);
+    enc.write_bytes(fields.refund_pk);
+}
+
+fn decode_htlc_lock_body(
+    dec: &mut Decoder<'_>,
+) -> CoreResult<(Hash32, [u8; PK_LEN], u64, [u8; PK_LEN])> {
+    let htlc_digest = dec.read_array::<32>()?;
+    let receiver_pk = dec.read_array::<PK_LEN>()?;
+    let locktime = dec.read_u64_le()?;
+    let refund_pk = dec.read_array::<PK_LEN>()?;
+    Ok((htlc_digest, receiver_pk, locktime, refund_pk))
+}
+
 /// Compute a BLAKE3 HTLC preimage commitment:
 ///
 /// `htlc_digest = BLAKE3("scruple-ecash-htlc-v1" || preimage_32)`
@@ -143,14 +206,17 @@ pub struct HtlcLock {
 }
 
 impl HtlcLock {
+    fn fields(&self) -> HtlcLockFields<'_> {
+        HtlcLockFields {
+            htlc_digest: &self.htlc_digest,
+            receiver_pk: &self.receiver_pk,
+            locktime: self.locktime,
+            refund_pk: &self.refund_pk,
+        }
+    }
+
     pub fn lock_hash(&self) -> Hash32 {
-        let mut hasher = blake3::Hasher::new();
-        hasher.update(DOMAIN_HTLC);
-        hasher.update(&self.htlc_digest);
-        hasher.update(&self.receiver_pk);
-        hasher.update(&self.locktime.to_le_bytes());
-        hasher.update(&self.refund_pk);
-        *hasher.finalize().as_bytes()
+        htlc_lock_hash(DOMAIN_HTLC, &self.fields())
     }
 
     pub fn verify_spend(
@@ -159,39 +225,21 @@ impl HtlcLock {
         witness: &HtlcWitness,
         epoch_timestamp: u64,
     ) -> CoreResult<()> {
-        match witness {
-            HtlcWitness::Claim { preimage, sig } => {
-                if self.locktime > 0 && epoch_timestamp >= self.locktime {
-                    return Err(CoreError::LocktimeExpired {
-                        epoch_timestamp,
-                        locktime: self.locktime,
-                    });
-                }
-                if compute_htlc_digest(preimage) != self.htlc_digest {
-                    return Err(CoreError::HtlcPreimageMismatch);
-                }
-                verify_sqisign_sig(&self.receiver_pk, spend_digest, sig)
-            }
-            HtlcWitness::Refund { sig } => {
-                ensure_refund_locktime_reached(self.locktime, epoch_timestamp)?;
-                verify_sqisign_sig(&self.refund_pk, spend_digest, sig)
-            }
-        }
+        verify_htlc_spend(
+            &self.fields(),
+            compute_htlc_digest,
+            spend_digest,
+            witness,
+            epoch_timestamp,
+        )
     }
 
     pub fn encode(&self, enc: &mut Encoder) {
-        enc.write_u8(LOCK_TAG_HTLC);
-        enc.write_bytes(&self.htlc_digest);
-        enc.write_bytes(&self.receiver_pk);
-        enc.write_u64_le(self.locktime);
-        enc.write_bytes(&self.refund_pk);
+        encode_htlc_lock(LOCK_TAG_HTLC, &self.fields(), enc);
     }
 
     pub fn decode_body(dec: &mut Decoder<'_>) -> CoreResult<Self> {
-        let htlc_digest = dec.read_array::<32>()?;
-        let receiver_pk = dec.read_array::<PK_LEN>()?;
-        let locktime = dec.read_u64_le()?;
-        let refund_pk = dec.read_array::<PK_LEN>()?;
+        let (htlc_digest, receiver_pk, locktime, refund_pk) = decode_htlc_lock_body(dec)?;
         Ok(Self {
             htlc_digest,
             receiver_pk,
@@ -242,14 +290,17 @@ pub struct HtlcSha256Lock {
 }
 
 impl HtlcSha256Lock {
+    fn fields(&self) -> HtlcLockFields<'_> {
+        HtlcLockFields {
+            htlc_digest: &self.htlc_digest,
+            receiver_pk: &self.receiver_pk,
+            locktime: self.locktime,
+            refund_pk: &self.refund_pk,
+        }
+    }
+
     pub fn lock_hash(&self) -> Hash32 {
-        let mut hasher = blake3::Hasher::new();
-        hasher.update(DOMAIN_HTLC_SHA256);
-        hasher.update(&self.htlc_digest);
-        hasher.update(&self.receiver_pk);
-        hasher.update(&self.locktime.to_le_bytes());
-        hasher.update(&self.refund_pk);
-        *hasher.finalize().as_bytes()
+        htlc_lock_hash(DOMAIN_HTLC_SHA256, &self.fields())
     }
 
     pub fn verify_spend(
@@ -258,39 +309,21 @@ impl HtlcSha256Lock {
         witness: &HtlcWitness,
         epoch_timestamp: u64,
     ) -> CoreResult<()> {
-        match witness {
-            HtlcWitness::Claim { preimage, sig } => {
-                if self.locktime > 0 && epoch_timestamp >= self.locktime {
-                    return Err(CoreError::LocktimeExpired {
-                        epoch_timestamp,
-                        locktime: self.locktime,
-                    });
-                }
-                if compute_htlc_sha256_digest(preimage) != self.htlc_digest {
-                    return Err(CoreError::HtlcPreimageMismatch);
-                }
-                verify_sqisign_sig(&self.receiver_pk, spend_digest, sig)
-            }
-            HtlcWitness::Refund { sig } => {
-                ensure_refund_locktime_reached(self.locktime, epoch_timestamp)?;
-                verify_sqisign_sig(&self.refund_pk, spend_digest, sig)
-            }
-        }
+        verify_htlc_spend(
+            &self.fields(),
+            compute_htlc_sha256_digest,
+            spend_digest,
+            witness,
+            epoch_timestamp,
+        )
     }
 
     pub fn encode(&self, enc: &mut Encoder) {
-        enc.write_u8(LOCK_TAG_HTLC_SHA256);
-        enc.write_bytes(&self.htlc_digest);
-        enc.write_bytes(&self.receiver_pk);
-        enc.write_u64_le(self.locktime);
-        enc.write_bytes(&self.refund_pk);
+        encode_htlc_lock(LOCK_TAG_HTLC_SHA256, &self.fields(), enc);
     }
 
     pub fn decode_body(dec: &mut Decoder<'_>) -> CoreResult<Self> {
-        let htlc_digest = dec.read_array::<32>()?;
-        let receiver_pk = dec.read_array::<PK_LEN>()?;
-        let locktime = dec.read_u64_le()?;
-        let refund_pk = dec.read_array::<PK_LEN>()?;
+        let (htlc_digest, receiver_pk, locktime, refund_pk) = decode_htlc_lock_body(dec)?;
         Ok(Self {
             htlc_digest,
             receiver_pk,
