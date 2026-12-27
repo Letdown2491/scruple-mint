@@ -7,7 +7,7 @@ pub mod wallet;
 
 uniffi::setup_scaffolding!();
 
-pub use error::{FfiResult, FfiWalletError};
+pub use error::{FfiResult, FfiUnlockRequiredReason, FfiWalletError};
 pub use types::*;
 pub use wallet::*;
 
@@ -388,5 +388,290 @@ mod tests {
         assert!(reopened.is_sub_seed());
         assert_eq!(reopened.subseed_index(), Some(1));
         assert_eq!(reopened.sqisign_pubkey_hex(), sub_pk);
+    }
+
+    #[tokio::test]
+    async fn sip_0002_prepared_receive_ffi_lifecycle_and_guards() {
+        assert_eq!(max_prepared_receive_secrets(), 32);
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let prep_dir = dir.path().join("prepared").to_string_lossy().to_string();
+        let receiver = open_prepared_receiver(
+            prep_dir.clone(),
+            FfiNetwork::Devnet,
+            Some("prep-pass".into()),
+        )
+        .await
+        .expect("open_prepared_receiver");
+        assert_eq!(receiver.network(), FfiNetwork::Devnet);
+
+        // Exclusive lock prevents second concurrent receiver in same dir.
+        let busy = open_prepared_receiver(
+            prep_dir.clone(),
+            FfiNetwork::Devnet,
+            Some("prep-pass".into()),
+        )
+        .await;
+        assert!(matches!(busy, Err(FfiWalletError::WalletInUse { .. })));
+
+        // P2PK locked token rejected with UnlockRequired(LockedToken) without network.
+        let p2pk_tok = scruple_cash_core::TokenV1 {
+            version: scruple_cash_core::TOKEN_VERSION_V1,
+            suite_id: scruple_cash_core::SUITE_PQ_STARK_BLAKE3,
+            fed_id: [0x44u8; 32],
+            gateway_url: "https://mint.example.com".into(),
+            memo: String::new(),
+            notes: vec![scruple_cash_core::CompactNote {
+                tree_id: 0,
+                leaf_index: 0,
+                amount: 10_000,
+                secret: [0x55u8; 32],
+                lock_desc: Some(
+                    scruple_cash_core::LockDescriptor::P2pk(scruple_cash_core::P2pkLock {
+                        receiver_pk: [0x11u8; scruple_cash_core::PK_LEN],
+                        locktime: 0,
+                        refund_pk: [0u8; scruple_cash_core::PK_LEN],
+                    })
+                    .to_bytes(),
+                ),
+            }],
+        }
+        .encode_string()
+        .unwrap();
+        let locked_err = receiver.receive(p2pk_tok).await.unwrap_err();
+        assert!(matches!(
+            locked_err,
+            FfiWalletError::UnlockRequired {
+                reason: FfiUnlockRequiredReason::LockedToken,
+                ..
+            }
+        ));
+
+        // Unknown federation bearer token rejected offline (C8).
+        let bearer_tok = scruple_cash_core::TokenV1 {
+            version: scruple_cash_core::TOKEN_VERSION_V1,
+            suite_id: scruple_cash_core::SUITE_PQ_STARK_BLAKE3,
+            fed_id: [0x77u8; 32],
+            gateway_url: "http://127.0.0.1:9".into(),
+            memo: String::new(),
+            notes: vec![scruple_cash_core::CompactNote {
+                tree_id: 0,
+                leaf_index: 0,
+                amount: 10_000,
+                secret: [0x55u8; 32],
+                lock_desc: None,
+            }],
+        }
+        .encode_string()
+        .unwrap();
+        assert!(matches!(
+            receiver.receive(bearer_tok).await,
+            Err(FfiWalletError::UnknownFederation { .. })
+        ));
+        assert!(receiver.pending_receipts().await.unwrap().is_empty());
+
+        // Wallet prepare_receive_secrets rejects 0, > 32, and unknown federation.
+        let wallet_dir = dir.path().join("wallet").to_string_lossy().to_string();
+        let created = create_wallet(wallet_dir, FfiNetwork::Devnet, None, None)
+            .await
+            .expect("create_wallet");
+        let unknown_fed = "11".repeat(32);
+        assert!(matches!(
+            created
+                .wallet
+                .prepare_receive_secrets(unknown_fed.clone(), 0)
+                .await,
+            Err(FfiWalletError::InvalidArgument { .. })
+        ));
+        assert!(matches!(
+            created
+                .wallet
+                .prepare_receive_secrets(unknown_fed.clone(), 33)
+                .await,
+            Err(FfiWalletError::InvalidArgument { .. })
+        ));
+        assert!(matches!(
+            created.wallet.prepare_receive_secrets(unknown_fed, 4).await,
+            Err(FfiWalletError::UnknownFederation { .. })
+        ));
+
+        // Redacted Debug on FfiPreparedReceiveBundle & FfiPreparedReceiveReceipt.
+        let sample_bundle = FfiPreparedReceiveBundle {
+            federation_id: "aa".repeat(32),
+            tree_id: 0,
+            secret_count: 1,
+            bundle_json: "{\"secret\":\"super-secret-value\"}".into(),
+        };
+        assert!(!format!("{sample_bundle:?}").contains("super-secret-value"));
+        assert!(format!("{sample_bundle:?}").contains("<redacted>"));
+    }
+
+    #[tokio::test]
+    async fn ffi_prepared_receive_live_http_prepare_receive_import_e2e() {
+        use scruple_cash_core::{
+            derive_multisig_pubkey, parse_bech32m_for_network, CustodyMode, GuardianDescriptor,
+            Network,
+        };
+        use scruple_mint_api::{
+            build_router, serve_listener, ApiConfig, ApiState, RateLimitConfig,
+        };
+        use scruple_mint_fed::{
+            FedStorage, FederationConfig, FederationEngine, GuardianBftKeypair, GuardianQuorum,
+            MockScrupleL1Rpc, Output, ScrupleCashZkVerifier, VaultKeyManager, COLD_VAULT_ACCOUNT,
+            HOT_POOL_ACCOUNT,
+        };
+        use std::net::SocketAddr;
+        use std::sync::Arc;
+
+        let rpc = MockScrupleL1Rpc::new(Network::Devnet);
+        let cold_seed = [0x61u8; 64];
+        let hot_seed = [0x71u8; 64];
+        let signer = GuardianBftKeypair::from_seed(0, &[0x81u8; 32]);
+        let listener = tokio::net::TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
+            .await
+            .unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base_url = format!("http://{addr}");
+        let guardian = GuardianDescriptor {
+            guardian_id: 0,
+            name: "g0".into(),
+            url: base_url.clone(),
+            mldsa65_pk: signer.public_key.to_vec(),
+            cold_master_pk: derive_multisig_pubkey(&cold_seed, COLD_VAULT_ACCOUNT, 0),
+            hot_master_pk: derive_multisig_pubkey(&hot_seed, HOT_POOL_ACCOUNT, 0),
+        };
+        let mut cfg = FederationConfig::default_for_network(
+            Network::Devnet,
+            1,
+            vec![guardian],
+            1_800_000_000,
+        );
+        cfg.custody_mode = CustodyMode::SingleNodeDev;
+        cfg.fees.swap_fee_grains = 1;
+        cfg.fees.min_melt_fee_reserve_grains = 5_000;
+
+        let quorum = GuardianQuorum::new(1, &cfg.guardians, vec![signer]).unwrap();
+        let vault = VaultKeyManager::from_seeds_for_setup(
+            Network::Devnet,
+            1,
+            &[cold_seed],
+            vec![hot_seed],
+            8,
+        )
+        .unwrap();
+        let engine = Arc::new(
+            FederationEngine::new(
+                cfg,
+                quorum,
+                vault,
+                FedStorage::in_memory().unwrap(),
+                rpc.clone(),
+                ScrupleCashZkVerifier,
+            )
+            .unwrap(),
+        );
+        let fed_id_hex = hex::encode(engine.federation_id());
+
+        let api_state = ApiState::new(
+            Arc::clone(&engine),
+            ApiConfig {
+                rate_limit: RateLimitConfig::permissive(),
+                ..ApiConfig::default()
+            },
+        );
+        let router = build_router(api_state);
+        let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+        tokio::spawn(async move {
+            let _ = serve_listener(listener, router, shutdown_rx).await;
+        });
+
+        let root = tempfile::tempdir().unwrap();
+        let alice_dir = root.path().join("alice").to_string_lossy().to_string();
+        let bob_dir = root.path().join("bob").to_string_lossy().to_string();
+        let bob_prep_dir = root.path().join("bob_prep").to_string_lossy().to_string();
+
+        let alice = create_wallet(alice_dir, FfiNetwork::Devnet, None, None)
+            .await
+            .unwrap()
+            .wallet;
+        alice
+            .join_federation(vec![base_url.clone()], None)
+            .await
+            .unwrap();
+        let q = alice.mint_quote(fed_id_hex.clone(), 100_000).await.unwrap();
+        let (_, addr_hash) = parse_bech32m_for_network(&q.address, Network::Devnet).unwrap();
+        rpc.credit_confirmed_outputs(vec![Output::new_v2(addr_hash, 100_000)]);
+        rpc.mine_empty_blocks(8);
+        engine.tick_l1_sync().unwrap();
+        alice.mint(fed_id_hex.clone(), q.quote_id).await.unwrap();
+        let sent = alice
+            .send(fed_id_hex.clone(), 25_000, "ffi-prep".into())
+            .await
+            .unwrap();
+
+        let bob = create_wallet(bob_dir, FfiNetwork::Devnet, None, None)
+            .await
+            .unwrap()
+            .wallet;
+        bob.join_federation(vec![base_url], None).await.unwrap();
+        let bundle = bob
+            .prepare_receive_secrets(fed_id_hex.clone(), 2)
+            .await
+            .unwrap();
+        assert_eq!(bundle.secret_count, 2);
+
+        let receiver = open_prepared_receiver(bob_prep_dir, FfiNetwork::Devnet, None)
+            .await
+            .unwrap();
+        assert_eq!(receiver.store_bundle(bundle.bundle_json).await.unwrap(), 2);
+        assert_eq!(
+            receiver
+                .available_secret_count(fed_id_hex.clone(), None)
+                .await
+                .unwrap(),
+            2
+        );
+
+        let receipt = receiver.receive(sent.token).await.unwrap();
+        assert_eq!(receipt.note.amount_grains, 24_999);
+        assert_eq!(receipt.counter, 0);
+        assert_eq!(
+            receiver
+                .available_secret_count(fed_id_hex.clone(), None)
+                .await
+                .unwrap(),
+            1
+        );
+        assert_eq!(receiver.pending_receipts().await.unwrap().len(), 1);
+        let recovered = receiver.recover_pending().await.unwrap();
+        assert!(recovered.recovered_receipts.is_empty());
+        assert!(recovered.errors.is_empty());
+
+        let imported = bob
+            .import_prepared_receive(receipt.receipt_json.clone())
+            .await
+            .unwrap();
+        assert!(imported.inserted);
+        assert_eq!(imported.note.amount_grains, 24_999);
+        let reimported = bob
+            .import_prepared_receives(vec![receipt.receipt_json])
+            .await
+            .unwrap();
+        assert_eq!(reimported.len(), 1);
+        assert!(!reimported[0].inserted);
+        assert_eq!(
+            bob.balance_for_federation(fed_id_hex).await.unwrap(),
+            24_999
+        );
+        assert_eq!(
+            receiver
+                .acknowledge_imported(vec![receipt.id])
+                .await
+                .unwrap(),
+            1
+        );
+        assert!(receiver.pending_receipts().await.unwrap().is_empty());
+
+        let _ = shutdown_tx.send(true);
     }
 }

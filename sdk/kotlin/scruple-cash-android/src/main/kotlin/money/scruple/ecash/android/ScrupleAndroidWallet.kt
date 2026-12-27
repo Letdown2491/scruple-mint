@@ -7,6 +7,7 @@ import money.scruple.ecash.Grains
 import money.scruple.ecash.OpenOrCreateResult
 import money.scruple.ecash.RestoredWallet
 import money.scruple.ecash.ScrupleNetwork
+import money.scruple.ecash.ScruplePreparedReceiver
 import money.scruple.ecash.ScrupleWallet
 
 /**
@@ -29,11 +30,20 @@ import money.scruple.ecash.ScrupleWallet
  */
 object ScrupleAndroidWallet {
     private const val ROOT_DIR_NAME = "scruple-ecash"
+    private const val PREPARED_ROOT_DIR_NAME = "scruple-ecash-prepared"
+    private const val PREPARED_KEYSTORE_PREFIX = "prepared_"
     const val DEFAULT_WALLET_NAME = "default"
 
     /** Resolve the app-private directory for [walletName]. */
     fun walletDir(context: Context, walletName: String = DEFAULT_WALLET_NAME): File =
         File(File(context.applicationContext.filesDir, ROOT_DIR_NAME), walletName)
+
+    /**
+     * Resolve the separate app-private directory for a seedless [ScruplePreparedReceiver]
+     * (`filesDir/scruple-ecash-prepared/<receiverName>`), isolated from biometric-gated wallets.
+     */
+    fun preparedReceiverDir(context: Context, receiverName: String = DEFAULT_WALLET_NAME): File =
+        File(File(context.applicationContext.filesDir, PREPARED_ROOT_DIR_NAME), receiverName)
 
     /** Return `true` if a wallet named [walletName] already exists on this device. */
     fun exists(context: Context, walletName: String = DEFAULT_WALLET_NAME): Boolean =
@@ -183,6 +193,32 @@ object ScrupleAndroidWallet {
             federationUrls = federationUrls,
             passphrase = resolvedPassphrase,
             gapLimit = gapLimit,
+        )
+    }
+
+    /**
+     * Open or create a seedless [ScruplePreparedReceiver] in its own app-private directory
+     * (`filesDir/scruple-ecash-prepared/<receiverName>`), encrypted with a separate non-biometric
+     * Android Keystore key so locked apps can receive plain bearer tokens without unlocking the
+     * biometric-protected wallet seed.
+     */
+    suspend fun openPreparedReceiver(
+        context: Context,
+        network: ScrupleNetwork,
+        receiverName: String = DEFAULT_WALLET_NAME,
+        passphrase: String? = null,
+        useKeystoreEncryption: Boolean = true,
+    ): ScruplePreparedReceiver {
+        val resolvedPassphrase = resolvePassphrase(
+            context,
+            "$PREPARED_KEYSTORE_PREFIX$receiverName",
+            passphrase,
+            useKeystoreEncryption,
+        )
+        return ScruplePreparedReceiver.openOrCreate(
+            storeDir = preparedReceiverDir(context, receiverName),
+            network = network,
+            passphrase = resolvedPassphrase,
         )
     }
 

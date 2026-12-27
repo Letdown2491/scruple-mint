@@ -468,6 +468,70 @@ class ScrupleWallet private constructor(
     }
 
     // -----------------------------------------------------------------------
+    // SIP-0002 §3.6 Prepared Receive Secrets (Seedless Bearer Receive)
+    // -----------------------------------------------------------------------
+
+    /**
+     * Prepare a bounded, refillable pool (`1..=32`) of one-way receive secrets for the active tree
+     * of [federationId] so a locked [ScruplePreparedReceiver] can receive plain bearer `scashA...`
+     * tokens without unlocking the wallet seed.
+     *
+     * Repeated calls reuse existing unused reservations rather than blindly bumping HD counters.
+     */
+    suspend fun prepareReceiveSecrets(
+        targetCount: Int = 8,
+        federationId: String? = null,
+    ): PreparedReceiveBundle = mapFfiErrors {
+        val max = ScruplePreparedReceiver.MAX_SECRETS
+        if (targetCount < 1 || targetCount > max) {
+            throw ScrupleError.InvalidArgument("targetCount must be in 1..$max, got $targetCount")
+        }
+        val fedId = resolveFederationId(federationId)
+        val bundle = ffi.prepareReceiveSecrets(fedId, targetCount.toUInt()).toDomain()
+        refreshAfterCall()
+        bundle
+    }
+
+    /**
+     * Cryptographically verify and import a single [PreparedReceiveReceipt] produced while locked.
+     *
+     * Re-verifies deterministic secret derivation, ML-DSA-65 attestations, and Merkle inclusion,
+     * advances counters monotonically, retires the reservation, and reconciles outbox records.
+     */
+    suspend fun importPreparedReceive(receipt: PreparedReceiveReceipt): ImportedPreparedNote =
+        importPreparedReceiveJson(receipt.receiptJson)
+
+    /** Same as [importPreparedReceive], accepting a serialized [PreparedReceiveReceipt.receiptJson]. */
+    suspend fun importPreparedReceiveJson(receiptJson: String): ImportedPreparedNote = mapFfiErrors {
+        val imported = ffi.importPreparedReceive(receiptJson).toDomain()
+        refreshAfterCall()
+        imported
+    }
+
+    /** Cryptographically verify and import a batch of [PreparedReceiveReceipt]s in order. */
+    suspend fun importPreparedReceives(
+        receipts: List<PreparedReceiveReceipt>,
+    ): List<ImportedPreparedNote> = mapFfiErrors {
+        val imported = ffi.importPreparedReceives(receipts.map { it.receiptJson }).map { it.toDomain() }
+        refreshAfterCall()
+        imported
+    }
+
+    /**
+     * Convenience helper on unlock: verify & import all pending receipts from [receiver],
+     * acknowledge imported receipt IDs on [receiver], and refresh [state].
+     */
+    suspend fun importFromPreparedReceiver(
+        receiver: ScruplePreparedReceiver,
+    ): List<ImportedPreparedNote> {
+        val pending = receiver.pendingReceipts()
+        if (pending.isEmpty()) return emptyList()
+        val imported = importPreparedReceives(pending)
+        receiver.acknowledgeImported(imported.map { it.receiptId })
+        return imported
+    }
+
+    // -----------------------------------------------------------------------
     // Withdraw / Melt (eCash -> Scruple L1 Address)
     // -----------------------------------------------------------------------
 
