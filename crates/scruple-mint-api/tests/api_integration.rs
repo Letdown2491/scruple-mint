@@ -609,6 +609,112 @@ async fn background_l1_sync_advances_consensus_clock_monotonically() {
     bg.join().await;
 }
 
+fn count_replaced_dirs(dir: &std::path::Path) -> usize {
+    std::fs::read_dir(dir)
+        .unwrap()
+        .filter(|e| {
+            e.as_ref()
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .starts_with("replaced-")
+        })
+        .count()
+}
+
+#[test]
+fn init_federation_force_replaces_only_a_federation_that_never_started() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut params = default_init_params(
+        Network::Devnet,
+        CustodyMode::SingleNodeDev,
+        1,
+        1,
+        "http://127.0.0.1:3338",
+        8,
+    );
+    let load = |dir: &std::path::Path| {
+        load_federation_engine(
+            dir,
+            MockScrupleL1Rpc::new(Network::Devnet),
+            Some(Network::Devnet),
+            None,
+        )
+    };
+    let first = init_federation_dir(dir.path(), params.clone()).unwrap();
+    assert!(first.replaced_files_dir.is_none());
+    let old_keys = std::fs::read(dir.path().join("guardian_keys.json")).unwrap();
+
+    // Before it has started, `--force` replaces it and keeps the old files.
+    params.force = true;
+    let second = init_federation_dir(dir.path(), params.clone()).unwrap();
+    assert_ne!(second.federation_id, first.federation_id);
+    let replaced = second
+        .replaced_files_dir
+        .clone()
+        .expect("old files moved aside");
+    assert!(replaced.starts_with(dir.path()));
+    assert_eq!(
+        std::fs::read(replaced.join("guardian_keys.json")).unwrap(),
+        old_keys
+    );
+    assert!(replaced.join("federation.json").exists());
+    assert!(replaced.join("federation.redb").exists());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&replaced).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o700);
+    }
+
+    // Starting it, as `serve` would, writes its state. While it runs, `--force` says to stop it.
+    let engine = load(dir.path()).unwrap();
+    assert_eq!(hex::encode(engine.federation_id()), second.federation_id);
+    let err = init_federation_dir(dir.path(), params.clone()).unwrap_err();
+    assert!(
+        err.to_string().contains("stop `scruple-mint serve`"),
+        "{err}"
+    );
+    drop(engine);
+
+    // Once it has started, `--force` refuses and changes nothing, the database included.
+    let db_before = std::fs::read(dir.path().join("federation.redb")).unwrap();
+    let keys_before = std::fs::read(dir.path().join("guardian_keys.json")).unwrap();
+    let err = init_federation_dir(dir.path(), params).unwrap_err();
+    assert!(err.to_string().contains("refusing --force"), "{err}");
+    assert_eq!(
+        std::fs::read(dir.path().join("federation.redb")).unwrap(),
+        db_before
+    );
+    assert_eq!(
+        std::fs::read(dir.path().join("guardian_keys.json")).unwrap(),
+        keys_before
+    );
+    assert_eq!(count_replaced_dirs(dir.path()), 1);
+    let engine = load(dir.path()).unwrap();
+    assert_eq!(hex::encode(engine.federation_id()), second.federation_id);
+}
+
+#[test]
+fn init_federation_without_force_refuses_a_distributed_guardian_dir() {
+    let dir = tempfile::tempdir().unwrap();
+    let key_path = dir.path().join("local_guardian_key.json");
+    std::fs::write(&key_path, b"guardian key").unwrap();
+    let params = default_init_params(
+        Network::Devnet,
+        CustodyMode::SingleNodeDev,
+        1,
+        1,
+        "http://127.0.0.1:3338",
+        8,
+    );
+    let err = init_federation_dir(dir.path(), params).unwrap_err();
+    assert!(err.to_string().contains("refusing to overwrite"), "{err}");
+    assert_eq!(std::fs::read(&key_path).unwrap(), b"guardian key");
+    assert!(!dir.path().join("federation.json").exists());
+    assert_eq!(count_replaced_dirs(dir.path()), 0);
+}
+
 #[test]
 fn init_federation_dir_persists_no_cold_private_seeds_and_reloads_engine() {
     let dir = tempfile::tempdir().unwrap();
