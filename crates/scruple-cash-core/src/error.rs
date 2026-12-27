@@ -92,6 +92,13 @@ pub enum CoreError {
     HintDecryptionFailed,
     #[error("HD counter exhausted")]
     CounterExhausted,
+
+    // --- Sub-seed (xslsubA) errors ---
+    #[error("invalid sub-seed index {0}: must be at least 1")]
+    InvalidSubSeedIndex(u32),
+    /// Never carries any part of the rejected input, which may be secret.
+    #[error("invalid sub-seed token: {0}")]
+    InvalidSubSeedToken(&'static str),
 }
 
 pub type CoreResult<T> = Result<T, CoreError>;

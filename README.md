@@ -71,7 +71,7 @@ Every crate is **100% pure Rust** with **zero C/C++ build dependencies**, **zero
 
 | Crate | Binaries | Responsibilities |
 | --- | --- | --- |
-| [`crates/scruple-cash-core`](crates/scruple-cash-core) | — | Scruple `devnet`/`testnet`/`mainnet` params & Bech32m (`dxsl`/`txsl`/`xsl`), `3M > 2N` BFT quorum validator, SQIsign L1 helpers, SIP-0002 BLAKE3 primitives, depth-28 Merkle tree, P2PK/HTLC locks, `scashA` binary codec, BIP-39 HD derivation & ChaCha20-Poly1305 hints, shared protocol types |
+| [`crates/scruple-cash-core`](crates/scruple-cash-core) | — | Scruple `devnet`/`testnet`/`mainnet` params & Bech32m (`dxsl`/`txsl`/`xsl`), `3M > 2N` BFT quorum validator, SQIsign L1 helpers, SIP-0002 BLAKE3 primitives, depth-28 Merkle tree, P2PK/HTLC locks, `scashA` binary codec, BIP-39 HD derivation & ChaCha20-Poly1305 hints, SIP-0003 sub-seeds (`xslsubA`), shared protocol types |
 | [`crates/scruple-cash-zk`](crates/scruple-cash-zk) | — | Pure-Rust `suite_id = 0x01` full-BLAKE3-in-circuit Winterfell FRI STARK prover & verifier (`prove_swap_melt`, `verify_swap_melt`) |
 | [`crates/scruple-mint-fed`](crates/scruple-mint-fed) | — | ACID `redb` federation engine, Hot/Cold `xsl2:` vault custody & `IsolatedHotSigner` circuit breaker, canonical Scruple L1 tx/FSS-RBF/QR builder, ML-DSA-65 BFT quorum & consensus clock, confirmation-gated melt state machine, Scruple L1 JSON-RPC client |
 | [`crates/scruple-mint-api`](crates/scruple-mint-api) | `scruple-mint` | `axum` HTTP/JSON guardian gateway (`/v1/*`), parallel off-lock STARK pre-verification (`<= 64 KB` proof cap), per-IP rate limiting, background L1 sync & batched melt tasks |
