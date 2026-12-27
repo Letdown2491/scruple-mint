@@ -121,6 +121,7 @@ generate_bindings() {
     --library "$lib_path" \
     --language kotlin \
     --config "$UNIFFI_CONFIG" \
+    --no-format \
     --out-dir "$GENERATED_DIR")
   echo "    Generated -> $GENERATED_DIR"
 }

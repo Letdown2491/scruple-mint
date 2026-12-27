@@ -51,3 +51,42 @@ jobs:
 
       - name: Run full workspace test suite (release)
         run: cargo test --workspace --release
+
+  kotlin:
+    name: Kotlin Bindings & SDK Tests
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install stable Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo registry and target
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+          cache: gradle
+
+      - name: Build the native library and regenerate the bindings
+        run: ./sdk/kotlin/scripts/build-native.sh jvm
+
+      - name: Check the committed bindings are up to date
+        run: |
+          set -euo pipefail
+          CHANGES=$(git status --porcelain -- sdk/kotlin/scruple-cash-core/src/generated)
+          if [ -n "$CHANGES" ]; then
+            echo "$CHANGES"
+            git diff -- sdk/kotlin/scruple-cash-core/src/generated
+            echo "ERROR: The Kotlin bindings don't match the Rust FFI. Run ./sdk/kotlin/scripts/build-native.sh jvm and commit the result."
+            exit 1
+          fi
+          echo "The Kotlin bindings match the Rust FFI."
+
+      - name: Run Kotlin SDK tests
+        working-directory: sdk/kotlin
+        run: ./gradlew :scruple-cash-core:test
