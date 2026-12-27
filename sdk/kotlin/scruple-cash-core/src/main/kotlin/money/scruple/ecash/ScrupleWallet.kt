@@ -73,10 +73,20 @@ class ScrupleWallet private constructor(
         }
     }
 
-    /** `toULong()` turns a negative offset into a huge one, and with it a note that can't be refunded for ages. */
+    /**
+     * HTLC notes need an offset above 0. `toULong()` turns a negative one into a huge number, and a
+     * large enough negative gets past Rust's overflow check as a lock time far in the future.
+     */
     private fun requirePositiveLocktimeOffset(locktimeOffsetSecs: Long) {
         if (locktimeOffsetSecs <= 0L) {
             throw ScrupleError.InvalidArgument("locktimeOffsetSecs must be greater than 0, got $locktimeOffsetSecs")
+        }
+    }
+
+    /** P2PK notes also allow null or 0, which both mean the sender can't reclaim the note. */
+    private fun requireNonNegativeLocktimeOffset(locktimeOffsetSecs: Long?) {
+        if (locktimeOffsetSecs != null && locktimeOffsetSecs < 0L) {
+            throw ScrupleError.InvalidArgument("locktimeOffsetSecs must not be negative, got $locktimeOffsetSecs")
         }
     }
 
@@ -316,6 +326,7 @@ class ScrupleWallet private constructor(
         memo: String = "",
         federationId: String? = null,
     ): SendReceipt = mapFfiErrors {
+        requireNonNegativeLocktimeOffset(locktimeOffsetSecs)
         val fedId = resolveFederationId(federationId)
         val res = ffi.sendP2pk(
             fedId,
@@ -341,6 +352,7 @@ class ScrupleWallet private constructor(
         memo: String = "",
         federationId: String? = null,
     ): SendReceipt = mapFfiErrors {
+        requireNonNegativeLocktimeOffset(locktimeOffsetSecs)
         val fedId = resolveFederationId(federationId)
         val res = ffi.sendP2pkWithContext(
             fedId,
