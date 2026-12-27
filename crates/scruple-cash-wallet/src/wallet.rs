@@ -3462,18 +3462,30 @@ impl Wallet {
     /// was locked.
     ///
     /// Verifies:
-    /// 1. `fed_id` is joined, note is unconditional bearer `Unspent`, and `hd_counter == Some(counter)`.
+    /// 1. `fed_id` is joined, note is unconditional bearer `Unspent`, `hd_counter == Some(counter)`,
+    ///    and `1..=MAX_SWAP_INPUTS` `input_nullifiers` are present.
     /// 2. `receipt.note.secret == derive_note_secret(master_seed, fed_id, tree_id, counter)`.
-    /// 3. `receipt.swap_response` carries valid `$M$-of-$N$` ML-DSA-65 guardian signatures.
-    /// 4. Note commitment and `cached_path` verify against `cached_anchor_root`.
+    /// 3. `receipt.swap_response.request_id` matches the deterministic request ID re-derived from
+    ///    `(expected_secret, receipt.input_nullifiers[0])`, and `receipt.swap_response` carries
+    ///    valid `$M$-of-$N$` ML-DSA-65 guardian signatures.
+    /// 4. Note commitment and `cached_path` verify against an ML-DSA-65 attested root.
     ///
     /// Advances `counters` monotonically to `>= counter + 1`, retires `counter` from
     /// `reserved_receive_counters`, deduplicates idempotently, advances attested epoch floors
-    /// monotonically, reconciles any matching `Unclaimed` outbox sent token to `ReclaimedBySelf`,
-    /// and persists atomically.
+    /// monotonically, and persists atomically.
+    ///
+    /// **Outbox reconciliation security (SIP-0002 §3.6):** Because guardian ML-DSA-65 attestations
+    /// do not cover `request_id` or `input_nullifiers`, this method NEVER transitions local
+    /// `Unclaimed` outbox entries (`sent_tokens`) to `ReclaimedBySelf` from unauthenticated receipt
+    /// metadata alone. In the common case where no local `Unclaimed` outbox entry matches
+    /// `receipt.input_nullifiers`, zero network calls are made. When an `Unclaimed` outbox entry
+    /// matches, quorum-agreed padded `/v1/checkstate` is queried and the entry transitions to
+    /// `ReclaimedBySelf` ONLY if `>= M` distinct guardians confirm `Spent | Pruned`; if quorum
+    /// reports `Unspent` (or if offline), the outbox entry is left `Unclaimed` while the
+    /// ML-DSA-65-verified received note is still credited.
     ///
     /// Returns `(note, inserted)` where `inserted` is `false` when already imported.
-    pub fn import_prepared_receive(
+    pub async fn import_prepared_receive(
         &mut self,
         receipt: &PreparedReceiveReceipt,
     ) -> WalletResult<(WalletNote, bool)> {
@@ -3497,6 +3509,12 @@ impl Wallet {
                 "prepared receive receipt note must be Unspent".into(),
             ));
         }
+        if receipt.input_nullifiers.is_empty() || receipt.input_nullifiers.len() > MAX_SWAP_INPUTS {
+            return Err(WalletError::InvalidArgument(format!(
+                "prepared receive receipt input_nullifiers count {} outside supported 1..={MAX_SWAP_INPUTS}",
+                receipt.input_nullifiers.len()
+            )));
+        }
         if receipt.swap_response.out_tree_id != tree_id
             || !receipt
                 .swap_response
@@ -3517,12 +3535,15 @@ impl Wallet {
             ));
         }
 
-        // Verify M-of-N ML-DSA-65 swap response attestation against our trusted federation info.
+        // Re-derive deterministic request_id from (expected_secret, input_nullifiers[0]) and
+        // verify M-of-N ML-DSA-65 swap response attestation against our trusted federation info.
+        let expected_request_id =
+            derive_receive_request_id_from_secret(&expected_secret, &receipt.input_nullifiers[0]);
         verify_swap_response(
             &info,
             &receipt.swap_response,
             receipt.swap_response.leaf_indices.len(),
-            &receipt.swap_response.request_id,
+            &expected_request_id,
             tree_id,
         )?;
 
@@ -3597,24 +3618,65 @@ impl Wallet {
                 rec.last_attested_epoch_timestamp.max(verified_epoch_ts);
         }
 
-        if !receipt.input_nullifiers.is_empty() {
-            let completed_rx_key = compute_completed_receive_key(
-                &fed_id,
-                receipt.in_tree_id,
-                &receipt.input_nullifiers,
-            );
-            self.record_completed_plain_receive(
-                completed_rx_key,
-                note.id.clone(),
-                receipt.swap_response.clone(),
-            );
-            for sent in self.data.sent_tokens.values_mut() {
-                if sent.fed_id == fed_id
+        // NEVER mutate local `sent_tokens` (or poison `completed_receives`) from unauthenticated
+        // `receipt.input_nullifiers` offline! Only query padded quorum `/v1/checkstate` when a
+        // local `Unclaimed` outbox entry actually matches `receipt.input_nullifiers` (zero network
+        // calls in the common case). If quorum confirms `Spent | Pruned`, mark `ReclaimedBySelf`;
+        // if `Unspent`, split, or offline, leave `Unclaimed` untouched while still crediting the
+        // ML-DSA-65-verified received note so a compromised store cannot DoS importing real funds.
+        let matching_outbox: Vec<(String, Hash32)> = self
+            .data
+            .sent_tokens
+            .iter()
+            .filter(|(_, sent)| {
+                sent.fed_id == fed_id
                     && sent.tree_id == receipt.in_tree_id
                     && sent.state == SentTokenState::Unclaimed
                     && receipt.input_nullifiers.contains(&sent.nullifier)
+            })
+            .map(|(id, sent)| (id.clone(), sent.nullifier))
+            .collect();
+
+        if !matching_outbox.is_empty() {
+            if let Ok(states) = self
+                .checkstate_quorum_agreed(&fed_id, receipt.in_tree_id, &receipt.input_nullifiers)
+                .await
+            {
+                for (sent_id, nf) in &matching_outbox {
+                    let is_confirmed_spent = receipt
+                        .input_nullifiers
+                        .iter()
+                        .zip(states.iter())
+                        .any(|(cand_nf, st)| {
+                            cand_nf == nf
+                                && matches!(
+                                    st,
+                                    Some(NullifierState::Spent | NullifierState::Pruned)
+                                )
+                        });
+                    if is_confirmed_spent {
+                        if let Some(sent) = self.data.sent_tokens.get_mut(sent_id) {
+                            if sent.state == SentTokenState::Unclaimed {
+                                sent.state = SentTokenState::ReclaimedBySelf;
+                            }
+                        }
+                    }
+                }
+                if !states.is_empty()
+                    && states.iter().all(|st| {
+                        matches!(st, Some(NullifierState::Spent | NullifierState::Pruned))
+                    })
                 {
-                    sent.state = SentTokenState::ReclaimedBySelf;
+                    let completed_rx_key = compute_completed_receive_key(
+                        &fed_id,
+                        receipt.in_tree_id,
+                        &receipt.input_nullifiers,
+                    );
+                    self.record_completed_plain_receive(
+                        completed_rx_key,
+                        note.id.clone(),
+                        receipt.swap_response.clone(),
+                    );
                 }
             }
         }
@@ -3624,13 +3686,13 @@ impl Wallet {
     }
 
     /// Batch helper calling [`Self::import_prepared_receive`] for each receipt in order.
-    pub fn import_prepared_receives(
+    pub async fn import_prepared_receives(
         &mut self,
         receipts: &[PreparedReceiveReceipt],
     ) -> WalletResult<Vec<(WalletNote, bool)>> {
         let mut results = Vec::with_capacity(receipts.len());
         for receipt in receipts {
-            results.push(self.import_prepared_receive(receipt)?);
+            results.push(self.import_prepared_receive(receipt).await?);
         }
         Ok(results)
     }
@@ -4800,133 +4862,7 @@ impl Wallet {
         }
         let client = self.client_for(fed_id)?;
         let threshold = self.federation_threshold(fed_id)?;
-        let num_guardians = client.urls().len();
-        let mut results = vec![None; real_nullifiers.len()];
-
-        let max_real_per_chunk = MAX_CHECKSTATE_BATCH - CHECKSTATE_PADDING_MULTIPLE;
-        let mut offset = 0usize;
-        while offset < real_nullifiers.len() {
-            let end = (offset + max_real_per_chunk).min(real_nullifiers.len());
-            let slice = &real_nullifiers[offset..end];
-
-            if num_guardians == 1 {
-                let (padded, real_positions) = build_padded_checkstate_batch(slice);
-                let padded_len = padded.len();
-                let resp = client
-                    .check_state_at(
-                        &CheckStateRequest {
-                            tree_id,
-                            nullifiers: padded,
-                        },
-                        0,
-                    )
-                    .await?;
-                if resp.states.len() != padded_len {
-                    return Err(WalletError::InvalidResponse(format!(
-                        "checkstate returned {} states, expected {padded_len}",
-                        resp.states.len()
-                    )));
-                }
-                for (local_i, &pos) in real_positions.iter().enumerate() {
-                    results[offset + local_i] = resp.states.get(pos).copied();
-                }
-            } else {
-                // Independent freshly-shuffled decoy batch per guardian (§8.5).
-                let mut set = spawn_guardian_fanout(&client, |c, idx| {
-                    let (padded, real_positions) = build_padded_checkstate_batch(slice);
-                    let padded_len = padded.len();
-                    async move {
-                        let resp = c
-                            .check_state_at(
-                                &CheckStateRequest {
-                                    tree_id,
-                                    nullifiers: padded,
-                                },
-                                idx,
-                            )
-                            .await?;
-                        if resp.states.len() != padded_len {
-                            return Err(WalletError::InvalidResponse(format!(
-                                "guardian {idx} checkstate returned {} states, expected {padded_len}",
-                                resp.states.len()
-                            )));
-                        }
-                        Ok(real_positions
-                            .into_iter()
-                            .map(|pos| resp.states[pos])
-                            .collect::<Vec<_>>())
-                    }
-                });
-
-                // Per-nullifier vote counts: [Unspent, Pending, Spent, Pruned].
-                let mut counts = vec![[0usize; 4]; slice.len()];
-                let mut responded = 0usize;
-                let mut last_err: Option<WalletError> = None;
-
-                while let Some(joined) = set.join_next().await {
-                    match joined {
-                        Ok(Ok(extracted)) => {
-                            responded += 1;
-                            for (i, st) in extracted.into_iter().enumerate() {
-                                let slot = match st {
-                                    NullifierState::Unspent => 0,
-                                    NullifierState::Pending => 1,
-                                    NullifierState::Spent => 2,
-                                    NullifierState::Pruned => 3,
-                                };
-                                counts[i][slot] += 1;
-                            }
-                            if responded >= threshold
-                                && counts.iter().all(|c| {
-                                    c[0] >= threshold
-                                        || c[1] >= threshold
-                                        || c[2] >= threshold
-                                        || c[3] >= threshold
-                                        || (c[2] + c[3]) >= threshold
-                                })
-                            {
-                                break;
-                            }
-                        }
-                        Ok(Err(e)) => {
-                            last_err = Some(e);
-                        }
-                        Err(e) => {
-                            last_err = Some(WalletError::Transport(format!(
-                                "checkstate task join error: {e}"
-                            )));
-                        }
-                    }
-                }
-
-                if responded < threshold {
-                    return Err(last_err.unwrap_or_else(|| {
-                        WalletError::Transport(format!(
-                            "insufficient guardians responded to /v1/checkstate ({responded} < threshold {threshold})"
-                        ))
-                    }));
-                }
-
-                for (local_i, c) in counts.into_iter().enumerate() {
-                    results[offset + local_i] = if c[0] >= threshold {
-                        Some(NullifierState::Unspent)
-                    } else if c[1] >= threshold {
-                        Some(NullifierState::Pending)
-                    } else if c[2] >= threshold {
-                        Some(NullifierState::Spent)
-                    } else if c[3] >= threshold {
-                        Some(NullifierState::Pruned)
-                    } else if c[2] + c[3] >= threshold {
-                        Some(NullifierState::Spent)
-                    } else {
-                        None
-                    };
-                }
-            }
-
-            offset = end;
-        }
-        Ok(results)
+        checkstate_quorum_agreed_for_client(&client, threshold, tree_id, real_nullifiers).await
     }
 
     /// Execute a padded, shuffled, quorum-verified `/v1/checkstate` query per SIP-0002 §8.5
@@ -6152,6 +6088,146 @@ impl Wallet {
         }
         res
     }
+}
+
+/// Shared quorum-verified, SIP-0002 §8.5 privacy-padded `/v1/checkstate` helper usable by both
+/// `Wallet` and `PreparedReceiveStore`.
+pub(crate) async fn checkstate_quorum_agreed_for_client(
+    client: &FederationClient,
+    threshold: usize,
+    tree_id: u32,
+    real_nullifiers: &[Hash32],
+) -> WalletResult<Vec<Option<NullifierState>>> {
+    if real_nullifiers.is_empty() {
+        return Ok(Vec::new());
+    }
+    let num_guardians = client.urls().len();
+    let mut results = vec![None; real_nullifiers.len()];
+
+    let max_real_per_chunk = MAX_CHECKSTATE_BATCH - CHECKSTATE_PADDING_MULTIPLE;
+    let mut offset = 0usize;
+    while offset < real_nullifiers.len() {
+        let end = (offset + max_real_per_chunk).min(real_nullifiers.len());
+        let slice = &real_nullifiers[offset..end];
+
+        if num_guardians == 1 {
+            let (padded, real_positions) = build_padded_checkstate_batch(slice);
+            let padded_len = padded.len();
+            let resp = client
+                .check_state_at(
+                    &CheckStateRequest {
+                        tree_id,
+                        nullifiers: padded,
+                    },
+                    0,
+                )
+                .await?;
+            if resp.states.len() != padded_len {
+                return Err(WalletError::InvalidResponse(format!(
+                    "checkstate returned {} states, expected {padded_len}",
+                    resp.states.len()
+                )));
+            }
+            for (local_i, &pos) in real_positions.iter().enumerate() {
+                results[offset + local_i] = resp.states.get(pos).copied();
+            }
+        } else {
+            // Independent freshly-shuffled decoy batch per guardian (§8.5).
+            let mut set = spawn_guardian_fanout(client, |c, idx| {
+                let (padded, real_positions) = build_padded_checkstate_batch(slice);
+                let padded_len = padded.len();
+                async move {
+                    let resp = c
+                        .check_state_at(
+                            &CheckStateRequest {
+                                tree_id,
+                                nullifiers: padded,
+                            },
+                            idx,
+                        )
+                        .await?;
+                    if resp.states.len() != padded_len {
+                        return Err(WalletError::InvalidResponse(format!(
+                            "guardian {idx} checkstate returned {} states, expected {padded_len}",
+                            resp.states.len()
+                        )));
+                    }
+                    Ok(real_positions
+                        .into_iter()
+                        .map(|pos| resp.states[pos])
+                        .collect::<Vec<_>>())
+                }
+            });
+
+            // Per-nullifier vote counts: [Unspent, Pending, Spent, Pruned].
+            let mut counts = vec![[0usize; 4]; slice.len()];
+            let mut responded = 0usize;
+            let mut last_err: Option<WalletError> = None;
+
+            while let Some(joined) = set.join_next().await {
+                match joined {
+                    Ok(Ok(extracted)) => {
+                        responded += 1;
+                        for (i, st) in extracted.into_iter().enumerate() {
+                            let slot = match st {
+                                NullifierState::Unspent => 0,
+                                NullifierState::Pending => 1,
+                                NullifierState::Spent => 2,
+                                NullifierState::Pruned => 3,
+                            };
+                            counts[i][slot] += 1;
+                        }
+                        if responded >= threshold
+                            && counts.iter().all(|c| {
+                                c[0] >= threshold
+                                    || c[1] >= threshold
+                                    || c[2] >= threshold
+                                    || c[3] >= threshold
+                                    || (c[2] + c[3]) >= threshold
+                            })
+                        {
+                            break;
+                        }
+                    }
+                    Ok(Err(e)) => {
+                        last_err = Some(e);
+                    }
+                    Err(e) => {
+                        last_err = Some(WalletError::Transport(format!(
+                            "checkstate task join error: {e}"
+                        )));
+                    }
+                }
+            }
+
+            if responded < threshold {
+                return Err(last_err.unwrap_or_else(|| {
+                    WalletError::Transport(format!(
+                        "insufficient guardians responded to /v1/checkstate ({responded} < threshold {threshold})"
+                    ))
+                }));
+            }
+
+            for (local_i, c) in counts.into_iter().enumerate() {
+                results[offset + local_i] = if c[0] >= threshold {
+                    Some(NullifierState::Unspent)
+                } else if c[1] >= threshold {
+                    Some(NullifierState::Pending)
+                } else if c[2] >= threshold {
+                    Some(NullifierState::Spent)
+                } else if c[3] >= threshold {
+                    Some(NullifierState::Pruned)
+                } else if c[2] + c[3] >= threshold {
+                    Some(NullifierState::Spent)
+                } else {
+                    None
+                };
+            }
+        }
+
+        offset = end;
+    }
+    Ok(results)
 }
 
 pub(crate) async fn fetch_quorum_verified_info_for_network(

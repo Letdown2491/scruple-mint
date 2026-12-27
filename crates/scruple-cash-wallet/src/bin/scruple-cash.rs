@@ -900,6 +900,7 @@ async fn run(cli: Cli) -> Result<(), String> {
                 for receipt in &receipts {
                     let (note, inserted) = wallet
                         .import_prepared_receive(receipt)
+                        .await
                         .map_err(|e| e.to_string())?;
                     ack_ids.push(receipt.id.clone());
                     imported.push(serde_json::json!({
@@ -927,6 +928,7 @@ async fn run(cli: Cli) -> Result<(), String> {
                 let receipt = PreparedReceiveReceipt::from_json(&raw).map_err(|e| e.to_string())?;
                 let (note, inserted) = wallet
                     .import_prepared_receive(&receipt)
+                    .await
                     .map_err(|e| e.to_string())?;
                 print_json(&serde_json::json!({
                     "receipt_id": receipt.id,

@@ -571,15 +571,16 @@ impl FfiWallet {
     }
 
     /// Cryptographically verify and import a single prepared-receive receipt JSON produced while
-    /// locked. Re-verifies deterministic secret derivation, ML-DSA-65 attestations, and Merkle
-    /// inclusion before persisting.
+    /// locked. Re-verifies deterministic secret derivation, deterministic `request_id`, ML-DSA-65
+    /// attestations, and Merkle inclusion, and verifies any matching `Unclaimed` outbox entry via
+    /// quorum `/v1/checkstate` before transitioning outbox state.
     pub async fn import_prepared_receive(
         &self,
         receipt_json: String,
     ) -> FfiResult<FfiImportedPreparedNote> {
         let receipt = PreparedReceiveReceipt::from_json(&receipt_json)?;
         let mut w = self.inner.lock().await;
-        let (note, inserted) = w.import_prepared_receive(&receipt)?;
+        let (note, inserted) = w.import_prepared_receive(&receipt).await?;
         Ok(FfiImportedPreparedNote {
             receipt_id: receipt.id,
             note: (&note).into(),
@@ -599,7 +600,7 @@ impl FfiWallet {
         let mut w = self.inner.lock().await;
         let mut out = Vec::with_capacity(parsed.len());
         for receipt in &parsed {
-            let (note, inserted) = w.import_prepared_receive(receipt)?;
+            let (note, inserted) = w.import_prepared_receive(receipt).await?;
             out.push(FfiImportedPreparedNote {
                 receipt_id: receipt.id.clone(),
                 note: (&note).into(),

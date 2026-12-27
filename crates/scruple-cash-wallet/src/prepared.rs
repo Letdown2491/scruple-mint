@@ -24,7 +24,7 @@ use scruple_cash_core::serde_hex::{hex32, hex32_vec};
 use scruple_cash_core::{
     compute_commitment, compute_note_id, compute_nullifier, compute_swap_bind_digest,
     FederationInfo, Hash32, LockDescriptor, MerkleRootResponse, MerkleSubtreeResponse, Network,
-    RecoveryHintEnvelope, SwapResponse, TokenV1, BEARER_LOCK_HASH, MAX_SWAP_INPUTS,
+    NullifierState, RecoveryHintEnvelope, SwapResponse, TokenV1, BEARER_LOCK_HASH, MAX_SWAP_INPUTS,
     SUITE_PQ_STARK_BLAKE3,
 };
 use scruple_cash_zk::OutputNoteWitness;
@@ -34,7 +34,7 @@ use crate::client::{build_http_client, build_privacy_http_client, FederationClie
 use crate::error::{UnlockRequiredReason, WalletError, WalletResult};
 use crate::storage::{WalletData, WalletDirLock, WalletNote, WalletNoteState, WalletStore};
 use crate::wallet::{
-    compute_completed_receive_key, derive_output_from_secret,
+    checkstate_quorum_agreed_for_client, compute_completed_receive_key, derive_output_from_secret,
     derive_receive_request_id_from_secret, evict_oldest_if_over,
     fetch_attested_latest_root_with_client, fetch_quorum_verified_info_for_network,
     fetch_verified_subtree_path_for_fed, is_tree_rotation_rejection,
@@ -828,6 +828,55 @@ impl PreparedReceiveStore {
                         "no unused prepared receive secrets remain for federation {fed_key} tree {active_tree_id}; unlock wallet to refill"
                     ),
                 });
+            }
+
+            // Pre-check padded quorum `/v1/checkstate` on incoming nullifiers BEFORE popping a
+            // prepared secret or persisting a pre-swap WAL entry, so already-spent, pending, or
+            // pruned incoming tokens fail immediately without burning a pool slot. (Intentionally
+            // skipped when `existing_wal.is_some()`, because an interrupted swap may have already
+            // committed on the federation before HTTP response delivery.)
+            let pre_states = checkstate_quorum_agreed_for_client(
+                &client,
+                info.custody.threshold as usize,
+                in_tree_id,
+                &pre_nullifiers,
+            )
+            .await?;
+            for state in pre_states {
+                match state {
+                    Some(NullifierState::Unspent) => {}
+                    Some(NullifierState::Spent) => {
+                        return Err(WalletError::Api {
+                            status: 409,
+                            code: 4002,
+                            detail: "incoming token input nullifier is already SPENT (verified via quorum /v1/checkstate)"
+                                .into(),
+                        });
+                    }
+                    Some(NullifierState::Pending) => {
+                        return Err(WalletError::Api {
+                            status: 409,
+                            code: 4003,
+                            detail: "incoming token input nullifier is PENDING in an active melt (verified via quorum /v1/checkstate)"
+                                .into(),
+                        });
+                    }
+                    Some(NullifierState::Pruned) => {
+                        return Err(WalletError::Api {
+                            status: 410,
+                            code: 4010,
+                            detail:
+                                "incoming token tree is PRUNED (verified via quorum /v1/checkstate)"
+                                    .into(),
+                        });
+                    }
+                    None => {
+                        return Err(WalletError::InvalidResponse(
+                            "pre-receive /v1/checkstate failed to reach >= M distinct guardian quorum agreement"
+                                .into(),
+                        ));
+                    }
+                }
             }
         }
 

@@ -1518,7 +1518,7 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if (lib.uniffi_scruple_cash_ffi_checksum_method_ffiwallet_htlc_refund() != 7695.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_scruple_cash_ffi_checksum_method_ffiwallet_import_prepared_receive() != 9946.toShort()) {
+    if (lib.uniffi_scruple_cash_ffi_checksum_method_ffiwallet_import_prepared_receive() != 48493.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_scruple_cash_ffi_checksum_method_ffiwallet_import_prepared_receives() != 42793.toShort()) {
@@ -2607,8 +2607,9 @@ public interface FfiWalletInterface {
     
     /**
      * Cryptographically verify and import a single prepared-receive receipt JSON produced while
-     * locked. Re-verifies deterministic secret derivation, ML-DSA-65 attestations, and Merkle
-     * inclusion before persisting.
+     * locked. Re-verifies deterministic secret derivation, deterministic `request_id`, ML-DSA-65
+     * attestations, and Merkle inclusion, and verifies any matching `Unclaimed` outbox entry via
+     * quorum `/v1/checkstate` before transitioning outbox state.
      */
     suspend fun `importPreparedReceive`(`receiptJson`: kotlin.String): FfiImportedPreparedNote
     
@@ -3196,8 +3197,9 @@ open class FfiWallet: Disposable, AutoCloseable, FfiWalletInterface
     
     /**
      * Cryptographically verify and import a single prepared-receive receipt JSON produced while
-     * locked. Re-verifies deterministic secret derivation, ML-DSA-65 attestations, and Merkle
-     * inclusion before persisting.
+     * locked. Re-verifies deterministic secret derivation, deterministic `request_id`, ML-DSA-65
+     * attestations, and Merkle inclusion, and verifies any matching `Unclaimed` outbox entry via
+     * quorum `/v1/checkstate` before transitioning outbox state.
      */
     @Throws(FfiWalletException::class)
     @Suppress("ASSIGNED_BUT_NEVER_ACCESSED_VARIABLE")

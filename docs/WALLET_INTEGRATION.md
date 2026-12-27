@@ -539,10 +539,12 @@ receiver.store_bundle(bundle)?;
 //    - Persists pre-swap WAL before proving/`POST /v1/swap` for crash-safe idempotency.
 let receipt = receiver.receive(&incoming_scasha_token).await?;
 
-// 4. On next full-wallet unlock: cryptographically verify & import pending receipts,
+// 4. On next full-wallet unlock: cryptographically verify & import pending receipts
+//    (re-deriving `secret` and `request_id`, verifying ML-DSA-65 + Merkle inclusion, and
+//    confirming any matching `Unclaimed` outbox entry via quorum `/v1/checkstate`),
 //    acknowledge imported IDs, and refill the pool:
 let pending = receiver.pending_receipts();
-let imported = wallet.import_prepared_receives(&pending)?;
+let imported = wallet.import_prepared_receives(&pending).await?;
 let ack_ids: Vec<String> = pending.iter().map(|r| r.id.clone()).collect();
 receiver.acknowledge_imported(&ack_ids)?;
 let refilled = wallet.prepare_receive_secrets(&fed_id, 8)?;
