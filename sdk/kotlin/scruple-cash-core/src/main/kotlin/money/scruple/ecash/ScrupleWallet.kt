@@ -2,6 +2,7 @@ package money.scruple.ecash
 
 import java.io.Closeable
 import java.io.File
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
@@ -30,6 +31,8 @@ import money.scruple.ecash.ffi.walletFromMnemonic
  * - All disk crypto, network I/O, and STARK proving run off the calling thread (safe from Android Main).
  * - [state] exposes a live [StateFlow]<[WalletSnapshot]> automatically refreshed after every mutation.
  * - Single-federation wallets can omit `federationId`; multi-federation wallets can pass it explicitly.
+ * - Only one copy of a wallet can be open at a time. Opening, creating or restoring one that stays
+ *   open somewhere else throws [ScrupleError.WalletInUse] after 5 seconds. Share it, then [close] it.
  * - [watchMintQuote] and [watchMelt] stream real-time deposit & withdrawal progress as Kotlin [Flow]s.
  */
 class ScrupleWallet private constructor(
@@ -55,6 +58,21 @@ class ScrupleWallet private constructor(
         return snap
     }
 
+    private val closed = AtomicBoolean(false)
+
+    /**
+     * Refresh [state] after a call has worked. If the wallet was closed meanwhile there is nothing
+     * to refresh, and failing here would hide the call's result, such as a send's token.
+     */
+    private suspend fun refreshAfterCall() {
+        if (closed.get()) return
+        try {
+            refresh()
+        } catch (e: IllegalStateException) {
+            if (!closed.get()) throw e
+        }
+    }
+
     /** Retrieve the 24-word BIP-39 recovery mnemonic for secure offline backup. */
     suspend fun mnemonic(): String = ffi.mnemonic()
 
@@ -71,7 +89,7 @@ class ScrupleWallet private constructor(
     suspend fun setSoftBalanceCap(cap: Grains, federationId: String? = null) = mapFfiErrors {
         val fedId = resolveFederationId(federationId)
         ffi.setSoftBalanceCap(fedId, cap.toULong())
-        refresh()
+        refreshAfterCall()
     }
 
     /** Highest ML-DSA-65 quorum-attested BFT consensus timestamp observed for a federation. */
@@ -100,7 +118,7 @@ class ScrupleWallet private constructor(
         softBalanceCap: Grains? = null,
     ): FederationInfo = mapFfiErrors {
         val info = ffi.joinFederation(bootstrapUrls, softBalanceCap?.toULong()).toDomain()
-        refresh()
+        refreshAfterCall()
         info
     }
 
@@ -108,7 +126,7 @@ class ScrupleWallet private constructor(
     suspend fun syncFederation(federationId: String? = null): FederationInfo = mapFfiErrors {
         val fedId = resolveFederationId(federationId)
         val info = ffi.syncFederation(fedId).toDomain()
-        refresh()
+        refreshAfterCall()
         info
     }
 
@@ -127,7 +145,7 @@ class ScrupleWallet private constructor(
                 }
             }
         }
-        refresh()
+        refreshAfterCall()
         return results
     }
 
@@ -135,7 +153,7 @@ class ScrupleWallet private constructor(
     suspend fun syncNoteStates(federationId: String? = null): Long = mapFfiErrors {
         val fedId = resolveFederationId(federationId)
         val changed = ffi.syncNoteStates(fedId).toLong()
-        refresh()
+        refreshAfterCall()
         changed
     }
 
@@ -143,7 +161,7 @@ class ScrupleWallet private constructor(
     suspend fun migrateRetiredNotes(federationId: String? = null): Long = mapFfiErrors {
         val fedId = resolveFederationId(federationId)
         val count = ffi.migrateRetiredNotes(fedId).toLong()
-        refresh()
+        refreshAfterCall()
         count
     }
 
@@ -158,7 +176,7 @@ class ScrupleWallet private constructor(
     ): MintQuote = mapFfiErrors {
         val fedId = resolveFederationId(federationId)
         val quote = ffi.mintQuote(fedId, amount.toULong()).toDomain()
-        refresh()
+        refreshAfterCall()
         quote
     }
 
@@ -169,7 +187,7 @@ class ScrupleWallet private constructor(
     ): MintQuote = mapFfiErrors {
         val fedId = resolveFederationId(federationId)
         val quote = ffi.pollMintQuote(fedId, quoteId).toDomain()
-        refresh()
+        refreshAfterCall()
         quote
     }
 
@@ -180,7 +198,7 @@ class ScrupleWallet private constructor(
     ): MintReceipt = mapFfiErrors {
         val fedId = resolveFederationId(federationId)
         val receipt = ffi.mint(fedId, quoteId).toDomain()
-        refresh()
+        refreshAfterCall()
         receipt
     }
 
@@ -198,7 +216,7 @@ class ScrupleWallet private constructor(
             pollInterval.inWholeMilliseconds.coerceAtLeast(100L).toULong(),
             timeout.inWholeMilliseconds.coerceAtLeast(1_000L).toULong(),
         ).toDomain()
-        refresh()
+        refreshAfterCall()
         receipt
     }
 
@@ -275,7 +293,7 @@ class ScrupleWallet private constructor(
     ): SendReceipt = mapFfiErrors {
         val fedId = resolveFederationId(federationId)
         val res = ffi.send(fedId, amount.toULong(), memo).toDomain()
-        refresh()
+        refreshAfterCall()
         res
     }
 
@@ -299,7 +317,7 @@ class ScrupleWallet private constructor(
             locktimeOffsetSecs?.toULong(),
             memo,
         ).toDomain()
-        refresh()
+        refreshAfterCall()
         res
     }
 
@@ -326,14 +344,14 @@ class ScrupleWallet private constructor(
             contextHashHex.trim(),
             saltHex.trim(),
         ).toDomain()
-        refresh()
+        refreshAfterCall()
         res
     }
 
     /** Resume an interrupted write-ahead send by its `requestId`. */
     suspend fun resumePendingSend(requestId: String): SendReceipt = mapFfiErrors {
         val res = ffi.resumePendingSend(requestId).toDomain()
-        refresh()
+        refreshAfterCall()
         res
     }
 
@@ -344,7 +362,7 @@ class ScrupleWallet private constructor(
      */
     suspend fun receive(token: String): ReceiveReceipt = mapFfiErrors {
         val res = ffi.receive(token.trim()).toDomain()
-        refresh()
+        refreshAfterCall()
         res
     }
 
@@ -374,7 +392,7 @@ class ScrupleWallet private constructor(
             speed.toFfi(),
             useRefundNote,
         ).toDomain()
-        refresh()
+        refreshAfterCall()
         sub
     }
 
@@ -385,14 +403,14 @@ class ScrupleWallet private constructor(
     ): MeltQuote = mapFfiErrors {
         val fedId = resolveFederationId(federationId)
         val quote = ffi.pollMelt(fedId, quoteId).toDomain()
-        refresh()
+        refreshAfterCall()
         quote
     }
 
     /** Execute/retry an unsubmitted write-ahead pending melt by its `quoteId`. */
     suspend fun executePendingMelt(quoteId: String): MeltSubmission = mapFfiErrors {
         val sub = ffi.executePendingMelt(quoteId).toDomain()
-        refresh()
+        refreshAfterCall()
         sub
     }
 
@@ -440,7 +458,7 @@ class ScrupleWallet private constructor(
     /** Resume all interrupted sends, receives, mints, and melts persisted on disk. */
     suspend fun recoverPending(): RecoverySummary = mapFfiErrors {
         val summary = ffi.recoverPending().toDomain()
-        refresh()
+        refreshAfterCall()
         summary
     }
 
@@ -451,7 +469,7 @@ class ScrupleWallet private constructor(
     ): RestoreSummary = mapFfiErrors {
         val fedId = resolveFederationId(federationId)
         val summary = ffi.restoreFederation(fedId, gapLimit?.toUInt()).toDomain()
-        refresh()
+        refreshAfterCall()
         summary
     }
 
@@ -465,7 +483,7 @@ class ScrupleWallet private constructor(
         federationId: String? = null,
     ): HtlcInvoice = mapFfiErrors {
         val invoice = ffi.htlcCreateInvoice(amount.toULong(), federationId).toDomain()
-        refresh()
+        refreshAfterCall()
         invoice
     }
 
@@ -487,25 +505,34 @@ class ScrupleWallet private constructor(
             locktimeOffsetSecs.toULong(),
             memo,
         ).toDomain()
-        refresh()
+        refreshAfterCall()
         receipt
     }
 
     /** Claim an incoming HTLC `scashA...` note by supplying its 32-byte preimage hex. */
     suspend fun claimHtlc(token: String, preimageHex: String): ReceiveReceipt = mapFfiErrors {
         val res = ffi.htlcClaim(token.trim(), preimageHex.trim()).toDomain()
-        refresh()
+        refreshAfterCall()
         res
     }
 
     /** Reclaim an expired HTLC or P2PK `scashA...` note after consensus `epoch_timestamp >= locktime`. */
     suspend fun refundHtlc(token: String): ReceiveReceipt = mapFfiErrors {
         val res = ffi.htlcRefund(token.trim()).toDomain()
-        refresh()
+        refreshAfterCall()
         res
     }
 
+    /**
+     * Close this wallet so it can be opened again.
+     *
+     * Calls already running still finish and return their results, such as a send's token, but
+     * [state] stops updating, and calls made after closing throw. The wallet stays locked until the
+     * last running call has finished, so opening it again waits for that. Close the wallet before
+     * deleting, moving or replacing its folder.
+     */
     override fun close() {
+        closed.set(true)
         ffi.close()
     }
 
@@ -542,9 +569,8 @@ class ScrupleWallet private constructor(
                 passphrase,
                 defaultSoftCap?.toULong(),
             )
-            val snap = created.wallet.snapshot().toDomain()
             CreatedWallet(
-                wallet = ScrupleWallet(created.wallet, snap),
+                wallet = wrap(created.wallet),
                 mnemonic = created.mnemonic,
             )
         }
@@ -564,8 +590,7 @@ class ScrupleWallet private constructor(
                 passphrase,
                 defaultSoftCap?.toULong(),
             )
-            val snap = ffi.snapshot().toDomain()
-            ScrupleWallet(ffi, snap)
+            wrap(ffi)
         }
 
         /**
@@ -579,10 +604,11 @@ class ScrupleWallet private constructor(
             autoRecover: Boolean = false,
         ): ScrupleWallet = mapFfiErrors {
             val ffi = openWallet(walletDir.absolutePath, network.toFfi(), passphrase)
-            val snap = ffi.snapshot().toDomain()
-            val wallet = ScrupleWallet(ffi, snap)
-            if (autoRecover && snap.hasPendingOperations) {
-                wallet.recoverPending()
+            val wallet = wrap(ffi)
+            closeOnFailure(wallet) {
+                if (autoRecover && wallet.state.value.hasPendingOperations) {
+                    wallet.recoverPending()
+                }
             }
             wallet
         }
@@ -628,11 +654,22 @@ class ScrupleWallet private constructor(
                 federationUrls,
                 gapLimit?.toUInt(),
             )
-            val snap = restored.wallet.snapshot().toDomain()
             RestoredWallet(
-                wallet = ScrupleWallet(restored.wallet, snap),
+                wallet = wrap(restored.wallet),
                 summaries = restored.summaries.map { it.toDomain() },
             )
+        }
+
+        private suspend fun wrap(ffi: FfiWallet): ScrupleWallet =
+            closeOnFailure(ffi) { ScrupleWallet(ffi, ffi.snapshot().toDomain()) }
+
+        /** The caller never gets a wallet that failed to open, so nothing else could close it. */
+        private inline fun <T> closeOnFailure(wallet: AutoCloseable, block: () -> T): T = try {
+            block()
+        } catch (e: Throwable) {
+            // A failure to close must not hide why opening failed.
+            runCatching { wallet.close() }.onFailure { e.addSuppressed(it) }
+            throw e
         }
     }
 }

@@ -2,7 +2,7 @@
 //! offline inspection and validation helpers.
 
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use tokio::sync::Mutex;
 
@@ -12,7 +12,7 @@ use scruple_cash_core::{
     Network, P2pkLock, TokenV1, ADDR_VERSION_MULTISIG_SQISIGN_L1, DEFAULT_RESTORE_GAP_LIMIT,
     DUST_FLOOR, GRAINS_PER_SCRUPLE, PK_LEN,
 };
-use scruple_cash_wallet::{Wallet, WalletStore};
+use scruple_cash_wallet::{Wallet, WalletDirLock, WalletError, WalletStore};
 
 use crate::error::{FfiResult, FfiWalletError};
 use crate::types::{
@@ -106,16 +106,45 @@ pub struct FfiWallet {
     inner: Mutex<Wallet>,
     sqisign_pubkey_hex: String,
     network: FfiNetwork,
+    /// Held while this wallet is open, because a second copy would save its own older state over
+    /// this one's. Declared after `inner`, so the wallet is dropped before the lock is released.
+    _dir_lock: WalletDirLock,
 }
 
 impl FfiWallet {
-    fn from_wallet(wallet: Wallet) -> Self {
+    fn from_wallet(wallet: Wallet, dir_lock: WalletDirLock) -> Self {
         let sqisign_pubkey_hex = hex::encode(wallet.sqisign_pubkey());
         let network = wallet.network().into();
         Self {
             inner: Mutex::new(wallet),
             sqisign_pubkey_hex,
             network,
+            _dir_lock: dir_lock,
+        }
+    }
+}
+
+/// How long opening a wallet waits for another copy to close. A closed wallet stays locked until
+/// its last running call has finished.
+const LOCK_WAIT: Duration = Duration::from_secs(5);
+
+/// Lock `wallet_dir` for as long as the returned lock is kept, creating the folder if `create` is
+/// set. Each try touches the disk, so it runs on the blocking pool rather than an async worker.
+async fn lock_wallet_dir(wallet_dir: &str, create: bool) -> FfiResult<WalletDirLock> {
+    let deadline = Instant::now() + LOCK_WAIT;
+    loop {
+        let dir = wallet_dir.to_owned();
+        let attempt =
+            tokio::task::spawn_blocking(move || WalletStore::try_lock_wallet_dir(dir, create))
+                .await
+                .map_err(|e| FfiWalletError::Storage {
+                    detail: format!("wallet lock task panicked: {e}"),
+                })?;
+        match attempt {
+            Err(WalletError::WalletInUse(_)) if Instant::now() < deadline => {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            result => return Ok(result?),
         }
     }
 }
@@ -601,15 +630,23 @@ pub async fn create_wallet(
     passphrase: Option<String>,
     default_soft_cap_grains: Option<u64>,
 ) -> FfiResult<FfiCreatedWallet> {
+    let dir_lock = lock_wallet_dir(&wallet_dir, true).await?;
     tokio::task::spawn_blocking(move || {
-        let (wallet, mnemonic) = Wallet::init(
+        let created = Wallet::init(
             wallet_dir,
             network.into(),
             passphrase,
             default_soft_cap_grains,
-        )?;
+        );
+        let (wallet, mnemonic) = match created {
+            Ok(created) => created,
+            Err(e) => {
+                dir_lock.discard_if_unused();
+                return Err(e.into());
+            }
+        };
         Ok(FfiCreatedWallet {
-            wallet: Arc::new(FfiWallet::from_wallet(wallet)),
+            wallet: Arc::new(FfiWallet::from_wallet(wallet, dir_lock)),
             mnemonic,
         })
     })
@@ -628,15 +665,23 @@ pub async fn wallet_from_mnemonic(
     passphrase: Option<String>,
     default_soft_cap_grains: Option<u64>,
 ) -> FfiResult<Arc<FfiWallet>> {
+    parse_mnemonic_24(&mnemonic_phrase)?; // Before locking creates the folder.
+    let dir_lock = lock_wallet_dir(&wallet_dir, true).await?;
     tokio::task::spawn_blocking(move || {
-        let wallet = Wallet::from_mnemonic(
+        let imported = Wallet::from_mnemonic(
             wallet_dir,
             network.into(),
             &mnemonic_phrase,
             passphrase,
             default_soft_cap_grains,
-        )?;
-        Ok(Arc::new(FfiWallet::from_wallet(wallet)))
+        );
+        match imported {
+            Ok(wallet) => Ok(Arc::new(FfiWallet::from_wallet(wallet, dir_lock))),
+            Err(e) => {
+                dir_lock.discard_if_unused();
+                Err(e.into())
+            }
+        }
     })
     .await
     .map_err(|e| FfiWalletError::Storage {
@@ -645,15 +690,24 @@ pub async fn wallet_from_mnemonic(
 }
 
 /// Open an existing persisted wallet and verify that its network matches `expected_network`.
+// Only one copy can be open at a time: this fails with `WalletInUse` if another stays open. (A
+// plain comment, because UniFFI hashes doc comments into the API checksum.)
 #[uniffi::export(async_runtime = "tokio")]
 pub async fn open_wallet(
     wallet_dir: String,
     expected_network: FfiNetwork,
     passphrase: Option<String>,
 ) -> FfiResult<Arc<FfiWallet>> {
+    // Locking first means the check for a wallet can't race a create in another copy.
+    let dir_lock = lock_wallet_dir(&wallet_dir, false).await?;
     tokio::task::spawn_blocking(move || {
-        let wallet = Wallet::open(wallet_dir, expected_network.into(), passphrase)?;
-        Ok(Arc::new(FfiWallet::from_wallet(wallet)))
+        match Wallet::open(wallet_dir, expected_network.into(), passphrase) {
+            Ok(wallet) => Ok(Arc::new(FfiWallet::from_wallet(wallet, dir_lock))),
+            Err(e) => {
+                dir_lock.discard_if_unused();
+                Err(e.into())
+            }
+        }
     })
     .await
     .map_err(|e| FfiWalletError::Storage {
@@ -672,7 +726,9 @@ pub async fn restore_wallet(
     federation_urls: Vec<String>,
     gap_limit: Option<u32>,
 ) -> FfiResult<FfiRestoredWallet> {
-    let (wallet, summaries) = Wallet::restore_from_mnemonic(
+    parse_mnemonic_24(&mnemonic_phrase)?; // Before locking creates the folder.
+    let dir_lock = lock_wallet_dir(&wallet_dir, true).await?;
+    let restored = Wallet::restore_from_mnemonic(
         wallet_dir,
         network.into(),
         &mnemonic_phrase,
@@ -680,12 +736,20 @@ pub async fn restore_wallet(
         &federation_urls,
         gap_limit,
     )
-    .await?;
-    let ffi_wallet = tokio::task::spawn_blocking(move || Arc::new(FfiWallet::from_wallet(wallet)))
-        .await
-        .map_err(|e| FfiWalletError::Storage {
-            detail: format!("wallet key derivation task panicked: {e}"),
-        })?;
+    .await;
+    let (wallet, summaries) = match restored {
+        Ok(restored) => restored,
+        Err(e) => {
+            dir_lock.discard_if_unused();
+            return Err(e.into());
+        }
+    };
+    let ffi_wallet =
+        tokio::task::spawn_blocking(move || Arc::new(FfiWallet::from_wallet(wallet, dir_lock)))
+            .await
+            .map_err(|e| FfiWalletError::Storage {
+                detail: format!("wallet key derivation task panicked: {e}"),
+            })?;
     Ok(FfiRestoredWallet {
         wallet: ffi_wallet,
         summaries: summaries.into_iter().map(Into::into).collect(),

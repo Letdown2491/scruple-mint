@@ -66,6 +66,10 @@ pub enum FfiWalletError {
 
     #[error("timeout: {detail}")]
     Timeout { detail: String },
+
+    // Last, so the error codes Kotlin already knows keep their values.
+    #[error("wallet is already open: {wallet_dir}")]
+    WalletInUse { wallet_dir: String },
 }
 
 impl From<WalletError> for FfiWalletError {
@@ -78,6 +82,7 @@ impl From<WalletError> for FfiWalletError {
                 detail: e.to_string(),
             },
             WalletError::Storage(detail) => Self::Storage { detail },
+            WalletError::WalletInUse(wallet_dir) => Self::WalletInUse { wallet_dir },
             WalletError::Crypto(detail) => Self::Crypto { detail },
             WalletError::NetworkMismatch { expected, actual } => {
                 Self::NetworkMismatch { expected, actual }

@@ -68,6 +68,10 @@ pub enum WalletError {
 
     #[error("timeout: {0}")]
     Timeout(String),
+
+    // Last, so the variants before it keep their positions.
+    #[error("wallet is already open: {0}")]
+    WalletInUse(String),
 }
 
 pub type WalletResult<T> = Result<T, WalletError>;

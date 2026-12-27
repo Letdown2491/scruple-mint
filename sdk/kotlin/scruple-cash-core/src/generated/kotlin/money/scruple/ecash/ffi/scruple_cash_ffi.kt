@@ -5039,6 +5039,14 @@ sealed class FfiWalletException: kotlin.Exception() {
             get() = "detail=${ `detail` }"
     }
     
+    class WalletInUse(
+        
+        val `walletDir`: kotlin.String
+        ) : FfiWalletException() {
+        override val message
+            get() = "walletDir=${ `walletDir` }"
+    }
+    
 
     companion object ErrorHandler : UniffiRustCallStatusErrorHandler<FfiWalletException> {
         override fun lift(error_buf: RustBuffer.ByValue): FfiWalletException = FfiConverterTypeFfiWalletError.lift(error_buf)
@@ -5111,6 +5119,9 @@ public object FfiConverterTypeFfiWalletError : FfiConverterRustBuffer<FfiWalletE
                 FfiConverterString.read(buf),
                 )
             17 -> FfiWalletException.Timeout(
+                FfiConverterString.read(buf),
+                )
+            18 -> FfiWalletException.WalletInUse(
                 FfiConverterString.read(buf),
                 )
             else -> throw RuntimeException("invalid error enum value, something is very wrong!!")
@@ -5211,6 +5222,11 @@ public object FfiConverterTypeFfiWalletError : FfiConverterRustBuffer<FfiWalletE
                 4UL
                 + FfiConverterString.allocationSize(value.`detail`)
             )
+            is FfiWalletException.WalletInUse -> (
+                // Add the size for the Int that specifies the variant plus the size needed for all fields
+                4UL
+                + FfiConverterString.allocationSize(value.`walletDir`)
+            )
         }
     }
 
@@ -5306,6 +5322,11 @@ public object FfiConverterTypeFfiWalletError : FfiConverterRustBuffer<FfiWalletE
             is FfiWalletException.Timeout -> {
                 buf.putInt(17)
                 FfiConverterString.write(value.`detail`, buf)
+                Unit
+            }
+            is FfiWalletException.WalletInUse -> {
+                buf.putInt(18)
+                FfiConverterString.write(value.`walletDir`, buf)
                 Unit
             }
         }.let { /* this makes the `when` an expression, which ensures it is exhaustive */ }

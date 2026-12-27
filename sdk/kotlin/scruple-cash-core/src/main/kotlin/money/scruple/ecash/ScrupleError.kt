@@ -96,6 +96,10 @@ sealed class ScrupleError(
     class StorageError(detail: String, cause: Throwable? = null) :
         ScrupleError("Storage error: $detail", cause)
 
+    /** The wallet is already open. Close the other [ScrupleWallet] first, or share it. */
+    class WalletInUse(val walletDir: String, cause: Throwable? = null) :
+        ScrupleError("Wallet is already open: $walletDir", cause)
+
     /** Winterfell FRI STARK proving/verification error. */
     class ZkError(detail: String, cause: Throwable? = null) :
         ScrupleError("ZK STARK error: $detail", cause)
@@ -146,6 +150,7 @@ internal fun FfiWalletException.toScrupleError(): ScrupleError = when (this) {
     is FfiWalletException.InvalidArgument -> ScrupleError.InvalidArgument(detail, this)
     is FfiWalletException.Htlc -> ScrupleError.HtlcError(detail, this)
     is FfiWalletException.Storage -> ScrupleError.StorageError(detail, this)
+    is FfiWalletException.WalletInUse -> ScrupleError.WalletInUse(walletDir, this)
     is FfiWalletException.Zk -> ScrupleError.ZkError(detail, this)
     is FfiWalletException.Core -> ScrupleError.ProtocolError(detail, this)
     is FfiWalletException.InvalidResponse -> ScrupleError.ProtocolError(detail, this)
