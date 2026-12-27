@@ -69,10 +69,52 @@ mod tests {
             .expect("open_wallet");
         assert_eq!(reopened.network(), FfiNetwork::Devnet);
 
-        // Offline HTLC digest helper
+        // Offline HTLC digest helpers (BLAKE3 0x02 and SHA-256 0x03)
         let preimage_hex = "11".repeat(32);
-        let digest = compute_htlc_digest_hex(preimage_hex).expect("htlc digest");
+        let digest = compute_htlc_digest_hex(preimage_hex.clone()).expect("htlc digest");
         assert_eq!(digest.len(), 64);
+
+        let sha_zeros = compute_htlc_sha256_digest_hex("00".repeat(32)).expect("sha256 digest");
+        assert_eq!(
+            sha_zeros,
+            "66687aadf862bd776c8fc18b8e9f8e20089714856ee233b3902a591d0d5f2925"
+        );
+        let sha_digest = compute_htlc_sha256_digest_hex(preimage_hex).expect("sha256 digest");
+        assert_eq!(sha_digest.len(), 64);
+        assert_ne!(sha_digest, digest);
+
+        // Offline token inspection for SHA-256 HTLC (tag 0x03) returns FfiTokenLockInfo::HtlcSha256
+        let lock = scruple_cash_core::HtlcSha256Lock {
+            htlc_digest: hex::decode(&sha_zeros).unwrap().try_into().unwrap(),
+            receiver_pk: [0x22u8; scruple_cash_core::PK_LEN],
+            locktime: 1_800_000_600,
+            refund_pk: [0x33u8; scruple_cash_core::PK_LEN],
+        };
+        let tok = scruple_cash_core::TokenV1 {
+            version: scruple_cash_core::TOKEN_VERSION_V1,
+            suite_id: scruple_cash_core::SUITE_PQ_STARK_BLAKE3,
+            fed_id: [0x44u8; 32],
+            gateway_url: "https://mint.example.com".into(),
+            memo: "ln-htlc".into(),
+            notes: vec![scruple_cash_core::CompactNote {
+                tree_id: 0,
+                leaf_index: 1,
+                amount: 25_000,
+                secret: [0x55u8; 32],
+                lock_desc: Some(scruple_cash_core::LockDescriptor::HtlcSha256(lock).to_bytes()),
+            }],
+        };
+        let inspected = inspect_token(tok.encode_string().unwrap()).expect("inspect 0x03 token");
+        assert_eq!(inspected.notes.len(), 1);
+        assert_eq!(
+            inspected.notes[0].lock,
+            FfiTokenLockInfo::HtlcSha256 {
+                htlc_digest_hex: sha_zeros,
+                receiver_pk_hex: "22".repeat(scruple_cash_core::PK_LEN),
+                locktime: 1_800_000_600,
+                refund_pk_hex: "33".repeat(scruple_cash_core::PK_LEN),
+            }
+        );
 
         // Offline token inspection rejects garbage
         assert!(inspect_token("not-a-token".into()).is_err());

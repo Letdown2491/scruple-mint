@@ -1,5 +1,6 @@
 use std::collections::BTreeSet;
 
+use sha2::{Digest, Sha256};
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
 use crate::error::{CoreError, CoreResult};
@@ -37,6 +38,7 @@ pub const DOMAIN_CONTEXT: &[u8] = b"scruple-ecash-context-v1";
 pub const DOMAIN_HINT: &[u8] = b"scruple-ecash-hint-v1";
 pub const DOMAIN_P2PK: &[u8] = b"scruple-ecash-p2pk-v1";
 pub const DOMAIN_HTLC: &[u8] = b"scruple-ecash-htlc-v1";
+pub const DOMAIN_HTLC_SHA256: &[u8] = b"scruple-ecash-htlc-sha256-v1";
 pub const DOMAIN_SPEND: &[u8] = b"scruple-ecash-spend-v1";
 pub const DOMAIN_TOKEN: &[u8] = b"scruple-ecash-token-v1";
 pub const DOMAIN_BIND: &[u8] = b"scruple-ecash-bind-v1";
@@ -68,6 +70,22 @@ pub fn blake3_domain(domain: &[u8], data: &[u8]) -> Hash32 {
     hasher.update(domain);
     hasher.update(data);
     *hasher.finalize().as_bytes()
+}
+
+/// Compute a Lightning/Bitcoin-compatible plain SHA-256 HTLC preimage digest over an exact
+/// 32-byte preimage:
+///
+/// `htlc_digest = SHA256(preimage_32)`
+///
+/// Un-tagged plain SHA-256 is required to interoperate natively with Lightning BOLT-11 payment
+/// hashes and Bitcoin Script `OP_SHA256`; the fixed 32-byte preimage length prevents SHA-256
+/// length-extension ambiguity, while the outer note commitment remains domain-separated via
+/// [`DOMAIN_HTLC_SHA256`].
+pub fn compute_htlc_sha256_digest(preimage: &Hash32) -> Hash32 {
+    let digest = Sha256::digest(preimage);
+    let mut out = [0u8; HASH_LEN];
+    out.copy_from_slice(&digest);
+    out
 }
 
 /// Derive a context-bound 32-byte note secret per SIP-0002 §3.7:

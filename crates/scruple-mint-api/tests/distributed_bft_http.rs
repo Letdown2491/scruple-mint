@@ -18,12 +18,15 @@ use common::{
     spawn_mock_router, test_claim_keypair, TestHttpClient,
 };
 use scruple_cash_core::{
-    compute_commitment, compute_mint_quote_attestation_digest_for, compute_note_id,
-    compute_nullifier, format_address_bech32m, parse_bech32m_for_network, CheckStateRequest,
-    CheckStateResponse, FederationInfo, FederationStatus, Hash32, MeltQuote, MeltRequest,
-    MeltResponse, MeltState, MerkleRootResponse, MintQuote, MintQuoteRequest, MintQuoteState,
-    Network, NullifierState, SwapResponse, ADDR_VERSION_MULTISIG_SQISIGN_L1,
-    ADDR_VERSION_SQISIGN_L1, BEARER_LOCK_HASH,
+    compute_commitment, compute_htlc_sha256_digest, compute_mint_quote_attestation_digest_for,
+    compute_note_id, compute_nullifier, compute_spend_digest, compute_swap_bind_digest,
+    format_address_bech32m, generate_keypair_from_seed, parse_bech32m_for_network, sign_message,
+    CheckStateRequest, CheckStateResponse, FederationInfo, FederationStatus, Hash32,
+    HtlcSha256Lock, HtlcWitness, LockAuthorization, LockDescriptor, LockWitness, MeltQuote,
+    MeltRequest, MeltResponse, MeltState, MerkleRootResponse, MintOutputSpec, MintQuote,
+    MintQuoteRequest, MintQuoteState, MintRequest, MintResponse, Network, NullifierState,
+    SwapRequest, SwapResponse, ADDR_VERSION_MULTISIG_SQISIGN_L1, ADDR_VERSION_SQISIGN_L1,
+    BEARER_LOCK_HASH, LOCK_TAG_HTLC, LOCK_TAG_HTLC_SHA256, LOCK_TAG_P2PK,
 };
 use scruple_mint_api::{
     assemble_federation_dir, build_peer_router, build_peer_router_with_rate_limit, build_router,
@@ -3409,5 +3412,289 @@ async fn pentest_r4_review_unauth_spoofed_guardian_id_cannot_dos_honest_peer() {
     );
 
     let _ = tx.send(true);
+    shutdown_cluster(&nodes);
+}
+
+#[tokio::test]
+async fn distributed_bft_sha256_htlc_rolling_upgrade_claim_and_refund() {
+    use scruple_mint_fed::SwapMeltStatement;
+
+    let (rx_pk, rx_sk) = generate_keypair_from_seed([0xA1; 32]);
+    let (rf_pk, rf_sk) = generate_keypair_from_seed([0xA2; 32]);
+    let preimage = [0x7Bu8; 32];
+    let payment_hash = compute_htlc_sha256_digest(&preimage);
+    let wall_now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let initial_ts = wall_now.saturating_sub(30);
+    let locktime = wall_now.saturating_sub(10);
+    let lock = HtlcSha256Lock {
+        htlc_digest: payment_hash,
+        receiver_pk: rx_pk,
+        locktime,
+        refund_pk: rf_pk,
+    };
+    let lock_hash = lock.lock_hash();
+
+    async fn mint_locked_note(
+        nodes: &[LiveGuardianNode],
+        rpc: &MockScrupleL1Rpc,
+        client: &TestHttpClient,
+        lock_hash: Hash32,
+        amount: u64,
+        secret: Hash32,
+    ) -> (Hash32, Hash32) {
+        let public_url = &nodes[0].public_url;
+        let fed_id = nodes[0].engine.federation_id();
+        let mq = client.create_mint_quote(public_url, amount).await;
+        fund_address_on_rpc(rpc, &mq.address, Network::Devnet, amount, 3);
+        assert_eq!(drive_deposits_as_leader(nodes).await.quotes_confirmed, 1);
+
+        let note_id = compute_note_id(&secret);
+        let mut req = MintRequest {
+            quote_id: mq.quote_id.clone(),
+            tree_id: 0,
+            outputs: vec![MintOutputSpec {
+                amount,
+                lock_hash,
+                note_id,
+                recovery_hint: None,
+            }],
+            claim_sig: None,
+        };
+        common::sign_test_mint_request(&fed_id, amount, &mut req, &test_claim_keypair().1);
+        let mint_resp: MintResponse = client
+            .post_json(&format!("{public_url}/v1/mint/xsl"), &req)
+            .await;
+        let cm = compute_commitment(&fed_id, 0, amount, &lock_hash, &note_id).unwrap();
+        let nf = compute_nullifier(&fed_id, 0, &cm, &secret);
+        (nf, mint_resp.new_root)
+    }
+
+    let build_sha256_swap =
+        |fed_id: Hash32,
+         req_id: &str,
+         anchor_root: Hash32,
+         nf: Hash32,
+         out_amount: u64,
+         out_secret: Hash32,
+         witness_builder: &dyn Fn(&Hash32) -> LockWitness| {
+            let cm_out = compute_commitment(
+                &fed_id,
+                0,
+                out_amount,
+                &BEARER_LOCK_HASH,
+                &compute_note_id(&out_secret),
+            )
+            .unwrap();
+            let bd = compute_swap_bind_digest(req_id, &[]);
+            let sd = compute_spend_digest(&fed_id, 0, 0, &[nf], &[cm_out], 0, 1, &bd).unwrap();
+            let stmt = SwapMeltStatement {
+                federation_id: fed_id,
+                in_tree_id: 0,
+                out_tree_id: 0,
+                anchor_root,
+                nullifiers: vec![nf],
+                out_commitments: vec![cm_out],
+                in_lock_hashes: vec![lock_hash],
+                melt_amount: 0,
+                fee: 1,
+                bind_digest: bd,
+            };
+            SwapRequest {
+                request_id: req_id.into(),
+                in_tree_id: 0,
+                out_tree_id: 0,
+                anchor_root,
+                nullifiers: vec![nf],
+                out_commitments: vec![cm_out],
+                in_lock_hashes: vec![lock_hash],
+                fee: 1,
+                bind_digest: bd,
+                stark_proof_b64: BASE64_STD.encode(TestDigestStarkVerifier::make_test_proof(&stmt)),
+                lock_witnesses: vec![LockAuthorization {
+                    input_index: 0,
+                    descriptor: LockDescriptor::HtlcSha256(lock.clone()),
+                    witness: witness_builder(&sd),
+                }],
+                recovery_hints: vec![],
+            }
+        };
+
+    // --- Part 1: Rolling-upgrade disabled cluster (`enable_sha256_htlc = false`) ---
+    let tmp_dis = tempfile::tempdir().unwrap();
+    let db_dis = make_db_paths(tmp_dis.path(), "sha256_dis", 4);
+    let rpc_dis = MockScrupleL1Rpc::new(Network::Devnet);
+    let (nodes_dis, _, _, _) =
+        spawn_four_server_cluster_with_opts(rpc_dis.clone(), &db_dis, initial_ts, true, |cfg| {
+            cfg.fees.swap_fee_grains = 1;
+            cfg.fees.min_melt_fee_reserve_grains = 5_000;
+            cfg.enable_sha256_htlc = false;
+        })
+        .await;
+    let client = TestHttpClient::new();
+    for node in &nodes_dis {
+        let info: FederationInfo = client
+            .get_json(&format!("{}/v1/info", node.public_url))
+            .await;
+        assert_eq!(info.supported_lock_tags, vec![LOCK_TAG_P2PK, LOCK_TAG_HTLC]);
+        assert!(!info.supports_lock_tag(LOCK_TAG_HTLC_SHA256));
+    }
+
+    let fed_id_dis = nodes_dis[0].engine.federation_id();
+    let (nf_dis, root_dis) =
+        mint_locked_note(&nodes_dis, &rpc_dis, &client, lock_hash, 50_000, [0xB1; 32]).await;
+    let seq_before = nodes_dis[0]
+        .engine
+        .bft_replica_state()
+        .unwrap()
+        .current_epoch_seq;
+    let swap_dis = build_sha256_swap(
+        fed_id_dis,
+        "bft_sha256_disabled",
+        root_dis,
+        nf_dis,
+        49_999,
+        [0xB2; 32],
+        &|sd| {
+            LockWitness::HtlcSha256(HtlcWitness::Claim {
+                preimage,
+                sig: sign_message(&rx_sk, sd).unwrap(),
+            })
+        },
+    );
+    let resp_dis = client
+        .post_raw(&format!("{}/v1/swap", nodes_dis[0].public_url), &swap_dis)
+        .await;
+    let status = resp_dis.status().as_u16();
+    let body = resp_dis.text().await.unwrap();
+    assert_eq!(status, 400, "disabled 0x03 swap must return 400: {body}");
+    assert!(body.contains("1004") && body.contains("0x03"), "{body}");
+    // Confirm zero BFT epochs were committed on rejection!
+    for node in &nodes_dis {
+        assert_eq!(
+            node.engine.bft_replica_state().unwrap().current_epoch_seq,
+            seq_before
+        );
+    }
+    shutdown_cluster(&nodes_dis);
+
+    // --- Part 2: Enabled 4-node distributed BFT cluster (`enable_sha256_htlc = true`) ---
+    let tmp_en = tempfile::tempdir().unwrap();
+    let db_en = make_db_paths(tmp_en.path(), "sha256_en", 4);
+    let rpc_en = MockScrupleL1Rpc::new(Network::Devnet);
+    let (nodes, _, _, _) =
+        spawn_four_server_cluster_with_opts(rpc_en.clone(), &db_en, initial_ts, true, |cfg| {
+            cfg.fees.swap_fee_grains = 1;
+            cfg.fees.min_melt_fee_reserve_grains = 5_000;
+            assert!(cfg.enable_sha256_htlc);
+        })
+        .await;
+    for node in &nodes {
+        let info: FederationInfo = client
+            .get_json(&format!("{}/v1/info", node.public_url))
+            .await;
+        assert_eq!(
+            info.supported_lock_tags,
+            vec![LOCK_TAG_P2PK, LOCK_TAG_HTLC, LOCK_TAG_HTLC_SHA256]
+        );
+        assert!(info.supports_lock_tag(LOCK_TAG_HTLC_SHA256));
+    }
+
+    let fed_id = nodes[0].engine.federation_id();
+    // 2a. Claim 0x03 note before locktime across 4-guardian BFT cluster.
+    let (nf_claim, root_claim) =
+        mint_locked_note(&nodes, &rpc_en, &client, lock_hash, 60_000, [0xC1; 32]).await;
+    let swap_claim = build_sha256_swap(
+        fed_id,
+        "bft_sha256_claim",
+        root_claim,
+        nf_claim,
+        59_999,
+        [0xC2; 32],
+        &|sd| {
+            LockWitness::HtlcSha256(HtlcWitness::Claim {
+                preimage,
+                sig: sign_message(&rx_sk, sd).unwrap(),
+            })
+        },
+    );
+    let claim_resp: SwapResponse = client
+        .post_json(&format!("{}/v1/swap", nodes[1].public_url), &swap_claim)
+        .await;
+    assert_eq!(claim_resp.leaf_indices.len(), 1);
+    assert!(claim_resp.guardian_sigs.len() >= 3);
+
+    // 2b. Refund 0x03 note: rejected before locktime, succeeds across all 4 guardians after AdvanceClock!
+    let (nf_refund, root_refund) =
+        mint_locked_note(&nodes, &rpc_en, &client, lock_hash, 45_000, [0xC3; 32]).await;
+    let swap_refund = build_sha256_swap(
+        fed_id,
+        "bft_sha256_refund",
+        root_refund,
+        nf_refund,
+        44_999,
+        [0xC4; 32],
+        &|sd| {
+            LockWitness::HtlcSha256(HtlcWitness::Refund {
+                sig: sign_message(&rf_sk, sd).unwrap(),
+            })
+        },
+    );
+    let early_resp = client
+        .post_raw(&format!("{}/v1/swap", nodes[2].public_url), &swap_refund)
+        .await;
+    let early_status = early_resp.status().as_u16();
+    assert_eq!(early_status, 400);
+
+    // Advance BFT consensus clock to wall_now >= locktime.
+    let leader_idx = current_leader_idx(&nodes).await;
+    let clock_tick = nodes[leader_idx]
+        .driver
+        .tick_distributed_l1_sync_leader(0)
+        .await;
+    assert!(
+        clock_tick.clock_advanced_to.unwrap_or(0) >= locktime,
+        "expected BFT clock to reach locktime {locktime}, got {clock_tick:?}"
+    );
+
+    // Late claim at/after locktime rejected!
+    let late_claim = build_sha256_swap(
+        fed_id,
+        "bft_sha256_late_claim",
+        root_refund,
+        nf_refund,
+        44_999,
+        [0xC5; 32],
+        &|sd| {
+            LockWitness::HtlcSha256(HtlcWitness::Claim {
+                preimage,
+                sig: sign_message(&rx_sk, sd).unwrap(),
+            })
+        },
+    );
+    let late_resp = client
+        .post_raw(&format!("{}/v1/swap", nodes[0].public_url), &late_claim)
+        .await;
+    let late_status = late_resp.status().as_u16();
+    assert_eq!(late_status, 400);
+
+    // Refund succeeds across all 4 guardians!
+    let refund_resp: SwapResponse = client
+        .post_json(&format!("{}/v1/swap", nodes[2].public_url), &swap_refund)
+        .await;
+    assert_eq!(refund_resp.leaf_indices.len(), 1);
+    assert!(refund_resp.guardian_sigs.len() >= 3);
+
+    // Verify all 4 nodes converged on identical active Merkle root.
+    let expected_root = refund_resp.new_root;
+    for node in &nodes {
+        assert_eq!(
+            node.engine.merkle_root(0).unwrap().anchor_root,
+            expected_root
+        );
+    }
+
     shutdown_cluster(&nodes);
 }

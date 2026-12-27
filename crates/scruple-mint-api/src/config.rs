@@ -49,6 +49,10 @@ pub struct InitFederationParams {
     pub force: bool,
 }
 
+fn default_enable_sha256_htlc() -> bool {
+    true
+}
+
 /// Public federation configuration persisted in `<data-dir>/federation.json`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FederationFileConfig {
@@ -82,6 +86,10 @@ pub struct FederationFileConfig {
     pub max_active_unpaid_mint_quotes: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_active_unpaid_melt_quotes: Option<usize>,
+    /// Operator rolling-upgrade safety flag for Lightning-compatible SHA-256 HTLC locks (`0x03`).
+    /// Defaults to `true` for older `federation.json` files that omit this field.
+    #[serde(default = "default_enable_sha256_htlc")]
+    pub enable_sha256_htlc: bool,
     /// Pre-derived air-gapped Cold Reserve SQIsign pubkey batches (`index -> hex(pk83)[]`).
     pub cold_pubkey_batches: BTreeMap<u32, Vec<String>>,
     /// When `true`, this server runs in v0.2 distributed single-key BFT mode using
@@ -273,6 +281,7 @@ impl FederationFileConfig {
             max_clock_step_secs: Some(fed_cfg.max_clock_step_secs),
             max_active_unpaid_mint_quotes: Some(fed_cfg.max_active_unpaid_mint_quotes),
             max_active_unpaid_melt_quotes: Some(fed_cfg.max_active_unpaid_melt_quotes),
+            enable_sha256_htlc: fed_cfg.enable_sha256_htlc,
             cold_pubkey_batches,
             distributed,
             peer_urls,
@@ -314,6 +323,7 @@ impl FederationFileConfig {
         if self.max_tree_age_epochs.is_some() {
             fed_cfg.max_tree_age_epochs = self.max_tree_age_epochs;
         }
+        fed_cfg.enable_sha256_htlc = self.enable_sha256_htlc;
         if let Some(ov) = policy_overrides {
             if let Some(cap) = ov.hot_pool_cap_grains {
                 fed_cfg.hot_signer_policy.hot_pool_cap_grains = cap;
@@ -323,6 +333,9 @@ impl FederationFileConfig {
             }
             if let Some(daily) = ov.hot_daily_rate_limit_grains {
                 fed_cfg.hot_signer_policy.hot_daily_rate_limit_grains = daily;
+            }
+            if let Some(enable) = ov.enable_sha256_htlc {
+                fed_cfg.enable_sha256_htlc = enable;
             }
         }
         (fed_cfg, self.distributed, self.peer_urls)
@@ -888,10 +901,61 @@ pub fn load_federation_engine<R: ScrupleL1Rpc>(
     load_federation_auto(data_dir, rpc, expected_network, policy_overrides).map(|l| l.engine)
 }
 
-/// Optional CLI overrides for Hot Pool signer limits when starting `scruple-mint serve`.
+/// Optional CLI overrides for policy limits and feature toggles when starting `scruple-mint serve`.
 #[derive(Debug, Clone, Default)]
 pub struct PolicyOverrides {
     pub hot_pool_cap_grains: Option<u64>,
     pub hot_hourly_rate_limit_grains: Option<u64>,
     pub hot_daily_rate_limit_grains: Option<u64>,
+    pub enable_sha256_htlc: Option<bool>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn federation_file_config_defaults_and_overrides_enable_sha256_htlc() {
+        let dir = tempfile::tempdir().unwrap();
+        let _ = init_federation_dir(
+            dir.path(),
+            InitFederationParams {
+                network: Network::Devnet,
+                mode: CustodyMode::SingleNodeDev,
+                threshold: 1,
+                guardians_total: 1,
+                base_url: "http://127.0.0.1:3338".into(),
+                hot_pool_cap_grains: 50_000_000_000,
+                hot_hourly_rate_limit_grains: 5_000_000_000,
+                hot_daily_rate_limit_grains: 25_000_000_000,
+                standard_confirmations: None,
+                max_total_deposits_grains: None,
+                cold_pool_size: 8,
+                force: false,
+            },
+        )
+        .unwrap();
+
+        let cfg_path = dir.path().join(FEDERATION_CONFIG_FILE);
+        let mut raw_val: serde_json::Value =
+            serde_json::from_slice(&fs::read(&cfg_path).unwrap()).unwrap();
+        assert_eq!(raw_val["enable_sha256_htlc"], serde_json::json!(true));
+
+        // Legacy federation.json omitting `enable_sha256_htlc` MUST default to `true`.
+        raw_val
+            .as_object_mut()
+            .unwrap()
+            .remove("enable_sha256_htlc");
+        let parsed: FederationFileConfig = serde_json::from_value(raw_val).unwrap();
+        assert!(parsed.enable_sha256_htlc);
+        let (fed_cfg_default, _, _) = parsed.clone().into_federation_config(None);
+        assert!(fed_cfg_default.enable_sha256_htlc);
+
+        // PolicyOverrides::enable_sha256_htlc = Some(false) disables it for rolling upgrades.
+        let (fed_cfg_disabled, _, _) = parsed.into_federation_config(Some(PolicyOverrides {
+            enable_sha256_htlc: Some(false),
+            ..PolicyOverrides::default()
+        }));
+        assert!(!fed_cfg_disabled.enable_sha256_htlc);
+    }
 }

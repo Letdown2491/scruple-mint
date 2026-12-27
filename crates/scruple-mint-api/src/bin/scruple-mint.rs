@@ -334,6 +334,14 @@ enum Commands {
         /// when `--peer-bind` is omitted (not recommended; prefer a private WireGuard `--peer-bind`).
         #[arg(long, default_value_t = false)]
         allow_public_peer_routes: bool,
+        /// Disable Lightning-compatible SHA-256 HTLC locks (tag 0x03) during rolling upgrades
+        /// (advertises only tags [1, 2] in /v1/info and rejects 0x03 spends before BFT commit).
+        #[arg(long, default_value_t = false, conflicts_with = "enable_sha256_htlc")]
+        disable_sha256_htlc: bool,
+        /// Explicitly enable Lightning-compatible SHA-256 HTLC locks (tag 0x03), overriding
+        /// `enable_sha256_htlc: false` in federation.json.
+        #[arg(long, default_value_t = false, conflicts_with = "disable_sha256_htlc")]
+        enable_sha256_htlc: bool,
         #[command(flatten)]
         retention: RetentionArgs,
     },
@@ -1166,6 +1174,8 @@ async fn run(cli: Cli) -> Result<(), String> {
             explorer_url,
             peer_bind,
             allow_public_peer_routes,
+            disable_sha256_htlc,
+            enable_sha256_htlc,
             retention,
         } => {
             if *auto_init && !cli.data_dir.join(FEDERATION_CONFIG_FILE).exists() {
@@ -1181,11 +1191,19 @@ async fn run(cli: Cli) -> Result<(), String> {
             }
 
             let rpc = HttpScrupleL1Rpc::with_cookie_source(rpc_url.clone(), rpc_cookie);
-            // H6: Pass `Option<u64>` directly so `serve` NEVER overwrites custom limits saved in `federation.json`!
+            let enable_sha256_htlc_override = if *disable_sha256_htlc {
+                Some(false)
+            } else if *enable_sha256_htlc {
+                Some(true)
+            } else {
+                None
+            };
+            // H6: Pass `Option<...>` directly so `serve` NEVER overwrites custom limits/flags saved in `federation.json`!
             let overrides = PolicyOverrides {
                 hot_pool_cap_grains: cli.hot_cap,
                 hot_hourly_rate_limit_grains: cli.hourly_limit,
                 hot_daily_rate_limit_grains: cli.daily_limit,
+                enable_sha256_htlc: enable_sha256_htlc_override,
             };
             let loaded = load_federation_auto(&cli.data_dir, rpc, Some(network), Some(overrides))
                 .map_err(|e| e.to_string())?;

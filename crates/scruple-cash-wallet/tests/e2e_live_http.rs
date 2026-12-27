@@ -3,20 +3,21 @@ mod common;
 use std::net::SocketAddr;
 
 use scruple_cash_core::{
-    format_address_bech32m, CustodyConfig, CustodyMode, FederationInfo, FederationStatus,
-    FeePolicy, GuardianDescriptor, L1Policy, MeltSpeed, MeltState, MintLimits, MintQuoteState,
-    MintResponse, MonotonicCounterTracker, Network, SwapResponse, TokenV1, TreesInfo,
-    ADDR_VERSION_SQISIGN_L1, DUST_FLOOR, MAX_STARK_PROOF_BYTES, SUITE_PQ_STARK_BLAKE3,
+    compute_htlc_sha256_digest, format_address_bech32m, CustodyConfig, CustodyMode, FederationInfo,
+    FederationStatus, FeePolicy, GuardianDescriptor, HtlcSha256Lock, L1Policy, LockDescriptor,
+    MeltSpeed, MeltState, MintLimits, MintQuoteState, MintResponse, MonotonicCounterTracker,
+    Network, SwapResponse, TokenV1, TreesInfo, ADDR_VERSION_SQISIGN_L1, DUST_FLOOR, LOCK_TAG_HTLC,
+    LOCK_TAG_HTLC_SHA256, LOCK_TAG_P2PK, MAX_STARK_PROOF_BYTES, SUITE_PQ_STARK_BLAKE3,
 };
 use scruple_cash_wallet::{
     cross_fed_htlc_swap, epoch_attestation_digest, verify_htlc_locktime_margin,
     verify_merkle_root_response, verify_mint_response, verify_quorum_epoch_attestation,
-    verify_swap_response, PendingMintQuoteRecord, Wallet, WalletError,
+    verify_swap_response, PendingMintQuoteRecord, SentTokenState, Wallet, WalletError,
     MIN_HTLC_LOCKTIME_MARGIN_SECS,
 };
 use scruple_mint_fed::{GuardianBftKeypair, ScrupleL1Rpc};
 
-use common::{confirm_deposit, fund_wallet, spawn_live_federation};
+use common::{confirm_deposit, fund_wallet, spawn_live_federation, spawn_live_federation_with_cfg};
 
 #[tokio::test]
 async fn full_e2e_live_http_real_stark_mint_send_receive_melt_confirm_restore() {
@@ -330,6 +331,7 @@ async fn wallet_refuses_to_join_or_trust_unsafe_bft_quorum_federations() {
             epoch_id: 0,
             epoch_timestamp: 1_800_000_000,
             bft_epoch_seq: None,
+            supported_lock_tags: vec![],
         };
 
         // 1. Direct attestation verifier MUST refuse unsafe quorum even with `threshold` genuine ML-DSA-65 sigs!
@@ -569,4 +571,156 @@ async fn adversarial_wal_issued_mint_path_b_refund_restore_and_checked_leaves() 
         169_999,
         "BIP-39 restore MUST recover full change (114_999) + Path-B refund (55_000) via refund_recovery_hint!"
     );
+}
+
+#[tokio::test]
+async fn live_http_sha256_htlc_capability_gate_claim_and_refund() {
+    let preimage: [u8; 32] =
+        hex::decode("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f")
+            .unwrap()
+            .try_into()
+            .unwrap();
+    let payment_hash = compute_htlc_sha256_digest(&preimage);
+
+    // 1. Federation with `enable_sha256_htlc = false` advertises [1, 2] only;
+    //    wallet MUST refuse both `htlc_create_sha256_note` and direct `send_with_lock(HtlcSha256)`
+    //    without spending funds or leaving pending sends behind!
+    let fed_disabled = spawn_live_federation_with_cfg(Network::Devnet, 91, |cfg| {
+        cfg.enable_sha256_htlc = false;
+    })
+    .await;
+    let disabled_id = fed_disabled.fed_id;
+
+    let alice_dir = tempfile::tempdir().unwrap();
+    let bob_dir = tempfile::tempdir().unwrap();
+    let (mut alice, _) = Wallet::init(alice_dir.path(), Network::Devnet, None, None).unwrap();
+    let (mut bob, _) = Wallet::init(bob_dir.path(), Network::Devnet, None, None).unwrap();
+    let bob_pk = bob.sqisign_pubkey();
+
+    let info_dis = alice
+        .join_federation(std::slice::from_ref(&fed_disabled.base_url), None)
+        .await
+        .unwrap();
+    assert_eq!(
+        info_dis.supported_lock_tags,
+        vec![LOCK_TAG_P2PK, LOCK_TAG_HTLC]
+    );
+    assert!(!info_dis.supports_lock_tag(LOCK_TAG_HTLC_SHA256));
+    fund_wallet(&fed_disabled, &mut alice, 100_000).await;
+
+    let err_disabled = alice
+        .htlc_create_sha256_note(
+            &disabled_id,
+            50_000,
+            payment_hash,
+            bob_pk,
+            600,
+            "ln-refused",
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err_disabled, WalletError::Htlc(ref m) if m.contains("0x03")),
+        "expected Htlc capability-gate error, got {err_disabled:?}"
+    );
+    let direct_lock = LockDescriptor::HtlcSha256(HtlcSha256Lock {
+        htlc_digest: payment_hash,
+        receiver_pk: bob_pk,
+        locktime: info_dis.epoch_timestamp + 600,
+        refund_pk: alice.sqisign_pubkey(),
+    });
+    let err_direct = alice
+        .send_with_lock(&disabled_id, 50_000, "direct-0x03", Some(direct_lock))
+        .await
+        .unwrap_err();
+    assert!(matches!(err_direct, WalletError::Htlc(_)));
+    assert_eq!(alice.balance_for_federation(&disabled_id), 100_000);
+    assert!(alice.data().pending_sends.is_empty());
+
+    // 2. Default federation (`enable_sha256_htlc = true`) advertises [1, 2, 3].
+    let fed = spawn_live_federation(Network::Devnet, 92).await;
+    let fed_id = fed.fed_id;
+    let info_en = alice
+        .join_federation(std::slice::from_ref(&fed.base_url), None)
+        .await
+        .unwrap();
+    assert_eq!(
+        info_en.supported_lock_tags,
+        vec![LOCK_TAG_P2PK, LOCK_TAG_HTLC, LOCK_TAG_HTLC_SHA256]
+    );
+    assert!(info_en.supports_lock_tag(LOCK_TAG_HTLC_SHA256));
+    bob.join_federation(std::slice::from_ref(&fed.base_url), None)
+        .await
+        .unwrap();
+    fund_wallet(&fed, &mut alice, 200_000).await;
+
+    // 3. Full 0x03 lock -> guard checks -> claim with SHA-256 preimage!
+    let (send_claim, lock_claim) = alice
+        .htlc_create_sha256_note(&fed_id, 60_000, payment_hash, bob_pk, 600, "ln-claim")
+        .await
+        .unwrap();
+    assert_eq!(lock_claim.htlc_digest, payment_hash);
+    assert_eq!(lock_claim.receiver_pk, bob_pk);
+    assert_eq!(lock_claim.refund_pk, alice.sqisign_pubkey());
+    let decoded = TokenV1::decode_string(&send_claim.token).unwrap();
+    let raw_desc = decoded.notes[0].lock_desc.as_deref().unwrap();
+    assert_eq!(raw_desc.len(), 207);
+    assert_eq!(raw_desc[0], LOCK_TAG_HTLC_SHA256);
+    assert_eq!(
+        LockDescriptor::from_bytes(raw_desc).unwrap(),
+        LockDescriptor::HtlcSha256(lock_claim)
+    );
+
+    // Plain receive() and wrong preimage MUST be rejected.
+    assert!(matches!(
+        bob.receive(&send_claim.token).await,
+        Err(WalletError::Htlc(_))
+    ));
+    assert!(matches!(
+        bob.htlc_claim(&send_claim.token, [0x00u8; 32]).await,
+        Err(WalletError::Htlc(_))
+    ));
+
+    // Valid SHA-256 preimage claim succeeds!
+    let (bob_note, _) = bob.htlc_claim(&send_claim.token, preimage).await.unwrap();
+    assert_eq!(bob_note.amount, 59_999);
+    assert_eq!(bob.balance_for_federation(&fed_id), 59_999);
+
+    // 4. Full 0x03 lock -> outbox guard -> refund after consensus clock passes locktime!
+    let (send_refund, lock_refund) = alice
+        .htlc_create_sha256_note(&fed_id, 40_000, payment_hash, bob_pk, 60, "ln-refund")
+        .await
+        .unwrap();
+    let outbox_rec = alice
+        .sent_tokens(Some(&fed_id))
+        .into_iter()
+        .find(|s| s.token == send_refund.token)
+        .expect("0x03 sent token tracked in outbox")
+        .clone();
+    assert!(outbox_rec.has_lock_descriptor);
+    assert_eq!(outbox_rec.state, SentTokenState::Unclaimed);
+
+    // Bearer reclaim_sent_token MUST refuse locked 0x03 token, and early refund MUST fail.
+    assert!(alice.reclaim_sent_token(&outbox_rec.id).await.is_err());
+    assert!(matches!(
+        alice.htlc_refund(&send_refund.token).await,
+        Err(WalletError::Htlc(_))
+    ));
+
+    // Advance consensus timestamp past locktime -> Bob cannot claim, Alice refunds cleanly!
+    fed.engine
+        .set_consensus_timestamp_for_test(lock_refund.locktime + 5)
+        .unwrap();
+    assert!(matches!(
+        bob.htlc_claim(&send_refund.token, preimage).await,
+        Err(WalletError::Htlc(_))
+    ));
+    let (refunded_note, _) = alice.htlc_refund(&send_refund.token).await.unwrap();
+    assert_eq!(refunded_note.amount, 39_999);
+    let updated_outbox = alice
+        .sent_tokens(Some(&fed_id))
+        .into_iter()
+        .find(|s| s.id == outbox_rec.id)
+        .unwrap();
+    assert_eq!(updated_outbox.state, SentTokenState::ReclaimedBySelf);
 }

@@ -24,18 +24,19 @@ pub use address::{
 pub use codec::{Decoder, Encoder};
 pub use crypto::{
     blake3_domain, blake3_hash, compute_commitment, compute_context_secret, compute_federation_id,
-    compute_hints_hash, compute_hints_hash_with_refund, compute_melt_bind_digest,
-    compute_melt_bind_digest_with_refund, compute_mint_claim_digest,
+    compute_hints_hash, compute_hints_hash_with_refund, compute_htlc_sha256_digest,
+    compute_melt_bind_digest, compute_melt_bind_digest_with_refund, compute_mint_claim_digest,
     compute_mint_quote_attestation_digest, compute_mint_quote_attestation_digest_for,
     compute_note_id, compute_nullifier, compute_spend_digest, compute_swap_bind_digest,
     epoch_attestation_digest, merkle_leaf_hash, merkle_node_hash,
     validate_and_compute_mint_commitments, validate_guardian_descriptors,
     verify_mint_claim_signature, Hash32, HintTag, Note, BEARER_LOCK_HASH, BIND_CONTEXT_MELT,
     BIND_CONTEXT_SWAP, DOMAIN_BIND, DOMAIN_COMMITMENT, DOMAIN_CONTEXT, DOMAIN_EPOCH_ATTEST,
-    DOMAIN_FEDERATION, DOMAIN_HINT, DOMAIN_HTLC, DOMAIN_MERKLE_LEAF, DOMAIN_MERKLE_NODE,
-    DOMAIN_MINT_CLAIM, DOMAIN_MINT_CLAIM_HD, DOMAIN_MINT_QUOTE, DOMAIN_MINT_QUOTE_V2,
-    DOMAIN_NOTE_ID, DOMAIN_NULLIFIER, DOMAIN_P2PK, DOMAIN_SECRET, DOMAIN_SEND_SECRET, DOMAIN_SPEND,
-    DOMAIN_TOKEN, HASH_LEN, MLDSA65_BFT_CONTEXT, REFUND_HINT_SENTINEL,
+    DOMAIN_FEDERATION, DOMAIN_HINT, DOMAIN_HTLC, DOMAIN_HTLC_SHA256, DOMAIN_MERKLE_LEAF,
+    DOMAIN_MERKLE_NODE, DOMAIN_MINT_CLAIM, DOMAIN_MINT_CLAIM_HD, DOMAIN_MINT_QUOTE,
+    DOMAIN_MINT_QUOTE_V2, DOMAIN_NOTE_ID, DOMAIN_NULLIFIER, DOMAIN_P2PK, DOMAIN_SECRET,
+    DOMAIN_SEND_SECRET, DOMAIN_SPEND, DOMAIN_TOKEN, HASH_LEN, MLDSA65_BFT_CONTEXT,
+    REFUND_HINT_SENTINEL,
 };
 pub use error::{CoreError, CoreResult};
 pub use hd::{
@@ -46,8 +47,9 @@ pub use hd::{
     HINT_CIPHERTEXT_LEN, HINT_LEGACY_CIPHERTEXT_LEN, HINT_NONCE_LEN, HINT_PLAINTEXT_LEN,
 };
 pub use locks::{
-    compute_htlc_digest, verify_lock_spend, HtlcLock, HtlcWitness, LockAuthorization,
-    LockDescriptor, LockWitness, P2pkLock, P2pkWitness, LOCK_TAG_HTLC, LOCK_TAG_P2PK,
+    compute_htlc_digest, verify_lock_spend, HtlcLock, HtlcSha256Lock, HtlcWitness,
+    LockAuthorization, LockDescriptor, LockWitness, P2pkLock, P2pkWitness, LOCK_TAG_HTLC,
+    LOCK_TAG_HTLC_SHA256, LOCK_TAG_P2PK,
 };
 pub use merkle::{
     empty_roots, verify_merkle_path, IncrementalMerkleTree, MerklePath, EMPTY_LEAF_HASH,

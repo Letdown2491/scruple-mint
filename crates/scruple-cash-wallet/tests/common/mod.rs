@@ -259,6 +259,17 @@ pub fn build_engine_3of4<V: StarkVerifier>(
     urls: &[String],
     hot_seed_utxos: &[u64],
 ) -> EngineFixture<V> {
+    build_engine_3of4_with_cfg(network, seed_salt, verifier, urls, hot_seed_utxos, |_| {})
+}
+
+pub fn build_engine_3of4_with_cfg<V: StarkVerifier>(
+    network: Network,
+    seed_salt: u8,
+    verifier: V,
+    urls: &[String],
+    hot_seed_utxos: &[u64],
+    customize_cfg: impl FnOnce(&mut FederationConfig),
+) -> EngineFixture<V> {
     let mut cold_seeds = Vec::with_capacity(4);
     let mut hot_seeds = Vec::with_capacity(4);
     let mut descriptors = Vec::with_capacity(4);
@@ -298,6 +309,7 @@ pub fn build_engine_3of4<V: StarkVerifier>(
     let mut cfg = FederationConfig::default_for_network(network, 3, descriptors, 1_800_000_000);
     cfg.fees.swap_fee_grains = 1;
     cfg.fees.min_melt_fee_reserve_grains = 5_000;
+    customize_cfg(&mut cfg);
 
     let rpc = MockScrupleL1Rpc::new(network);
     for &amt in hot_seed_utxos {
@@ -432,16 +444,25 @@ fn spawn_api_server<V: StarkVerifier + Default + 'static>(
 }
 
 pub async fn spawn_live_federation(network: Network, seed_salt: u8) -> LiveFederation {
+    spawn_live_federation_with_cfg(network, seed_salt, |_| {}).await
+}
+
+pub async fn spawn_live_federation_with_cfg(
+    network: Network,
+    seed_salt: u8,
+    customize_cfg: impl FnOnce(&mut FederationConfig),
+) -> LiveFederation {
     let listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
         .await
         .unwrap();
     let base_url = format!("http://{}", listener.local_addr().unwrap());
-    let fix = build_engine_3of4(
+    let fix = build_engine_3of4_with_cfg(
         network,
         seed_salt,
         ScrupleCashZkVerifier,
         std::slice::from_ref(&base_url),
         &[5_000_000],
+        customize_cfg,
     );
     let shutdown_tx = spawn_api_server(listener, Arc::clone(&fix.engine));
     LiveFederation {

@@ -1,7 +1,9 @@
 use serde::{Deserialize, Serialize};
 
 use crate::codec::{Decoder, Encoder};
-use crate::crypto::{blake3_domain, Hash32, DOMAIN_HTLC, DOMAIN_P2PK};
+use crate::crypto::{
+    blake3_domain, compute_htlc_sha256_digest, Hash32, DOMAIN_HTLC, DOMAIN_HTLC_SHA256, DOMAIN_P2PK,
+};
 use crate::error::{CoreError, CoreResult};
 use crate::serde_hex::{hex176, hex32, hex83};
 use crate::sqisign::{check_signature_hints_fast, verify_signature, PK_LEN, SIG_LEN};
@@ -10,6 +12,8 @@ use crate::sqisign::{check_signature_hints_fast, verify_signature, PK_LEN, SIG_L
 pub const LOCK_TAG_P2PK: u8 = 0x01;
 /// Wire tag for `LockDescriptor::Htlc`.
 pub const LOCK_TAG_HTLC: u8 = 0x02;
+/// Wire tag for `LockDescriptor::HtlcSha256` (Lightning-compatible SHA-256 HTLC).
+pub const LOCK_TAG_HTLC_SHA256: u8 = 0x03;
 
 /// Post-Quantum P2PK lock using native SQIsign Round-3 Level 1 keys.
 ///
@@ -197,7 +201,7 @@ impl HtlcLock {
     }
 }
 
-/// Authorization witness for spending an `HtlcLock`.
+/// Authorization witness for spending an `HtlcLock` or `HtlcSha256Lock`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "path", rename_all = "snake_case")]
 pub enum HtlcWitness {
@@ -213,19 +217,113 @@ pub enum HtlcWitness {
     },
 }
 
+/// Lightning-compatible SHA-256 HTLC lock with native SQIsign Round-3 Level 1 keys (tag `0x03`).
+///
+/// ```text
+/// htlc_digest = SHA256(preimage_32)
+/// lock_hash   = BLAKE3("scruple-ecash-htlc-sha256-v1" || htlc_digest || receiver_pk_83 || u64_le(locktime) || refund_pk_83)
+/// ```
+///
+/// Evaluated strictly against BFT consensus `epoch_timestamp`:
+/// - **Claim path (`locktime == 0 || epoch_timestamp < locktime`):** requires exact 32-byte
+///   `preimage` satisfying `SHA256(preimage) == htlc_digest` and a valid SQIsign signature
+///   from `receiver_pk` over `spend_digest`.
+/// - **Refund path (`locktime > 0 && epoch_timestamp >= locktime`):** requires a valid SQIsign
+///   signature from `refund_pk` over `spend_digest`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HtlcSha256Lock {
+    #[serde(with = "hex32")]
+    pub htlc_digest: Hash32,
+    #[serde(with = "hex83")]
+    pub receiver_pk: [u8; PK_LEN],
+    pub locktime: u64,
+    #[serde(with = "hex83")]
+    pub refund_pk: [u8; PK_LEN],
+}
+
+impl HtlcSha256Lock {
+    pub fn lock_hash(&self) -> Hash32 {
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(DOMAIN_HTLC_SHA256);
+        hasher.update(&self.htlc_digest);
+        hasher.update(&self.receiver_pk);
+        hasher.update(&self.locktime.to_le_bytes());
+        hasher.update(&self.refund_pk);
+        *hasher.finalize().as_bytes()
+    }
+
+    pub fn verify_spend(
+        &self,
+        spend_digest: &Hash32,
+        witness: &HtlcWitness,
+        epoch_timestamp: u64,
+    ) -> CoreResult<()> {
+        match witness {
+            HtlcWitness::Claim { preimage, sig } => {
+                if self.locktime > 0 && epoch_timestamp >= self.locktime {
+                    return Err(CoreError::LocktimeExpired {
+                        epoch_timestamp,
+                        locktime: self.locktime,
+                    });
+                }
+                if compute_htlc_sha256_digest(preimage) != self.htlc_digest {
+                    return Err(CoreError::HtlcPreimageMismatch);
+                }
+                verify_sqisign_sig(&self.receiver_pk, spend_digest, sig)
+            }
+            HtlcWitness::Refund { sig } => {
+                ensure_refund_locktime_reached(self.locktime, epoch_timestamp)?;
+                verify_sqisign_sig(&self.refund_pk, spend_digest, sig)
+            }
+        }
+    }
+
+    pub fn encode(&self, enc: &mut Encoder) {
+        enc.write_u8(LOCK_TAG_HTLC_SHA256);
+        enc.write_bytes(&self.htlc_digest);
+        enc.write_bytes(&self.receiver_pk);
+        enc.write_u64_le(self.locktime);
+        enc.write_bytes(&self.refund_pk);
+    }
+
+    pub fn decode_body(dec: &mut Decoder<'_>) -> CoreResult<Self> {
+        let htlc_digest = dec.read_array::<32>()?;
+        let receiver_pk = dec.read_array::<PK_LEN>()?;
+        let locktime = dec.read_u64_le()?;
+        let refund_pk = dec.read_array::<PK_LEN>()?;
+        Ok(Self {
+            htlc_digest,
+            receiver_pk,
+            locktime,
+            refund_pk,
+        })
+    }
+}
+
 /// Canonical serializable lock descriptor carried inside `scashA` tokens and spend authorizations.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum LockDescriptor {
     P2pk(P2pkLock),
     Htlc(HtlcLock),
+    HtlcSha256(HtlcSha256Lock),
 }
 
 impl LockDescriptor {
+    /// Wire tag byte identifying this lock descriptor variant.
+    pub fn tag(&self) -> u8 {
+        match self {
+            Self::P2pk(_) => LOCK_TAG_P2PK,
+            Self::Htlc(_) => LOCK_TAG_HTLC,
+            Self::HtlcSha256(_) => LOCK_TAG_HTLC_SHA256,
+        }
+    }
+
     pub fn lock_hash(&self) -> Hash32 {
         match self {
             Self::P2pk(p) => p.lock_hash(),
             Self::Htlc(h) => h.lock_hash(),
+            Self::HtlcSha256(h) => h.lock_hash(),
         }
     }
 
@@ -234,6 +332,7 @@ impl LockDescriptor {
         match self {
             Self::P2pk(p) => p.encode(&mut enc),
             Self::Htlc(h) => h.encode(&mut enc),
+            Self::HtlcSha256(h) => h.encode(&mut enc),
         }
         enc.into_bytes()
     }
@@ -244,6 +343,7 @@ impl LockDescriptor {
         let desc = match tag {
             LOCK_TAG_P2PK => Self::P2pk(P2pkLock::decode_body(&mut dec)?),
             LOCK_TAG_HTLC => Self::Htlc(HtlcLock::decode_body(&mut dec)?),
+            LOCK_TAG_HTLC_SHA256 => Self::HtlcSha256(HtlcSha256Lock::decode_body(&mut dec)?),
             other => {
                 return Err(CoreError::InvalidLockDescriptor(format!(
                     "unsupported lock descriptor tag 0x{other:02x}"
@@ -261,6 +361,7 @@ impl LockDescriptor {
 pub enum LockWitness {
     P2pk(P2pkWitness),
     Htlc(HtlcWitness),
+    HtlcSha256(HtlcWitness),
 }
 
 /// Complete external authorization entry attached to a `/v1/swap` or `/v1/melt/xsl` request
@@ -307,6 +408,9 @@ pub fn verify_lock_spend(
             lock.verify_spend(spend_digest, w, epoch_timestamp)
         }
         (LockDescriptor::Htlc(lock), LockWitness::Htlc(w)) => {
+            lock.verify_spend(spend_digest, w, epoch_timestamp)
+        }
+        (LockDescriptor::HtlcSha256(lock), LockWitness::HtlcSha256(w)) => {
             lock.verify_spend(spend_digest, w, epoch_timestamp)
         }
         _ => Err(CoreError::InvalidLockDescriptor(
@@ -470,5 +574,281 @@ mod tests {
             1_800_000_600,
         )
         .expect("valid HTLC refund");
+    }
+
+    #[test]
+    fn htlc_sha256_known_test_vectors_and_wire_json_roundtrip() {
+        // Standard SHA-256([0x00; 32]) test vector.
+        let zeros = [0u8; 32];
+        assert_eq!(
+            hex::encode(compute_htlc_sha256_digest(&zeros)),
+            "66687aadf862bd776c8fc18b8e9f8e20089714856ee233b3902a591d0d5f2925"
+        );
+        // Standard sequential 32-byte BOLT-style preimage 0x00..=0x1f.
+        let seq_preimage: Hash32 = core::array::from_fn(|i| i as u8);
+        let expected_seq_digest =
+            "630dcd2966c4336691125448bbb25b4ff412a49c732db2c8abc1b8581bd710dd";
+        let sha_digest = compute_htlc_sha256_digest(&seq_preimage);
+        assert_eq!(hex::encode(sha_digest), expected_seq_digest);
+        // Plain SHA-256 digest MUST differ from domain-tagged BLAKE3 HTLC digest.
+        assert_ne!(sha_digest, compute_htlc_digest(&seq_preimage));
+
+        let (rx_pk, _) = generate_keypair_from_seed([0x11u8; 32]);
+        let (rf_pk, _) = generate_keypair_from_seed([0x12u8; 32]);
+        let locktime = 1_800_001_234u64;
+        let lock = HtlcSha256Lock {
+            htlc_digest: sha_digest,
+            receiver_pk: rx_pk,
+            locktime,
+            refund_pk: rf_pk,
+        };
+
+        // Verify exact lock_hash preimage order & endianness against SIP-0002.
+        let mut manual = blake3::Hasher::new();
+        manual.update(b"scruple-ecash-htlc-sha256-v1");
+        manual.update(&sha_digest);
+        manual.update(&rx_pk);
+        manual.update(&locktime.to_le_bytes());
+        manual.update(&rf_pk);
+        assert_eq!(lock.lock_hash(), *manual.finalize().as_bytes());
+
+        // Verify exact 207-byte binary wire layout: 0x03 || digest(32) || rx_pk(83) || locktime_le(8) || rf_pk(83).
+        let desc = LockDescriptor::HtlcSha256(lock.clone());
+        assert_eq!(desc.tag(), LOCK_TAG_HTLC_SHA256);
+        let encoded = desc.to_bytes();
+        assert_eq!(encoded.len(), 207);
+        assert_eq!(encoded[0], 0x03);
+        assert_eq!(&encoded[1..33], &sha_digest);
+        assert_eq!(&encoded[33..116], &rx_pk);
+        assert_eq!(&encoded[116..124], &locktime.to_le_bytes());
+        assert_eq!(&encoded[124..207], &rf_pk);
+        assert_eq!(LockDescriptor::from_bytes(&encoded).unwrap(), desc);
+
+        // Trailing bytes rejected.
+        let mut with_trailing = encoded.clone();
+        with_trailing.push(0x00);
+        assert!(LockDescriptor::from_bytes(&with_trailing).is_err());
+
+        // JSON tag "htlc_sha256" round-trip for both LockDescriptor and LockWitness.
+        let desc_json = serde_json::to_string(&desc).unwrap();
+        assert!(
+            desc_json.contains("\"type\":\"htlc_sha256\""),
+            "unexpected JSON: {desc_json}"
+        );
+        assert_eq!(
+            serde_json::from_str::<LockDescriptor>(&desc_json).unwrap(),
+            desc
+        );
+
+        let claim_witness = LockWitness::HtlcSha256(HtlcWitness::Claim {
+            preimage: seq_preimage,
+            sig: [0x5Au8; SIG_LEN],
+        });
+        let cw_json = serde_json::to_string(&claim_witness).unwrap();
+        assert!(cw_json.contains("\"type\":\"htlc_sha256\""));
+        assert!(cw_json.contains("\"path\":\"claim\""));
+        assert_eq!(
+            serde_json::from_str::<LockWitness>(&cw_json).unwrap(),
+            claim_witness
+        );
+
+        let refund_witness = LockWitness::HtlcSha256(HtlcWitness::Refund {
+            sig: [0xA5u8; SIG_LEN],
+        });
+        let rw_json = serde_json::to_string(&refund_witness).unwrap();
+        assert!(rw_json.contains("\"type\":\"htlc_sha256\""));
+        assert!(rw_json.contains("\"path\":\"refund\""));
+        assert_eq!(
+            serde_json::from_str::<LockWitness>(&rw_json).unwrap(),
+            refund_witness
+        );
+
+        // TokenV1 round-trip carrying tag 0x03 lock_desc inside CompactNote.
+        let tok = crate::token::TokenV1 {
+            version: crate::token::TOKEN_VERSION_V1,
+            suite_id: crate::params::SUITE_PQ_STARK_BLAKE3,
+            fed_id: [0x44u8; 32],
+            gateway_url: "https://mint.example.com".into(),
+            memo: "ln-atomic".into(),
+            notes: vec![crate::token::CompactNote {
+                tree_id: 0,
+                leaf_index: 7,
+                amount: 50_000,
+                secret: [0x77u8; 32],
+                lock_desc: Some(encoded),
+            }],
+        };
+        let encoded_tok = tok.encode_string().unwrap();
+        let decoded_tok = crate::token::TokenV1::decode_string(&encoded_tok).unwrap();
+        assert_eq!(decoded_tok, tok);
+        assert_eq!(
+            LockDescriptor::from_bytes(decoded_tok.notes[0].lock_desc.as_deref().unwrap()).unwrap(),
+            desc
+        );
+    }
+
+    #[test]
+    fn htlc_sha256_claim_refund_and_cross_domain_rejection() {
+        let (rx_pk, rx_sk) = generate_keypair_from_seed([0x23u8; 32]);
+        let (rf_pk, rf_sk) = generate_keypair_from_seed([0x24u8; 32]);
+        let preimage: Hash32 =
+            hex::decode("000102030405060708090a0b0c0d0e0f000102030405060708090a0b0c0d0e0f")
+                .unwrap()
+                .try_into()
+                .unwrap();
+        let payment_hash = compute_htlc_sha256_digest(&preimage);
+        assert_eq!(
+            hex::encode(payment_hash),
+            "80a3e0f93d067cc3a7b99b0692dec4aa6077e8a3bc2ea173c602974e09d68474"
+        );
+
+        let locktime = 1_800_000_600u64;
+        let sha_lock = HtlcSha256Lock {
+            htlc_digest: payment_hash,
+            receiver_pk: rx_pk,
+            locktime,
+            refund_pk: rf_pk,
+        };
+        let blake3_same_fields = HtlcLock {
+            htlc_digest: payment_hash,
+            receiver_pk: rx_pk,
+            locktime,
+            refund_pk: rf_pk,
+        };
+        // Cross-domain separation: identical fields MUST yield distinct lock_hash values!
+        assert_ne!(sha_lock.lock_hash(), blake3_same_fields.lock_hash());
+
+        let sha_desc = LockDescriptor::HtlcSha256(sha_lock.clone());
+        let blake3_desc = LockDescriptor::Htlc(blake3_same_fields.clone());
+        let sha_lock_hash = sha_lock.lock_hash();
+        let blake3_lock_hash = blake3_same_fields.lock_hash();
+
+        let spend_digest = [0xEFu8; 32];
+        let rx_sig = sign_message(&rx_sk, &spend_digest).unwrap();
+        let rf_sig = sign_message(&rf_sk, &spend_digest).unwrap();
+
+        // 1. Valid claim before locktime succeeds.
+        verify_lock_spend(
+            &sha_lock_hash,
+            &sha_desc,
+            &LockWitness::HtlcSha256(HtlcWitness::Claim {
+                preimage,
+                sig: rx_sig,
+            }),
+            &spend_digest,
+            locktime - 1,
+        )
+        .expect("valid SHA-256 HTLC claim before locktime");
+
+        // 2. Bad preimage rejected.
+        assert!(matches!(
+            verify_lock_spend(
+                &sha_lock_hash,
+                &sha_desc,
+                &LockWitness::HtlcSha256(HtlcWitness::Claim {
+                    preimage: [0xFFu8; 32],
+                    sig: rx_sig,
+                }),
+                &spend_digest,
+                locktime - 1,
+            ),
+            Err(CoreError::HtlcPreimageMismatch)
+        ));
+
+        // 3. Wrong signature (refund key on claim path) rejected.
+        assert!(verify_lock_spend(
+            &sha_lock_hash,
+            &sha_desc,
+            &LockWitness::HtlcSha256(HtlcWitness::Claim {
+                preimage,
+                sig: rf_sig,
+            }),
+            &spend_digest,
+            locktime - 1,
+        )
+        .is_err());
+
+        // 4. Hard claim cutoff: claim at and after locktime rejected.
+        for ts in [locktime, locktime + 1] {
+            assert!(matches!(
+                verify_lock_spend(
+                    &sha_lock_hash,
+                    &sha_desc,
+                    &LockWitness::HtlcSha256(HtlcWitness::Claim {
+                        preimage,
+                        sig: rx_sig,
+                    }),
+                    &spend_digest,
+                    ts,
+                ),
+                Err(CoreError::LocktimeExpired { .. })
+            ));
+        }
+
+        // 5. Refund before locktime rejected; refund at and after locktime succeeds.
+        assert!(matches!(
+            verify_lock_spend(
+                &sha_lock_hash,
+                &sha_desc,
+                &LockWitness::HtlcSha256(HtlcWitness::Refund { sig: rf_sig }),
+                &spend_digest,
+                locktime - 1,
+            ),
+            Err(CoreError::LocktimeNotReached { .. })
+        ));
+        for ts in [locktime, locktime + 120] {
+            verify_lock_spend(
+                &sha_lock_hash,
+                &sha_desc,
+                &LockWitness::HtlcSha256(HtlcWitness::Refund { sig: rf_sig }),
+                &spend_digest,
+                ts,
+            )
+            .expect("valid SHA-256 HTLC refund at/after locktime");
+        }
+
+        // 6. Cross-domain rejections between 0x02 (Htlc) and 0x03 (HtlcSha256).
+        //    a) Passing 0x02 descriptor against 0x03 lock_hash -> LockHashMismatch.
+        assert!(matches!(
+            verify_lock_spend(
+                &sha_lock_hash,
+                &blake3_desc,
+                &LockWitness::Htlc(HtlcWitness::Claim {
+                    preimage,
+                    sig: rx_sig,
+                }),
+                &spend_digest,
+                locktime - 1,
+            ),
+            Err(CoreError::LockHashMismatch)
+        ));
+        //    b) Passing 0x03 descriptor with 0x02 witness -> InvalidLockDescriptor.
+        assert!(matches!(
+            verify_lock_spend(
+                &sha_lock_hash,
+                &sha_desc,
+                &LockWitness::Htlc(HtlcWitness::Claim {
+                    preimage,
+                    sig: rx_sig,
+                }),
+                &spend_digest,
+                locktime - 1,
+            ),
+            Err(CoreError::InvalidLockDescriptor(_))
+        ));
+        //    c) Passing 0x02 descriptor with 0x03 witness -> InvalidLockDescriptor.
+        assert!(matches!(
+            verify_lock_spend(
+                &blake3_lock_hash,
+                &blake3_desc,
+                &LockWitness::HtlcSha256(HtlcWitness::Claim {
+                    preimage,
+                    sig: rx_sig,
+                }),
+                &spend_digest,
+                locktime - 1,
+            ),
+            Err(CoreError::InvalidLockDescriptor(_))
+        ));
     }
 }
