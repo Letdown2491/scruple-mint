@@ -1730,6 +1730,11 @@ impl FedStorage {
     /// claim preimages so confirming (or Path-B refunding) those pre-upgrade melts still discloses
     /// their preimages on `/v1/checkstate`.
     ///
+    /// **Scope limitation:** Recovery depends on the original `BftAction::Melt` still being present
+    /// in `BFT_LOG_TABLE`. Pre-upgrade pending HTLC-claim melts on single-node (non-BFT) federations
+    /// or whose `BFT_LOG_TABLE` entry was already pruned cannot be backfilled and will confirm
+    /// without disclosing a preimage.
+    ///
     /// Fast O(1) no-op when `PENDING_NULLIFIERS_TABLE` is empty.
     pub fn backfill_pending_melt_htlc_preimages(&self) -> FedResult<usize> {
         let pending_quotes: BTreeSet<String> = {

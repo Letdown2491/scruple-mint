@@ -5169,6 +5169,13 @@ impl Wallet {
     ///
     /// Rejects `locktime_offset_secs == 0` (C9) and verifies that the federation's quorum-verified
     /// `/v1/info` advertises support for `LOCK_TAG_HTLC_SHA256` (`0x03`) before locking funds.
+    ///
+    /// **Note for Lightning hold-invoice sellers (SIP-0002 §7.3):** This method intentionally does
+    /// not require `FederationInfo::htlc_preimage_disclosure`, since submarine-swap payers and
+    /// invoice-generating sellers do not need the mint to disclose the preimage. Callers who rely
+    /// on learning the preimage from `/v1/checkstate` after the receiver claims (such as hold-invoice
+    /// sellers) MUST check `FederationInfo::htlc_preimage_disclosure == true` via quorum `/v1/info`
+    /// before locking funds.
     pub async fn htlc_create_sha256_note(
         &mut self,
         fed_id: &Hash32,
