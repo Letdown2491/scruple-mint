@@ -5,6 +5,7 @@ pub mod attest;
 pub mod client;
 pub mod error;
 pub mod htlc;
+pub mod prepared;
 pub mod storage;
 pub mod wallet;
 
@@ -15,10 +16,15 @@ pub use attest::{
     MLDSA65_BFT_CONTEXT,
 };
 pub use client::FederationClient;
-pub use error::{WalletError, WalletResult};
+pub use error::{UnlockRequiredReason, WalletError, WalletResult};
 pub use htlc::{
     cross_fed_htlc_swap, verify_htlc_locktime_margin, CrossFedHtlcSwapResult,
     MIN_HTLC_LOCKTIME_MARGIN_SECS,
+};
+pub use prepared::{
+    PreparedFederationSnapshot, PreparedReceiveBundle, PreparedReceiveReceipt,
+    PreparedReceiveRecoverySummary, PreparedReceiveSecret, PreparedReceiveStore,
+    MAX_PREPARED_RECEIVE_SECRETS, PREPARED_RECEIVE_STATE_FILE,
 };
 pub use storage::{
     CompletedReceiveRecord, FederationRecord, HtlcSecretRecord, IssuedMintQuoteRef,

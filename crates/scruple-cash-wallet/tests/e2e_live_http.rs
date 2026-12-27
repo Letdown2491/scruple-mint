@@ -1,6 +1,7 @@
 mod common;
 
 use std::net::SocketAddr;
+use std::sync::{Arc, Mutex};
 
 use scruple_cash_core::{
     compute_htlc_sha256_digest, format_address_bech32m, CustodyConfig, CustodyMode, FederationInfo,
@@ -12,12 +13,16 @@ use scruple_cash_core::{
 use scruple_cash_wallet::{
     cross_fed_htlc_swap, epoch_attestation_digest, verify_htlc_locktime_margin,
     verify_merkle_root_response, verify_mint_response, verify_quorum_epoch_attestation,
-    verify_swap_response, HtlcPreimageStatus, PendingMintQuoteRecord, SentTokenState, Wallet,
-    WalletError, MIN_HTLC_LOCKTIME_MARGIN_SECS,
+    verify_swap_response, HtlcPreimageStatus, PendingMintQuoteRecord, PreparedReceiveStore,
+    SentTokenState, UnlockRequiredReason, Wallet, WalletError, MAX_PREPARED_RECEIVE_SECRETS,
+    MIN_HTLC_LOCKTIME_MARGIN_SECS,
 };
-use scruple_mint_fed::{GuardianBftKeypair, ScrupleL1Rpc};
+use scruple_mint_fed::{GuardianBftKeypair, ScrupleCashZkVerifier, ScrupleL1Rpc};
 
-use common::{confirm_deposit, fund_wallet, spawn_live_federation, spawn_live_federation_with_cfg};
+use common::{
+    confirm_deposit, fault_interceptor, fund_wallet, spawn_live_federation,
+    spawn_live_federation_with_cfg, spawn_single_proxy_fed, ProxyFault,
+};
 
 #[tokio::test]
 async fn full_e2e_live_http_real_stark_mint_send_receive_melt_confirm_restore() {
@@ -934,4 +939,308 @@ async fn sip0003_subseed_isolation_concurrent_wallets_and_two_pass_restore() {
         .provision_next_sub_seed(Some("new-device".into()))
         .unwrap();
     assert_eq!(idx3, 3);
+}
+
+#[tokio::test]
+async fn sip0002_prepared_receive_secrets_primary_and_subseed_full_e2e_and_invariants() {
+    let fault: Arc<Mutex<Option<ProxyFault>>> = Arc::new(Mutex::new(None));
+    let fed = spawn_single_proxy_fed(
+        Network::Devnet,
+        99,
+        ScrupleCashZkVerifier,
+        fault_interceptor(Arc::clone(&fault)),
+    )
+    .await;
+    let fed_id = fed.fed_id;
+
+    let alice_dir = tempfile::tempdir().unwrap();
+    let bob_dir = tempfile::tempdir().unwrap();
+    let bob_prep_dir = tempfile::tempdir().unwrap();
+    let sub_dir = tempfile::tempdir().unwrap();
+    let sub_prep_dir = tempfile::tempdir().unwrap();
+
+    // 1. Alice (sender) + Bob (primary mnemonic wallet) + Bob-Sub1 (SIP-0003 sub-seed wallet).
+    let (mut alice, _) =
+        Wallet::init(alice_dir.path(), Network::Devnet, None, Some(2_000_000)).unwrap();
+    alice
+        .join_federation(std::slice::from_ref(&fed.base_url), None)
+        .await
+        .unwrap();
+    fund_wallet(&fed, &mut alice, 500_000).await;
+
+    let (mut bob, bob_mnemonic) = Wallet::init(
+        bob_dir.path(),
+        Network::Devnet,
+        Some("bob-bio".into()),
+        Some(120_000),
+    )
+    .unwrap();
+    let (_, bob_sub1_token) = bob.provision_next_sub_seed(Some("agent".into())).unwrap();
+    bob.join_federation(std::slice::from_ref(&fed.base_url), Some(120_000))
+        .await
+        .unwrap();
+
+    let mut sub1 = Wallet::from_sub_seed(
+        sub_dir.path(),
+        Network::Devnet,
+        bob_sub1_token.as_str(),
+        None,
+        Some(500_000),
+    )
+    .unwrap();
+    sub1.join_federation(std::slice::from_ref(&fed.base_url), None)
+        .await
+        .unwrap();
+
+    // 2. Bound enforcement & refill without gap explosion:
+    assert!(matches!(
+        bob.prepare_receive_secrets(&fed_id, 0),
+        Err(WalletError::InvalidArgument(_))
+    ));
+    assert!(matches!(
+        bob.prepare_receive_secrets(&fed_id, (MAX_PREPARED_RECEIVE_SECRETS + 1) as u32),
+        Err(WalletError::InvalidArgument(_))
+    ));
+    assert!(matches!(
+        bob.prepare_receive_secrets(&[0xEE; 32], 2),
+        Err(WalletError::UnknownFederation(_))
+    ));
+
+    let bundle_a = bob.prepare_receive_secrets(&fed_id, 2).unwrap();
+    let bundle_b = bob.prepare_receive_secrets(&fed_id, 2).unwrap();
+    assert_eq!(bundle_a.secrets.len(), 2);
+    assert_eq!(
+        bundle_a
+            .secrets
+            .iter()
+            .map(|s| s.counter)
+            .collect::<Vec<_>>(),
+        vec![0, 1]
+    );
+    assert_eq!(bundle_a.secrets, bundle_b.secrets);
+    // Repeated prepare MUST NOT advance `next_counter` past 2!
+    assert_eq!(bob.data().counters.peek(&fed_id, 0), 2);
+
+    // 3. Seedless bearer receive on Bob's locked PreparedReceiveStore (zero seed/mnemonic!).
+    let mut bob_store = PreparedReceiveStore::open_or_create(
+        bob_prep_dir.path(),
+        Network::Devnet,
+        Some("non-biometric-keystore".into()),
+    )
+    .unwrap();
+    assert_eq!(bob_store.store_bundle(bundle_a.clone()).unwrap(), 2);
+    assert_eq!(bob_store.available_secret_count(&fed_id, Some(0)), 2);
+
+    // Soft-cap enforcement in PreparedReceiveStore (`150_000 - 1 > cap 120_000` rejected BEFORE burning secret!).
+    let big_send = alice.send(&fed_id, 150_000, "too-big").await.unwrap();
+    assert!(matches!(
+        bob_store.receive(&big_send.token).await,
+        Err(WalletError::SoftBalanceCapExceeded { .. })
+    ));
+    assert_eq!(bob_store.available_secret_count(&fed_id, Some(0)), 2);
+
+    // 4. WAL crash / post-commit HTTP drop recovery:
+    //    Proxy drops TCP AFTER federation commits `/v1/swap`; recover_pending() retries bit-for-bit
+    //    idempotently without consuming Bob's 2nd prepared secret!
+    let send1 = alice.send(&fed_id, 40_000, "coffee-1").await.unwrap();
+    *fault.lock().unwrap() = Some(ProxyFault::DropAfterCommit("/v1/swap".into()));
+    assert!(bob_store.receive(&send1.token).await.is_err());
+    // Secret 0 is bound in WAL; secret 1 remains untouched!
+    assert_eq!(bob_store.available_secret_count(&fed_id, Some(0)), 1);
+
+    let rec_summary = bob_store.recover_pending().await.unwrap();
+    assert!(rec_summary.errors.is_empty());
+    assert_eq!(rec_summary.recovered_receipts.len(), 1);
+    let receipt1 = rec_summary.recovered_receipts[0].clone();
+    assert_eq!(receipt1.counter, 0);
+    assert_eq!(receipt1.note.amount, 39_999);
+    // Secret 1 STILL untouched (zero extra secret burned on retry)!
+    assert_eq!(bob_store.available_secret_count(&fed_id, Some(0)), 1);
+
+    // Idempotent replay of the exact same token returns the cached receipt without burning secret 1!
+    let replay1 = bob_store.receive(&send1.token).await.unwrap();
+    assert_eq!(replay1.id, receipt1.id);
+    assert_eq!(bob_store.available_secret_count(&fed_id, Some(0)), 1);
+
+    // Re-storing the old bundle MUST NEVER re-add already-consumed counter 0!
+    assert_eq!(bob_store.store_bundle(bundle_a).unwrap(), 0);
+    assert_eq!(bob_store.available_secret_count(&fed_id, Some(0)), 1);
+
+    // 5. Verified import security checks on unlock:
+    //    5a. Wrong-seed wallet (Alice) MUST reject Bob's receipt.
+    assert!(matches!(
+        alice.import_prepared_receive(&receipt1),
+        Err(WalletError::InvalidArgument(_))
+    ));
+    //    5b. Tampered Merkle anchor root MUST be rejected (unattested root / path mismatch).
+    let mut bad_path_receipt = receipt1.clone();
+    bad_path_receipt.note.cached_anchor_root = Some([0xFF; 32]);
+    assert!(matches!(
+        bob.import_prepared_receive(&bad_path_receipt),
+        Err(WalletError::InvalidSubtree(_))
+    ));
+    //    5c. Tampered secret MUST be rejected.
+    let mut bad_secret_receipt = receipt1.clone();
+    bad_secret_receipt.note.secret = [0xAA; 32];
+    assert!(matches!(
+        bob.import_prepared_receive(&bad_secret_receipt),
+        Err(WalletError::InvalidArgument(_))
+    ));
+    //    5d. Forged unattested epoch fields on receipt MUST NOT poison full wallet's monotonic floor!
+    let mut spoofed_epoch_receipt = receipt1.clone();
+    spoofed_epoch_receipt.updated_attested_epoch_id = u64::MAX;
+    spoofed_epoch_receipt.updated_attested_epoch_timestamp = u64::MAX;
+
+    //    5e. Valid import succeeds on Bob (ignoring spoofed unattested epochs), is idempotent on
+    //        repeat, and retires counter 0.
+    let (imported1, inserted1) = bob.import_prepared_receive(&spoofed_epoch_receipt).unwrap();
+    assert!(inserted1);
+    assert_eq!(imported1.amount, 39_999);
+    assert_eq!(bob.balance_for_federation(&fed_id), 39_999);
+    assert!(bob.attested_epoch_timestamp(&fed_id).unwrap() < u64::MAX);
+    let (imported1_again, inserted1_again) = bob.import_prepared_receive(&receipt1).unwrap();
+    assert!(!inserted1_again);
+    assert_eq!(imported1_again.id, imported1.id);
+    assert_eq!(
+        bob_store
+            .acknowledge_imported(std::slice::from_ref(&receipt1.id))
+            .unwrap(),
+        1
+    );
+    assert!(bob_store.pending_receipts().is_empty());
+
+    //    5e. Refill pool back to 2: reuses counter 1 and allocates ONLY counter 2 (`peek == 3`)!
+    let bundle_refill = bob.prepare_receive_secrets(&fed_id, 2).unwrap();
+    assert_eq!(
+        bundle_refill
+            .secrets
+            .iter()
+            .map(|s| s.counter)
+            .collect::<Vec<_>>(),
+        vec![1, 2]
+    );
+    assert_eq!(bob.data().counters.peek(&fed_id, 0), 3);
+    // Only counter 2 is new to `bob_store` (counter 1 is already present).
+    assert_eq!(bob_store.store_bundle(bundle_refill).unwrap(), 1);
+    assert_eq!(bob_store.available_secret_count(&fed_id, Some(0)), 2);
+
+    // 6. Outbox `ReclaimedBySelf` reconciliation + spending the imported note:
+    //    Bob sends 15,000 grains from his imported note (proves the imported note is spendable!),
+    //    then receives his own unclaimed bearer token while locked -> on import, outbox transitions
+    //    `Unclaimed -> ReclaimedBySelf`!
+    let bob_self_send = bob.send(&fed_id, 15_000, "self-reclaim").await.unwrap();
+    assert_eq!(
+        bob.sent_tokens(Some(&fed_id))[0].state,
+        SentTokenState::Unclaimed
+    );
+    let self_receipt = bob_store.receive(&bob_self_send.token).await.unwrap();
+    assert_eq!(self_receipt.counter, 1);
+    assert_eq!(bob_store.available_secret_count(&fed_id, Some(0)), 1);
+
+    let (reclaimed_note, inserted_reclaim) = bob.import_prepared_receive(&self_receipt).unwrap();
+    assert!(inserted_reclaim);
+    assert_eq!(reclaimed_note.amount, 14_999);
+    assert_eq!(
+        bob.sent_tokens(Some(&fed_id))[0].state,
+        SentTokenState::ReclaimedBySelf
+    );
+    bob_store.acknowledge_imported(&[self_receipt.id]).unwrap();
+
+    // Consume Bob's last remaining secret (counter 2) -> next receive hits `PoolExhausted`!
+    let send2 = alice.send(&fed_id, 10_000, "last-slot").await.unwrap();
+    let receipt2 = bob_store.receive(&send2.token).await.unwrap();
+    assert_eq!(receipt2.counter, 2);
+    assert_eq!(bob_store.available_secret_count(&fed_id, Some(0)), 0);
+
+    let send3 = alice.send(&fed_id, 5_000, "pool-empty").await.unwrap();
+    assert!(matches!(
+        bob_store.receive(&send3.token).await,
+        Err(WalletError::UnlockRequired {
+            reason: UnlockRequiredReason::PoolExhausted,
+            ..
+        })
+    ));
+    bob.import_prepared_receive(&receipt2).unwrap();
+    bob_store.acknowledge_imported(&[receipt2.id]).unwrap();
+
+    // 7. Standard 24-word `/v1/restore` discovers all prepared-received notes on Bob AND prunes
+    //    any reserved counter <= max_discovered_counter!
+    let bob_expected_balance = bob.balance_for_federation(&fed_id);
+    assert!(bob_expected_balance > 0);
+    let bob_restore_dir = tempfile::tempdir().unwrap();
+    let (restored_bob, bob_rest_summaries) = Wallet::restore_from_mnemonic(
+        bob_restore_dir.path(),
+        Network::Devnet,
+        &bob_mnemonic,
+        None,
+        std::slice::from_ref(&fed.base_url),
+        Some(32),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        bob_rest_summaries[0].restored_balance_grains,
+        bob_expected_balance
+    );
+    assert_eq!(
+        restored_bob.balance_for_federation(&fed_id),
+        bob_expected_balance
+    );
+
+    // 8. SIP-0003 sub-seed wallet prepared receive + live active_tree_id rotation (`TreeRotated`)!
+    let sub_bundle_t0 = sub1.prepare_receive_secrets(&fed_id, 2).unwrap();
+    let mut sub_store =
+        PreparedReceiveStore::open_or_create(sub_prep_dir.path(), Network::Devnet, None).unwrap();
+    assert_eq!(sub_store.store_bundle(sub_bundle_t0).unwrap(), 2);
+
+    // Sub-seed wallet receives `send3` seedlessly on tree 0, imports, and restores from `xslsubA...`.
+    let sub_receipt0 = sub_store.receive(&send3.token).await.unwrap();
+    assert_eq!(sub_receipt0.note.tree_id, 0);
+    assert_eq!(sub_receipt0.note.amount, 4_999);
+    let (sub_note0, sub_ins0) = sub1.import_prepared_receive(&sub_receipt0).unwrap();
+    assert!(sub_ins0);
+    assert_eq!(sub_note0.amount, 4_999);
+    sub_store.acknowledge_imported(&[sub_receipt0.id]).unwrap();
+    assert_eq!(sub_store.available_secret_count(&fed_id, Some(0)), 1);
+
+    // Rotate active tree 0 -> 1 on the live federation!
+    // `sub_store` still has 1 unused secret on tree 0 -> MUST fail cleanly with `TreeRotated`
+    // WITHOUT consuming that tree-0 secret!
+    assert_eq!(fed.engine.maybe_rotate_active_tree(true).unwrap(), Some(1));
+    let send_after_rot = alice.send(&fed_id, 6_000, "after-rot").await.unwrap();
+    assert!(matches!(
+        sub_store.receive(&send_after_rot.token).await,
+        Err(WalletError::UnlockRequired {
+            reason: UnlockRequiredReason::TreeRotated,
+            ..
+        })
+    ));
+    assert_eq!(sub_store.available_secret_count(&fed_id, Some(0)), 1);
+
+    // Unlock sub-seed wallet, sync new active_tree_id=1, prepare for tree 1, store bundle ->
+    // seedless receive now succeeds on tree 1!
+    sub1.sync_federation(&fed_id).await.unwrap();
+    let sub_bundle_t1 = sub1.prepare_receive_secrets(&fed_id, 2).unwrap();
+    assert_eq!(sub_bundle_t1.federation.info.trees.active_tree_id, 1);
+    assert_eq!(sub_store.store_bundle(sub_bundle_t1).unwrap(), 2);
+    let sub_receipt1 = sub_store.receive(&send_after_rot.token).await.unwrap();
+    assert_eq!(sub_receipt1.note.tree_id, 1);
+    assert_eq!(sub_receipt1.note.amount, 5_999);
+    sub1.import_prepared_receive(&sub_receipt1).unwrap();
+    assert_eq!(sub1.balance_for_federation(&fed_id), 4_999 + 5_999);
+
+    // Restoring sub-seed wallet purely from `xslsubA...` discovers BOTH tree 0 and tree 1 notes!
+    let sub_restore_dir = tempfile::tempdir().unwrap();
+    let (restored_sub1, sub_rest_summaries) = Wallet::restore_from_sub_seed(
+        sub_restore_dir.path(),
+        Network::Devnet,
+        bob_sub1_token.as_str(),
+        None,
+        std::slice::from_ref(&fed.base_url),
+        Some(32),
+    )
+    .await
+    .unwrap();
+    assert_eq!(sub_rest_summaries[0].restored_balance_grains, 4_999 + 5_999);
+    assert_eq!(restored_sub1.balance_for_federation(&fed_id), 4_999 + 5_999);
 }

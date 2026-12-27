@@ -24,16 +24,16 @@ use scruple_cash_core::{
     decrypt_recovery_hint, derive_mint_claim_keypair, derive_multisig_keypair, derive_note_secret,
     derive_send_note_secret, derive_sub_seed, encode_sub_seed_token, encrypt_recovery_hint,
     generate_mnemonic_24, mnemonic_to_master_seed, parse_bech32m_for_network, parse_mnemonic_24,
-    sign_message, CheckStateRequest, CompactNote, CoreError, CustodyMode, FederationInfo, Hash32,
-    HintTag, HtlcLock, HtlcSha256Lock, HtlcWitness, LockAuthorization, LockDescriptor, LockWitness,
-    MeltQuote, MeltQuoteRequest, MeltRequest, MeltResponse, MeltSpeed, MeltState, MerklePath,
-    MerkleRootResponse, MerkleSubtreeResponse, MintOutputSpec, MintQuote, MintQuoteRequest,
-    MintQuoteState, MintRequest, MintResponse, MonotonicCounterTracker, Network, NullifierState,
-    P2pkWitness, RecoveryHintEnvelope, RestoreRequest, SwapRequest, SwapResponse, TokenV1,
-    TreeState, ADDR_VERSION_MULTISIG_SQISIGN_L1, BEARER_LOCK_HASH, DEFAULT_RESTORE_GAP_LIMIT,
-    DUST_FLOOR, LOCK_TAG_HTLC, LOCK_TAG_HTLC_SHA256, MAX_CHECKSTATE_BATCH, MAX_MEMO_LEN,
-    MAX_RESTORE_BATCH, MAX_SWAP_INPUTS, MAX_URL_LEN, PK_LEN, SIG_LEN, SUITE_PQ_STARK_BLAKE3,
-    TOKEN_VERSION_V1,
+    sign_message, verify_merkle_path, CheckStateRequest, CompactNote, CoreError, CustodyMode,
+    FederationInfo, Hash32, HintTag, HtlcLock, HtlcSha256Lock, HtlcWitness, LockAuthorization,
+    LockDescriptor, LockWitness, MeltQuote, MeltQuoteRequest, MeltRequest, MeltResponse, MeltSpeed,
+    MeltState, MerklePath, MerkleRootResponse, MerkleSubtreeResponse, MintOutputSpec, MintQuote,
+    MintQuoteRequest, MintQuoteState, MintRequest, MintResponse, MonotonicCounterTracker, Network,
+    NullifierState, P2pkWitness, RecoveryHintEnvelope, RestoreRequest, SwapRequest, SwapResponse,
+    TokenV1, TreeState, ADDR_VERSION_MULTISIG_SQISIGN_L1, BEARER_LOCK_HASH,
+    DEFAULT_RESTORE_GAP_LIMIT, DUST_FLOOR, LOCK_TAG_HTLC, LOCK_TAG_HTLC_SHA256,
+    MAX_CHECKSTATE_BATCH, MAX_MEMO_LEN, MAX_RESTORE_BATCH, MAX_SWAP_INPUTS, MAX_URL_LEN, PK_LEN,
+    SIG_LEN, SUITE_PQ_STARK_BLAKE3, TOKEN_VERSION_V1,
 };
 use scruple_cash_zk::{
     prove_swap_melt, InputNoteWitness, OutputNoteWitness, SwapMeltPublicInputs, SwapMeltWitness,
@@ -42,11 +42,15 @@ use scruple_cash_zk::{
 use crate::attest::{
     extract_verified_subtree_path, verify_federation_info, verify_merkle_root_checked,
     verify_merkle_root_response, verify_mint_quote_sigs, verify_mint_response_and_root,
-    verify_subtree_attestation_against_verified_root, verify_swap_response_and_root,
-    VerifiedMerkleRoot,
+    verify_subtree_attestation_against_verified_root, verify_swap_response,
+    verify_swap_response_and_root, VerifiedMerkleRoot,
 };
 use crate::client::{build_http_client, build_privacy_http_client, FederationClient};
 use crate::error::{WalletError, WalletResult};
+use crate::prepared::{
+    PreparedFederationSnapshot, PreparedReceiveBundle, PreparedReceiveReceipt,
+    PreparedReceiveSecret, MAX_PREPARED_RECEIVE_SECRETS,
+};
 use crate::storage::{
     CompletedReceiveRecord, FederationRecord, HtlcSecretRecord, IssuedMintQuoteRef,
     PendingMeltRecord, PendingMintQuoteRecord, PendingOutputNote, PendingReceiveMode,
@@ -282,18 +286,18 @@ pub enum HtlcPreimageStatus {
     Pruned,
 }
 
-struct InputNoteSpec {
-    leaf_index: u32,
-    amount: u64,
-    secret: Hash32,
-    lock_hash: Hash32,
+pub(crate) struct InputNoteSpec {
+    pub(crate) leaf_index: u32,
+    pub(crate) amount: u64,
+    pub(crate) secret: Hash32,
+    pub(crate) lock_hash: Hash32,
 }
 
-struct DerivedHdOutput {
-    secret: Zeroizing<Hash32>,
-    note_id: Hash32,
-    commitment: Hash32,
-    recovery_hint: RecoveryHintEnvelope,
+pub(crate) struct DerivedHdOutput {
+    pub(crate) secret: Zeroizing<Hash32>,
+    pub(crate) note_id: Hash32,
+    pub(crate) commitment: Hash32,
+    pub(crate) recovery_hint: RecoveryHintEnvelope,
 }
 
 struct RestoredHintCandidate {
@@ -1159,104 +1163,7 @@ impl Wallet {
         client: &FederationClient,
         expected_fed_id: Option<&Hash32>,
     ) -> WalletResult<FederationInfo> {
-        if client.urls().len() == 1 {
-            let info = client.info_at(0).await?;
-            self.validate_single_info(&info, expected_fed_id)?;
-            return Ok(info);
-        }
-
-        let total_guardians = client.urls().len();
-        let mut set = spawn_guardian_fanout(client, |c, idx| async move { c.info_at(idx).await });
-        let mut valid_infos: Vec<FederationInfo> = Vec::new();
-        let mut completed = 0usize;
-        let mut last_err: Option<WalletError> = None;
-        while let Some(joined) = set.join_next().await {
-            completed += 1;
-            match joined {
-                Ok(Ok(info)) => {
-                    if let Err(e) = self.validate_single_info(&info, expected_fed_id) {
-                        last_err = Some(e);
-                        continue;
-                    }
-                    valid_infos.push(info);
-                    // Early-exit as soon as >= M distinct guardians agree on all security-critical
-                    // FederationInfo fields AND `htlc_preimage_disclosure` quorum is decided
-                    // (either already >= M, or remaining guardians cannot reach M).
-                    let remaining = total_guardians.saturating_sub(completed);
-                    if let Some(chosen) =
-                        try_extract_quorum_info_with_remaining(&valid_infos, remaining)
-                    {
-                        return Ok(chosen);
-                    }
-                }
-                Ok(Err(e)) => last_err = Some(e),
-                Err(e) => {
-                    last_err = Some(WalletError::Transport(format!("info task join error: {e}")));
-                }
-            }
-        }
-
-        if valid_infos.is_empty() {
-            return Err(last_err.unwrap_or_else(|| {
-                WalletError::Transport("all guardians failed /v1/info quorum query".into())
-            }));
-        }
-
-        // Exact full-quorum check first (covers single-pass agreement on all fields including trees).
-        if let Some(chosen) = try_extract_quorum_info(&valid_infos) {
-            return Ok(chosen);
-        }
-
-        // Fallback (e.g., mid-tree-rotation where guardians temporarily split on `active_tree_id`
-        // / `retired_trees`): STILL require >= M distinct guardians to agree on ALL non-tree
-        // security-critical fields (federation_id, guardian_id->pk mapping, fees, status,
-        // migration metadata, limits, l1_policy, and vault addresses).
-        let mut by_policy: BTreeMap<Hash32, Vec<&FederationInfo>> = BTreeMap::new();
-        for info in &valid_infos {
-            by_policy
-                .entry(federation_info_quorum_digest(info, false))
-                .or_default()
-                .push(info);
-        }
-
-        let group = by_policy
-            .into_values()
-            .find(|g| g.len() >= g[0].custody.threshold as usize)
-            .ok_or_else(|| {
-                WalletError::InvalidResponse(
-                    "insufficient distinct guardians agreeing on /v1/info policy, guardian IDs, and fee schedule (< threshold M)".into(),
-                )
-            })?;
-
-        // Within the quorum-agreed policy group, pick the `(active_tree_id, retired_trees)` state
-        // with the highest support count (breaking ties by highest `active_tree_id`), so a single
-        // Byzantine guardian cannot hijack tree selection during rotation and no `unreachable!()`
-        // panic is possible.
-        let mut tree_state_counts: BTreeMap<Hash32, (usize, u32, &FederationInfo)> =
-            BTreeMap::new();
-        for &info in &group {
-            let key = federation_info_quorum_digest(info, true);
-            tree_state_counts
-                .entry(key)
-                .and_modify(|e| e.0 += 1)
-                .or_insert((1, info.trees.active_tree_id, info));
-        }
-        let threshold = group[0].custody.threshold as usize;
-        let disclosure_votes = group
-            .iter()
-            .filter(|info| info.htlc_preimage_disclosure)
-            .count();
-        let mut chosen = tree_state_counts
-            .into_values()
-            .max_by_key(|(count, active_tid, _)| (*count, *active_tid))
-            .map(|(_, _, info)| info.clone())
-            .ok_or_else(|| {
-                WalletError::InvalidResponse(
-                    "no consistent /v1/info response matched quorum policy".into(),
-                )
-            })?;
-        chosen.htlc_preimage_disclosure = disclosure_votes >= threshold;
-        Ok(chosen)
+        fetch_quorum_verified_info_for_network(self.data.network, client, expected_fed_id).await
     }
 
     fn validate_single_info(
@@ -1264,32 +1171,7 @@ impl Wallet {
         info: &FederationInfo,
         expected_fed_id: Option<&Hash32>,
     ) -> WalletResult<()> {
-        if info.network != self.data.network {
-            return Err(WalletError::NetworkMismatch {
-                expected: self.data.network.to_string(),
-                actual: info.network.to_string(),
-            });
-        }
-        verify_federation_info(info)?;
-        if info
-            .trees
-            .retired_trees
-            .iter()
-            .any(|t| t.tree_id == info.trees.active_tree_id)
-        {
-            return Err(WalletError::InvalidFederation(format!(
-                "invalid /v1/info: active_tree_id {} also listed in retired_trees",
-                info.trees.active_tree_id
-            )));
-        }
-        if let Some(expected) = expected_fed_id {
-            if info.federation_id != *expected {
-                return Err(WalletError::InvalidFederation(
-                    "gateway returned a different federation_id".into(),
-                ));
-            }
-        }
-        Ok(())
+        validate_single_info_for_network(self.data.network, info, expected_fed_id)
     }
 
     /// Refresh `/v1/info` (quorum-verified fees when `N > 1`) and verify the active tree's
@@ -2197,89 +2079,27 @@ impl Wallet {
         let client = self.client_for(fed_id)?;
         let fed_key = hex::encode(fed_id);
         let info = self.federation_info(fed_id)?;
-
-        let bucket_index = leaf_index / SUBTREE_BUCKET_SIZE;
-        let sub_key = FederationRecord::subtree_key(tree_id, bucket_index);
-        let mut last_err = None;
-
-        for attempt in 0..SUBTREE_SYNC_MAX_ATTEMPTS {
-            let pref = if attempt == 0 {
-                preferred_guardian
-            } else {
-                None
-            };
-            let mut root_resp = match known_root {
-                Some(kr) if attempt == 0 && kr.tree_id == tree_id => kr.clone(),
-                _ => {
-                    let r = client.merkle_root_preferring(tree_id, pref).await?;
-                    verify_merkle_root_checked(&info, r, Some(tree_id))?
-                }
-            };
-
-            let cached = self
-                .data
-                .federations
-                .get(&fed_key)
-                .and_then(|r| r.cached_subtrees.get(&sub_key))
-                .filter(|s| {
-                    s.anchor_root == root_resp.anchor_root
-                        && s.bucket_height == SUBTREE_BUCKET_HEIGHT
-                })
-                .cloned();
-
-            let (subtree, from_cache) = match cached {
-                Some(s) => (s, true),
-                None => {
-                    let fresh = client
-                        .merkle_subtree_preferring(tree_id, bucket_index, pref)
-                        .await?;
-                    if fresh.anchor_root != root_resp.anchor_root {
-                        let r = client.merkle_root_preferring(tree_id, pref).await?;
-                        root_resp = verify_merkle_root_checked(&info, r, Some(tree_id))?;
-                    }
-                    (fresh, false)
-                }
-            };
-
-            match verify_subtree_attestation_against_verified_root(&info, &subtree, &root_resp)
-                .and_then(|()| extract_verified_subtree_path(&subtree, leaf_index, expected_cm))
-            {
-                Ok(path) => {
-                    // Persist into cache ONLY AFTER both attestation and Merkle path verify, and
-                    // only for canonical 1,024-leaf buckets.
-                    if !from_cache
-                        && subtree.anchor_root == root_resp.anchor_root
-                        && subtree.bucket_height == SUBTREE_BUCKET_HEIGHT
-                    {
-                        if let Some(rec) = self.data.federations.get_mut(&fed_key) {
-                            rec.cached_subtrees.insert(sub_key.clone(), subtree.clone());
-                        }
-                    }
-                    let anchor_root = subtree.anchor_root;
-                    return Ok((path, anchor_root, subtree, root_resp));
-                }
-                Err(err @ WalletError::InvalidSubtree(_)) => {
-                    if from_cache {
-                        if let Some(rec) = self.data.federations.get_mut(&fed_key) {
-                            rec.cached_subtrees.remove(&sub_key);
-                        }
-                    }
-                    last_err = Some(err);
-                }
-                Err(err) => {
-                    if from_cache {
-                        if let Some(rec) = self.data.federations.get_mut(&fed_key) {
-                            rec.cached_subtrees.remove(&sub_key);
-                        }
-                    }
-                    return Err(err);
-                }
-            }
+        let mut cached_subtrees = self
+            .data
+            .federations
+            .get(&fed_key)
+            .map(|r| r.cached_subtrees.clone())
+            .unwrap_or_default();
+        let res = fetch_verified_subtree_path_for_fed(
+            &client,
+            &info,
+            &mut cached_subtrees,
+            tree_id,
+            leaf_index,
+            expected_cm,
+            preferred_guardian,
+            known_root,
+        )
+        .await;
+        if let Some(rec) = self.data.federations.get_mut(&fed_key) {
+            rec.cached_subtrees = cached_subtrees;
         }
-
-        Err(last_err.unwrap_or_else(|| {
-            WalletError::InvalidSubtree("failed to synchronize matching Merkle subtree".into())
-        }))
+        res
     }
 
     // -----------------------------------------------------------------------
@@ -3544,6 +3364,275 @@ impl Wallet {
             MAX_COMPLETED_RECEIVES,
             |v| v.recorded_seq,
         );
+    }
+
+    // -----------------------------------------------------------------------
+    // SIP-0002 §3.6 Prepared Receive Secrets (Seedless Bearer Receive, Issue #24)
+    // -----------------------------------------------------------------------
+
+    /// Prepare a bounded, refillable pool of one-way deterministic receive secrets (`1..=32`) for
+    /// `fed_id`'s current `active_tree_id` so a locked runtime can receive plain bearer `scashA...`
+    /// tokens without unlocking the wallet seed.
+    ///
+    /// Works identically for primary 24-word mnemonic wallets and SIP-0003 sub-seed wallets.
+    /// Existing unused reserved counters in `WalletData::reserved_receive_counters` are reused
+    /// before allocating any new counters, preventing `/v1/restore` gap explosions across repeated
+    /// unlock/lock cycles.
+    pub fn prepare_receive_secrets(
+        &mut self,
+        fed_id: &Hash32,
+        target_count: u32,
+    ) -> WalletResult<PreparedReceiveBundle> {
+        let target = target_count as usize;
+        if target == 0 || target > MAX_PREPARED_RECEIVE_SECRETS {
+            return Err(WalletError::InvalidArgument(format!(
+                "target_count must be in 1..={MAX_PREPARED_RECEIVE_SECRETS}, got {target_count}"
+            )));
+        }
+
+        let rec = self.federation_rec(fed_id)?;
+        let active_tree_id = rec.info.trees.active_tree_id;
+        let used_note_counters: BTreeSet<u32> = self
+            .data
+            .notes
+            .iter()
+            .filter(|n| n.fed_id == *fed_id && n.tree_id == active_tree_id)
+            .filter_map(|n| n.hd_counter)
+            .collect();
+
+        let rkey = WalletData::reserved_receive_key(fed_id, active_tree_id);
+        let mut reserved = self
+            .data
+            .reserved_receive_counters
+            .get(&rkey)
+            .cloned()
+            .unwrap_or_default();
+        let before_len = reserved.len();
+        reserved.retain(|c| !used_note_counters.contains(c));
+        reserved.sort_unstable();
+        reserved.dedup();
+        let mut dirty = reserved.len() != before_len;
+
+        while reserved.len() < target {
+            let next_c = self.data.counters.allocate_next(fed_id, active_tree_id)?;
+            if !used_note_counters.contains(&next_c) && !reserved.contains(&next_c) {
+                reserved.push(next_c);
+                dirty = true;
+            }
+        }
+
+        if dirty {
+            self.data
+                .reserved_receive_counters
+                .insert(rkey, reserved.clone());
+            self.save()?;
+        }
+
+        let secrets: Vec<PreparedReceiveSecret> = reserved
+            .iter()
+            .take(target)
+            .map(|&counter| PreparedReceiveSecret {
+                fed_id: *fed_id,
+                tree_id: active_tree_id,
+                counter,
+                secret: derive_note_secret(&self.master_seed, fed_id, active_tree_id, counter),
+            })
+            .collect();
+
+        let rec = self.federation_rec(fed_id)?;
+        let snapshot = PreparedFederationSnapshot {
+            info: rec.info.clone(),
+            guardian_urls: rec.guardian_urls.clone(),
+            last_attested_epoch_id: rec.last_attested_epoch_id,
+            last_attested_epoch_timestamp: rec.last_attested_epoch_timestamp,
+            soft_balance_cap_grains: rec.soft_balance_cap_grains,
+            current_unspent_grains: self.balance_for_federation(fed_id),
+            cached_subtrees: rec.cached_subtrees.clone(),
+        };
+
+        Ok(PreparedReceiveBundle {
+            version: 1,
+            network: self.data.network,
+            federation: snapshot,
+            secrets,
+        })
+    }
+
+    /// Cryptographically verify and import a [`PreparedReceiveReceipt`] produced while the wallet
+    /// was locked.
+    ///
+    /// Verifies:
+    /// 1. `fed_id` is joined, note is unconditional bearer `Unspent`, and `hd_counter == Some(counter)`.
+    /// 2. `receipt.note.secret == derive_note_secret(master_seed, fed_id, tree_id, counter)`.
+    /// 3. `receipt.swap_response` carries valid `$M$-of-$N$` ML-DSA-65 guardian signatures.
+    /// 4. Note commitment and `cached_path` verify against `cached_anchor_root`.
+    ///
+    /// Advances `counters` monotonically to `>= counter + 1`, retires `counter` from
+    /// `reserved_receive_counters`, deduplicates idempotently, advances attested epoch floors
+    /// monotonically, reconciles any matching `Unclaimed` outbox sent token to `ReclaimedBySelf`,
+    /// and persists atomically.
+    ///
+    /// Returns `(note, inserted)` where `inserted` is `false` when already imported.
+    pub fn import_prepared_receive(
+        &mut self,
+        receipt: &PreparedReceiveReceipt,
+    ) -> WalletResult<(WalletNote, bool)> {
+        let fed_id = receipt.note.fed_id;
+        let tree_id = receipt.note.tree_id;
+        let counter = receipt.counter;
+
+        let info = self.federation_info(&fed_id)?;
+        if receipt.note.hd_counter != Some(counter) {
+            return Err(WalletError::InvalidArgument(
+                "prepared receive receipt hd_counter does not match counter".into(),
+            ));
+        }
+        if receipt.note.lock_hash != BEARER_LOCK_HASH || receipt.note.lock_desc.is_some() {
+            return Err(WalletError::InvalidArgument(
+                "prepared receive receipt must be an unconditional bearer note".into(),
+            ));
+        }
+        if receipt.note.state != WalletNoteState::Unspent {
+            return Err(WalletError::InvalidArgument(
+                "prepared receive receipt note must be Unspent".into(),
+            ));
+        }
+        if receipt.swap_response.out_tree_id != tree_id
+            || !receipt
+                .swap_response
+                .leaf_indices
+                .contains(&receipt.note.leaf_index)
+        {
+            return Err(WalletError::InvalidArgument(
+                "prepared receive receipt swap_response does not match note tree_id/leaf_index"
+                    .into(),
+            ));
+        }
+
+        // Re-derive deterministic secret locally and reject any mismatch (never echoing secret).
+        let expected_secret = derive_note_secret(&self.master_seed, &fed_id, tree_id, counter);
+        if receipt.note.secret != *expected_secret {
+            return Err(WalletError::InvalidArgument(
+                "prepared receive receipt secret does not match this wallet's HD derivation".into(),
+            ));
+        }
+
+        // Verify M-of-N ML-DSA-65 swap response attestation against our trusted federation info.
+        verify_swap_response(
+            &info,
+            &receipt.swap_response,
+            receipt.swap_response.leaf_indices.len(),
+            &receipt.swap_response.request_id,
+            tree_id,
+        )?;
+
+        // Verify commitment bounds, ML-DSA-65 attested anchor root, and Merkle inclusion path.
+        let cm = receipt.note.commitment()?;
+        let path = receipt.note.cached_path.as_ref().ok_or_else(|| {
+            WalletError::InvalidSubtree(
+                "prepared receive receipt is missing cached Merkle path".into(),
+            )
+        })?;
+        let anchor_root = receipt.note.cached_anchor_root.ok_or_else(|| {
+            WalletError::InvalidSubtree(
+                "prepared receive receipt is missing cached_anchor_root".into(),
+            )
+        })?;
+        let mut verified_epoch_id = receipt.swap_response.epoch_id;
+        let mut verified_epoch_ts = receipt.swap_response.epoch_timestamp;
+        if anchor_root != receipt.swap_response.new_root {
+            let attested = receipt.attested_root.as_ref().ok_or_else(|| {
+                WalletError::InvalidAttestation(
+                    "prepared receive receipt cached_anchor_root differs from swap_response.new_root without an ML-DSA-65 attested_root".into(),
+                )
+            })?;
+            let verified_root = verify_merkle_root_checked(&info, attested.clone(), Some(tree_id))?;
+            if verified_root.anchor_root != anchor_root {
+                return Err(WalletError::InvalidSubtree(
+                    "prepared receive receipt attested_root does not match cached_anchor_root"
+                        .into(),
+                ));
+            }
+            verified_epoch_id = verified_epoch_id.max(verified_root.epoch_id);
+            verified_epoch_ts = verified_epoch_ts.max(verified_root.epoch_timestamp);
+        }
+        let path_arr = path.as_array()?;
+        if !verify_merkle_path(&cm, receipt.note.leaf_index, &path_arr, &anchor_root) {
+            return Err(WalletError::InvalidSubtree(
+                "prepared receive receipt Merkle path failed verification".into(),
+            ));
+        }
+
+        // Advance monotonic counter and retire counter from reservation pool.
+        let min_next = counter.checked_add(1).ok_or(CoreError::CounterExhausted)?;
+        self.data
+            .counters
+            .advance_to_at_least(&fed_id, tree_id, min_next);
+        let rkey = WalletData::reserved_receive_key(&fed_id, tree_id);
+        if let Some(list) = self.data.reserved_receive_counters.get_mut(&rkey) {
+            list.retain(|&c| c != counter);
+            if list.is_empty() {
+                self.data.reserved_receive_counters.remove(&rkey);
+            }
+        }
+
+        let (note, inserted) = self.insert_unspent_note_if_absent(
+            fed_id,
+            tree_id,
+            receipt.note.leaf_index,
+            receipt.note.amount,
+            BEARER_LOCK_HASH,
+            receipt.note.secret,
+            Some(counter),
+            path.clone(),
+            anchor_root,
+        );
+
+        // Advance attested epoch floors STRICTLY from ML-DSA-65 verified responses (never from
+        // unattested JSON fields on the receipt).
+        {
+            let rec = self.federation_rec_mut(&fed_id)?;
+            rec.last_attested_epoch_id = rec.last_attested_epoch_id.max(verified_epoch_id);
+            rec.last_attested_epoch_timestamp =
+                rec.last_attested_epoch_timestamp.max(verified_epoch_ts);
+        }
+
+        if !receipt.input_nullifiers.is_empty() {
+            let completed_rx_key = compute_completed_receive_key(
+                &fed_id,
+                receipt.in_tree_id,
+                &receipt.input_nullifiers,
+            );
+            self.record_completed_plain_receive(
+                completed_rx_key,
+                note.id.clone(),
+                receipt.swap_response.clone(),
+            );
+            for sent in self.data.sent_tokens.values_mut() {
+                if sent.fed_id == fed_id
+                    && sent.tree_id == receipt.in_tree_id
+                    && sent.state == SentTokenState::Unclaimed
+                    && receipt.input_nullifiers.contains(&sent.nullifier)
+                {
+                    sent.state = SentTokenState::ReclaimedBySelf;
+                }
+            }
+        }
+
+        self.save()?;
+        Ok((note, inserted))
+    }
+
+    /// Batch helper calling [`Self::import_prepared_receive`] for each receipt in order.
+    pub fn import_prepared_receives(
+        &mut self,
+        receipts: &[PreparedReceiveReceipt],
+    ) -> WalletResult<Vec<(WalletNote, bool)>> {
+        let mut results = Vec::with_capacity(receipts.len());
+        for receipt in receipts {
+            results.push(self.import_prepared_receive(receipt)?);
+        }
+        Ok(results)
     }
 
     // -----------------------------------------------------------------------
@@ -4948,6 +5037,13 @@ impl Wallet {
                     max_c,
                     MonotonicCounterTracker::RESTORE_SAFETY_MARGIN,
                 )?;
+                let rkey = WalletData::reserved_receive_key(fed_id, tree_id);
+                if let Some(reserved) = self.data.reserved_receive_counters.get_mut(&rkey) {
+                    reserved.retain(|&c| c > max_c);
+                    if reserved.is_empty() {
+                        self.data.reserved_receive_counters.remove(&rkey);
+                    }
+                }
                 next_counters.insert(tree_id, next_c);
             } else {
                 next_counters.insert(tree_id, self.data.counters.peek(fed_id, tree_id));
@@ -6034,186 +6130,429 @@ impl Wallet {
         let client = self.client_for(fed_id)?;
         let fed_key = hex::encode(fed_id);
         let info = self.federation_info(fed_id)?;
-
-        // Collect unique bucket indices once up front so multi-input swaps spanning multiple
-        // 1,024-leaf buckets fetch uncached buckets in parallel and verify each bucket's
-        // attestation once per bucket rather than once per input note.
-        let mut unique_buckets: Vec<u32> = Vec::new();
-        for spec in specs {
-            let b = spec.leaf_index / SUBTREE_BUCKET_SIZE;
-            if !unique_buckets.contains(&b) {
-                unique_buckets.push(b);
-            }
+        let mut cached_subtrees = self
+            .data
+            .federations
+            .get(&fed_key)
+            .map(|r| r.cached_subtrees.clone())
+            .unwrap_or_default();
+        let res = prepare_input_witnesses_for_fed(
+            &client,
+            &info,
+            &mut cached_subtrees,
+            fed_id,
+            in_tree_id,
+            specs,
+            known_root,
+            prefetched_subtrees,
+        )
+        .await;
+        if let Some(rec) = self.data.federations.get_mut(&fed_key) {
+            rec.cached_subtrees = cached_subtrees;
         }
-
-        let mut last_err = None;
-        for attempt in 0..SUBTREE_SYNC_MAX_ATTEMPTS {
-            let mut root_resp = match known_root {
-                Some(kr) if attempt == 0 && kr.tree_id == in_tree_id => kr.clone(),
-                _ => {
-                    let r = client.merkle_root(in_tree_id).await?;
-                    verify_merkle_root_checked(&info, r, Some(in_tree_id))?
-                }
-            };
-            let mut anchor_root = root_resp.anchor_root;
-
-            let mut bucket_cache: BTreeMap<u32, MerkleSubtreeResponse> = BTreeMap::new();
-            let mut from_disk_cache: BTreeSet<u32> = BTreeSet::new();
-            let mut to_fetch: Vec<u32> = Vec::new();
-
-            for &bucket_index in &unique_buckets {
-                if attempt == 0 {
-                    if let Some(sub) = prefetched_subtrees
-                        .and_then(|m| m.get(&bucket_index))
-                        .filter(|s| s.anchor_root == anchor_root)
-                    {
-                        bucket_cache.insert(bucket_index, sub.clone());
-                        continue;
-                    }
-                }
-                let sub_key = FederationRecord::subtree_key(in_tree_id, bucket_index);
-                let cached = self
-                    .data
-                    .federations
-                    .get(&fed_key)
-                    .and_then(|r| r.cached_subtrees.get(&sub_key))
-                    .filter(|s| {
-                        s.anchor_root == anchor_root && s.bucket_height == SUBTREE_BUCKET_HEIGHT
-                    })
-                    .cloned();
-                match cached {
-                    Some(s) => {
-                        from_disk_cache.insert(bucket_index);
-                        bucket_cache.insert(bucket_index, s);
-                    }
-                    None => to_fetch.push(bucket_index),
-                }
-            }
-
-            if to_fetch.len() == 1 {
-                let b = to_fetch[0];
-                let fresh = client.merkle_subtree(in_tree_id, b).await?;
-                bucket_cache.insert(b, fresh);
-            } else if to_fetch.len() > 1 {
-                let mut set = tokio::task::JoinSet::new();
-                for b in to_fetch {
-                    let c = client.clone();
-                    set.spawn(async move {
-                        let sub = c.merkle_subtree(in_tree_id, b).await?;
-                        Ok::<_, WalletError>((b, sub))
-                    });
-                }
-                while let Some(joined) = set.join_next().await {
-                    let (b, fresh) = joined.map_err(|e| {
-                        WalletError::Transport(format!("subtree fetch task join error: {e}"))
-                    })??;
-                    bucket_cache.insert(b, fresh);
-                }
-            }
-
-            // If all fetched buckets share a newer anchor_root than `root_resp` (e.g., concurrent
-            // append landed between `sync_federation` and `merkle_subtree`), refresh `root_resp`
-            // once in place instead of throwing away the fetched subtrees.
-            let first_sub_root = bucket_cache.values().next().map(|s| s.anchor_root);
-            if let Some(sr) = first_sub_root {
-                if sr != anchor_root && bucket_cache.values().all(|s| s.anchor_root == sr) {
-                    let fresh_root = client.merkle_root(in_tree_id).await?;
-                    root_resp = verify_merkle_root_checked(&info, fresh_root, Some(in_tree_id))?;
-                    anchor_root = root_resp.anchor_root;
-                }
-            }
-
-            // Verify each bucket's attestation BEFORE persisting anything to `rec.cached_subtrees`.
-            let mut mismatch = false;
-            for (&bucket_index, subtree) in &bucket_cache {
-                match verify_subtree_attestation_against_verified_root(&info, subtree, &root_resp) {
-                    Ok(()) => {}
-                    Err(err @ WalletError::InvalidSubtree(_)) => {
-                        if from_disk_cache.contains(&bucket_index) {
-                            let sub_key = FederationRecord::subtree_key(in_tree_id, bucket_index);
-                            if let Some(rec) = self.data.federations.get_mut(&fed_key) {
-                                rec.cached_subtrees.remove(&sub_key);
-                            }
-                        }
-                        last_err = Some(err);
-                        mismatch = true;
-                        break;
-                    }
-                    Err(err) => {
-                        if from_disk_cache.contains(&bucket_index) {
-                            let sub_key = FederationRecord::subtree_key(in_tree_id, bucket_index);
-                            if let Some(rec) = self.data.federations.get_mut(&fed_key) {
-                                rec.cached_subtrees.remove(&sub_key);
-                            }
-                        }
-                        return Err(err);
-                    }
-                }
-            }
-            if mismatch {
-                continue;
-            }
-
-            let mut witnesses = Vec::with_capacity(specs.len());
-            let mut nullifiers = Vec::with_capacity(specs.len());
-            let mut lock_hashes = Vec::with_capacity(specs.len());
-
-            for spec in specs {
-                let note_id = compute_note_id(&spec.secret);
-                let cm =
-                    compute_commitment(fed_id, in_tree_id, spec.amount, &spec.lock_hash, &note_id)?;
-                let nf = compute_nullifier(fed_id, in_tree_id, &cm, &spec.secret);
-                let bucket_index = spec.leaf_index / SUBTREE_BUCKET_SIZE;
-                let subtree = &bucket_cache[&bucket_index];
-
-                match extract_verified_subtree_path(subtree, spec.leaf_index, &cm) {
-                    Ok(path) => {
-                        witnesses.push(InputNoteWitness {
-                            secret: spec.secret,
-                            amount: spec.amount,
-                            leaf_index: spec.leaf_index,
-                            merkle_path: path.as_array()?,
-                        });
-                        nullifiers.push(nf);
-                        lock_hashes.push(spec.lock_hash);
-                    }
-                    Err(err @ WalletError::InvalidSubtree(_)) => {
-                        if from_disk_cache.contains(&bucket_index) {
-                            let sub_key = FederationRecord::subtree_key(in_tree_id, bucket_index);
-                            if let Some(rec) = self.data.federations.get_mut(&fed_key) {
-                                rec.cached_subtrees.remove(&sub_key);
-                            }
-                        }
-                        last_err = Some(err);
-                        mismatch = true;
-                        break;
-                    }
-                    Err(err) => return Err(err),
-                }
-            }
-
-            if !mismatch {
-                // Only cache canonical 1,024-leaf subtrees AFTER all attestations and Merkle paths
-                // have been cryptographically verified!
-                if let Some(rec) = self.data.federations.get_mut(&fed_key) {
-                    for (&bucket_index, subtree) in &bucket_cache {
-                        if !from_disk_cache.contains(&bucket_index)
-                            && subtree.anchor_root == anchor_root
-                            && subtree.bucket_height == SUBTREE_BUCKET_HEIGHT
-                        {
-                            let sub_key = FederationRecord::subtree_key(in_tree_id, bucket_index);
-                            rec.cached_subtrees.insert(sub_key, subtree.clone());
-                        }
-                    }
-                }
-                return Ok((witnesses, nullifiers, lock_hashes, anchor_root));
-            }
-        }
-
-        Err(last_err.unwrap_or_else(|| {
-            WalletError::InvalidSubtree("failed to fetch consistent input Merkle subtrees".into())
-        }))
+        res
     }
+}
+
+pub(crate) async fn fetch_quorum_verified_info_for_network(
+    network: Network,
+    client: &FederationClient,
+    expected_fed_id: Option<&Hash32>,
+) -> WalletResult<FederationInfo> {
+    if client.urls().len() == 1 {
+        let info = client.info_at(0).await?;
+        validate_single_info_for_network(network, &info, expected_fed_id)?;
+        return Ok(info);
+    }
+
+    let total_guardians = client.urls().len();
+    let mut set = spawn_guardian_fanout(client, |c, idx| async move { c.info_at(idx).await });
+    let mut valid_infos: Vec<FederationInfo> = Vec::new();
+    let mut completed = 0usize;
+    let mut last_err: Option<WalletError> = None;
+    while let Some(joined) = set.join_next().await {
+        completed += 1;
+        match joined {
+            Ok(Ok(info)) => {
+                if let Err(e) = validate_single_info_for_network(network, &info, expected_fed_id) {
+                    last_err = Some(e);
+                    continue;
+                }
+                valid_infos.push(info);
+                let remaining = total_guardians.saturating_sub(completed);
+                if let Some(chosen) =
+                    try_extract_quorum_info_with_remaining(&valid_infos, remaining)
+                {
+                    return Ok(chosen);
+                }
+            }
+            Ok(Err(e)) => last_err = Some(e),
+            Err(e) => {
+                last_err = Some(WalletError::Transport(format!("info task join error: {e}")));
+            }
+        }
+    }
+
+    if valid_infos.is_empty() {
+        return Err(last_err.unwrap_or_else(|| {
+            WalletError::Transport("all guardians failed /v1/info quorum query".into())
+        }));
+    }
+
+    if let Some(chosen) = try_extract_quorum_info(&valid_infos) {
+        return Ok(chosen);
+    }
+
+    let mut by_policy: BTreeMap<Hash32, Vec<&FederationInfo>> = BTreeMap::new();
+    for info in &valid_infos {
+        by_policy
+            .entry(federation_info_quorum_digest(info, false))
+            .or_default()
+            .push(info);
+    }
+
+    let group = by_policy
+        .into_values()
+        .find(|g| g.len() >= g[0].custody.threshold as usize)
+        .ok_or_else(|| {
+            WalletError::InvalidResponse(
+                "insufficient distinct guardians agreeing on /v1/info policy, guardian IDs, and fee schedule (< threshold M)".into(),
+            )
+        })?;
+
+    let mut tree_state_counts: BTreeMap<Hash32, (usize, u32, &FederationInfo)> = BTreeMap::new();
+    for &info in &group {
+        let key = federation_info_quorum_digest(info, true);
+        tree_state_counts
+            .entry(key)
+            .and_modify(|e| e.0 += 1)
+            .or_insert((1, info.trees.active_tree_id, info));
+    }
+    let threshold = group[0].custody.threshold as usize;
+    let disclosure_votes = group
+        .iter()
+        .filter(|info| info.htlc_preimage_disclosure)
+        .count();
+    let mut chosen = tree_state_counts
+        .into_values()
+        .max_by_key(|(count, active_tid, _)| (*count, *active_tid))
+        .map(|(_, _, info)| info.clone())
+        .ok_or_else(|| {
+            WalletError::InvalidResponse(
+                "no consistent /v1/info response matched quorum policy".into(),
+            )
+        })?;
+    chosen.htlc_preimage_disclosure = disclosure_votes >= threshold;
+    Ok(chosen)
+}
+
+pub(crate) fn validate_single_info_for_network(
+    network: Network,
+    info: &FederationInfo,
+    expected_fed_id: Option<&Hash32>,
+) -> WalletResult<()> {
+    if info.network != network {
+        return Err(WalletError::NetworkMismatch {
+            expected: network.to_string(),
+            actual: info.network.to_string(),
+        });
+    }
+    verify_federation_info(info)?;
+    if info
+        .trees
+        .retired_trees
+        .iter()
+        .any(|t| t.tree_id == info.trees.active_tree_id)
+    {
+        return Err(WalletError::InvalidFederation(format!(
+            "invalid /v1/info: active_tree_id {} also listed in retired_trees",
+            info.trees.active_tree_id
+        )));
+    }
+    if let Some(expected) = expected_fed_id {
+        if info.federation_id != *expected {
+            return Err(WalletError::InvalidFederation(
+                "gateway returned a different federation_id".into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn fetch_verified_subtree_path_for_fed(
+    client: &FederationClient,
+    info: &FederationInfo,
+    cached_subtrees: &mut BTreeMap<String, MerkleSubtreeResponse>,
+    tree_id: u32,
+    leaf_index: u32,
+    expected_cm: &Hash32,
+    preferred_guardian: Option<usize>,
+    known_root: Option<&VerifiedMerkleRoot>,
+) -> WalletResult<(
+    MerklePath,
+    Hash32,
+    MerkleSubtreeResponse,
+    VerifiedMerkleRoot,
+)> {
+    let bucket_index = leaf_index / SUBTREE_BUCKET_SIZE;
+    let sub_key = FederationRecord::subtree_key(tree_id, bucket_index);
+    let mut last_err = None;
+
+    for attempt in 0..SUBTREE_SYNC_MAX_ATTEMPTS {
+        let pref = if attempt == 0 {
+            preferred_guardian
+        } else {
+            None
+        };
+        let mut root_resp = match known_root {
+            Some(kr) if attempt == 0 && kr.tree_id == tree_id => kr.clone(),
+            _ => {
+                let r = client.merkle_root_preferring(tree_id, pref).await?;
+                verify_merkle_root_checked(info, r, Some(tree_id))?
+            }
+        };
+
+        let cached = cached_subtrees
+            .get(&sub_key)
+            .filter(|s| {
+                s.anchor_root == root_resp.anchor_root && s.bucket_height == SUBTREE_BUCKET_HEIGHT
+            })
+            .cloned();
+
+        let (subtree, from_cache) = match cached {
+            Some(s) => (s, true),
+            None => {
+                let fresh = client
+                    .merkle_subtree_preferring(tree_id, bucket_index, pref)
+                    .await?;
+                if fresh.anchor_root != root_resp.anchor_root {
+                    let r = client.merkle_root_preferring(tree_id, pref).await?;
+                    root_resp = verify_merkle_root_checked(info, r, Some(tree_id))?;
+                }
+                (fresh, false)
+            }
+        };
+
+        match verify_subtree_attestation_against_verified_root(info, &subtree, &root_resp)
+            .and_then(|()| extract_verified_subtree_path(&subtree, leaf_index, expected_cm))
+        {
+            Ok(path) => {
+                if !from_cache
+                    && subtree.anchor_root == root_resp.anchor_root
+                    && subtree.bucket_height == SUBTREE_BUCKET_HEIGHT
+                {
+                    cached_subtrees.insert(sub_key.clone(), subtree.clone());
+                }
+                let anchor_root = subtree.anchor_root;
+                return Ok((path, anchor_root, subtree, root_resp));
+            }
+            Err(err @ WalletError::InvalidSubtree(_)) => {
+                if from_cache {
+                    cached_subtrees.remove(&sub_key);
+                }
+                last_err = Some(err);
+            }
+            Err(err) => {
+                if from_cache {
+                    cached_subtrees.remove(&sub_key);
+                }
+                return Err(err);
+            }
+        }
+    }
+
+    Err(last_err.unwrap_or_else(|| {
+        WalletError::InvalidSubtree("failed to synchronize matching Merkle subtree".into())
+    }))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn prepare_input_witnesses_for_fed(
+    client: &FederationClient,
+    info: &FederationInfo,
+    cached_subtrees: &mut BTreeMap<String, MerkleSubtreeResponse>,
+    fed_id: &Hash32,
+    in_tree_id: u32,
+    specs: &[InputNoteSpec],
+    known_root: Option<&VerifiedMerkleRoot>,
+    prefetched_subtrees: Option<&BTreeMap<u32, MerkleSubtreeResponse>>,
+) -> WalletResult<(Vec<InputNoteWitness>, Vec<Hash32>, Vec<Hash32>, Hash32)> {
+    let mut unique_buckets: Vec<u32> = Vec::new();
+    for spec in specs {
+        let b = spec.leaf_index / SUBTREE_BUCKET_SIZE;
+        if !unique_buckets.contains(&b) {
+            unique_buckets.push(b);
+        }
+    }
+
+    let mut last_err = None;
+    for attempt in 0..SUBTREE_SYNC_MAX_ATTEMPTS {
+        let mut root_resp = match known_root {
+            Some(kr) if attempt == 0 && kr.tree_id == in_tree_id => kr.clone(),
+            _ => {
+                let r = client.merkle_root(in_tree_id).await?;
+                verify_merkle_root_checked(info, r, Some(in_tree_id))?
+            }
+        };
+        let mut anchor_root = root_resp.anchor_root;
+
+        let mut bucket_cache: BTreeMap<u32, MerkleSubtreeResponse> = BTreeMap::new();
+        let mut from_disk_cache: BTreeSet<u32> = BTreeSet::new();
+        let mut to_fetch: Vec<u32> = Vec::new();
+
+        for &bucket_index in &unique_buckets {
+            if attempt == 0 {
+                if let Some(sub) = prefetched_subtrees
+                    .and_then(|m| m.get(&bucket_index))
+                    .filter(|s| s.anchor_root == anchor_root)
+                {
+                    bucket_cache.insert(bucket_index, sub.clone());
+                    continue;
+                }
+            }
+            let sub_key = FederationRecord::subtree_key(in_tree_id, bucket_index);
+            let cached = cached_subtrees
+                .get(&sub_key)
+                .filter(|s| {
+                    s.anchor_root == anchor_root && s.bucket_height == SUBTREE_BUCKET_HEIGHT
+                })
+                .cloned();
+            match cached {
+                Some(s) => {
+                    from_disk_cache.insert(bucket_index);
+                    bucket_cache.insert(bucket_index, s);
+                }
+                None => to_fetch.push(bucket_index),
+            }
+        }
+
+        if to_fetch.len() == 1 {
+            let b = to_fetch[0];
+            let fresh = client.merkle_subtree(in_tree_id, b).await?;
+            bucket_cache.insert(b, fresh);
+        } else if to_fetch.len() > 1 {
+            let mut set = tokio::task::JoinSet::new();
+            for b in to_fetch {
+                let c = client.clone();
+                set.spawn(async move {
+                    let sub = c.merkle_subtree(in_tree_id, b).await?;
+                    Ok::<_, WalletError>((b, sub))
+                });
+            }
+            while let Some(joined) = set.join_next().await {
+                let (b, fresh) = joined.map_err(|e| {
+                    WalletError::Transport(format!("subtree fetch task join error: {e}"))
+                })??;
+                bucket_cache.insert(b, fresh);
+            }
+        }
+
+        let first_sub_root = bucket_cache.values().next().map(|s| s.anchor_root);
+        if let Some(sr) = first_sub_root {
+            if sr != anchor_root && bucket_cache.values().all(|s| s.anchor_root == sr) {
+                let fresh_root = client.merkle_root(in_tree_id).await?;
+                root_resp = verify_merkle_root_checked(info, fresh_root, Some(in_tree_id))?;
+                anchor_root = root_resp.anchor_root;
+            }
+        }
+
+        let mut mismatch = false;
+        for (&bucket_index, subtree) in &bucket_cache {
+            match verify_subtree_attestation_against_verified_root(info, subtree, &root_resp) {
+                Ok(()) => {}
+                Err(err @ WalletError::InvalidSubtree(_)) => {
+                    if from_disk_cache.contains(&bucket_index) {
+                        let sub_key = FederationRecord::subtree_key(in_tree_id, bucket_index);
+                        cached_subtrees.remove(&sub_key);
+                    }
+                    last_err = Some(err);
+                    mismatch = true;
+                    break;
+                }
+                Err(err) => {
+                    if from_disk_cache.contains(&bucket_index) {
+                        let sub_key = FederationRecord::subtree_key(in_tree_id, bucket_index);
+                        cached_subtrees.remove(&sub_key);
+                    }
+                    return Err(err);
+                }
+            }
+        }
+        if mismatch {
+            continue;
+        }
+
+        let mut witnesses = Vec::with_capacity(specs.len());
+        let mut nullifiers = Vec::with_capacity(specs.len());
+        let mut lock_hashes = Vec::with_capacity(specs.len());
+
+        for spec in specs {
+            let note_id = compute_note_id(&spec.secret);
+            let cm =
+                compute_commitment(fed_id, in_tree_id, spec.amount, &spec.lock_hash, &note_id)?;
+            let nf = compute_nullifier(fed_id, in_tree_id, &cm, &spec.secret);
+            let bucket_index = spec.leaf_index / SUBTREE_BUCKET_SIZE;
+            let subtree = &bucket_cache[&bucket_index];
+
+            match extract_verified_subtree_path(subtree, spec.leaf_index, &cm) {
+                Ok(path) => {
+                    witnesses.push(InputNoteWitness {
+                        secret: spec.secret,
+                        amount: spec.amount,
+                        leaf_index: spec.leaf_index,
+                        merkle_path: path.as_array()?,
+                    });
+                    nullifiers.push(nf);
+                    lock_hashes.push(spec.lock_hash);
+                }
+                Err(err @ WalletError::InvalidSubtree(_)) => {
+                    if from_disk_cache.contains(&bucket_index) {
+                        let sub_key = FederationRecord::subtree_key(in_tree_id, bucket_index);
+                        cached_subtrees.remove(&sub_key);
+                    }
+                    last_err = Some(err);
+                    mismatch = true;
+                    break;
+                }
+                Err(err) => return Err(err),
+            }
+        }
+
+        if !mismatch {
+            for (&bucket_index, subtree) in &bucket_cache {
+                if !from_disk_cache.contains(&bucket_index)
+                    && subtree.anchor_root == anchor_root
+                    && subtree.bucket_height == SUBTREE_BUCKET_HEIGHT
+                {
+                    let sub_key = FederationRecord::subtree_key(in_tree_id, bucket_index);
+                    cached_subtrees.insert(sub_key, subtree.clone());
+                }
+            }
+            return Ok((witnesses, nullifiers, lock_hashes, anchor_root));
+        }
+    }
+
+    Err(last_err.unwrap_or_else(|| {
+        WalletError::InvalidSubtree("failed to fetch consistent input Merkle subtrees".into())
+    }))
+}
+
+pub(crate) fn derive_output_from_secret(
+    secret: Zeroizing<Hash32>,
+    fed_id: &Hash32,
+    tree_id: u32,
+    amount: u64,
+) -> WalletResult<DerivedHdOutput> {
+    let note_id = compute_note_id(&secret);
+    let commitment = compute_commitment(fed_id, tree_id, amount, &BEARER_LOCK_HASH, &note_id)?;
+    let recovery_hint = encrypt_recovery_hint(&secret, amount, &BEARER_LOCK_HASH)?;
+    Ok(DerivedHdOutput {
+        secret,
+        note_id,
+        commitment,
+        recovery_hint,
+    })
 }
 
 fn derive_hd_output(
@@ -6224,15 +6563,7 @@ fn derive_hd_output(
     amount: u64,
 ) -> WalletResult<DerivedHdOutput> {
     let secret = derive_note_secret(master_seed, fed_id, tree_id, counter);
-    let note_id = compute_note_id(&secret);
-    let commitment = compute_commitment(fed_id, tree_id, amount, &BEARER_LOCK_HASH, &note_id)?;
-    let recovery_hint = encrypt_recovery_hint(&secret, amount, &BEARER_LOCK_HASH)?;
-    Ok(DerivedHdOutput {
-        secret,
-        note_id,
-        commitment,
-        recovery_hint,
-    })
+    derive_output_from_secret(secret, fed_id, tree_id, amount)
 }
 
 fn current_unix_secs(fallback: u64) -> u64 {
@@ -6435,7 +6766,7 @@ where
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn prove_and_build_swap(
+pub(crate) async fn prove_and_build_swap(
     federation_id: Hash32,
     request_id: String,
     in_tree_id: u32,
@@ -6480,7 +6811,7 @@ async fn prove_and_build_swap(
     })
 }
 
-fn validate_swap_fee(swap_fee: u64) -> WalletResult<()> {
+pub(crate) fn validate_swap_fee(swap_fee: u64) -> WalletResult<()> {
     if swap_fee > MAX_REASONABLE_SWAP_FEE_GRAINS {
         return Err(WalletError::InvalidResponse(format!(
             "swap_fee_grains {swap_fee} exceeds client safety ceiling {MAX_REASONABLE_SWAP_FEE_GRAINS}"
@@ -6505,7 +6836,7 @@ fn ensure_no_wallet(store: &WalletStore) -> WalletResult<()> {
     }
 }
 
-fn evict_oldest_if_over<V, K: Ord>(
+pub(crate) fn evict_oldest_if_over<V, K: Ord>(
     map: &mut BTreeMap<String, V>,
     max_len: usize,
     key_fn: impl Fn(&V) -> K,
@@ -6560,7 +6891,7 @@ fn extract_htlc_checkstate_entry(
     Ok((st, None))
 }
 
-async fn fetch_attested_latest_root_with_client(
+pub(crate) async fn fetch_attested_latest_root_with_client(
     client: &FederationClient,
     info: &FederationInfo,
 ) -> WalletResult<VerifiedMerkleRoot> {
@@ -6854,7 +7185,7 @@ fn federation_info_quorum_digest(info: &FederationInfo, include_trees: bool) -> 
 
 /// Ensure a speculatively verified root (verified against `cached_info` during parallel sync) is
 /// also valid under the freshly fetched `info` whenever guardian signing metadata changed.
-fn reverify_root_if_guardians_changed(
+pub(crate) fn reverify_root_if_guardians_changed(
     info: &FederationInfo,
     cached_info: &FederationInfo,
     spec_root: VerifiedMerkleRoot,
@@ -6916,6 +7247,15 @@ fn try_extract_quorum_info_with_remaining(
     None
 }
 
+pub(crate) fn derive_receive_request_id_from_secret(secret: &Hash32, nf0: &Hash32) -> String {
+    let note_id = compute_note_id(secret);
+    let mut h = blake3::Hasher::new();
+    h.update(b"scruple-wallet-receive-req-v1");
+    h.update(nf0);
+    h.update(&note_id);
+    format!("rx_{}", hex::encode(&h.finalize().as_bytes()[..12]))
+}
+
 fn derive_receive_request_id(
     master_seed: &[u8; 64],
     fed_id: &Hash32,
@@ -6924,12 +7264,7 @@ fn derive_receive_request_id(
     nf0: &Hash32,
 ) -> String {
     let secret = derive_note_secret(master_seed, fed_id, out_tree_id, counter);
-    let note_id = compute_note_id(&secret);
-    let mut h = blake3::Hasher::new();
-    h.update(b"scruple-wallet-receive-req-v1");
-    h.update(nf0);
-    h.update(&note_id);
-    format!("rx_{}", hex::encode(&h.finalize().as_bytes()[..12]))
+    derive_receive_request_id_from_secret(&secret, nf0)
 }
 
 fn mint_quote_state_rank(state: MintQuoteState) -> u8 {
@@ -6943,7 +7278,7 @@ fn mint_quote_state_rank(state: MintQuoteState) -> u8 {
     }
 }
 
-fn is_tree_rotation_rejection(err: &WalletError) -> bool {
+pub(crate) fn is_tree_rotation_rejection(err: &WalletError) -> bool {
     match err {
         WalletError::Api { status, detail, .. } if *status == 400 || *status == 409 => {
             let lower = detail.to_ascii_lowercase();
@@ -7011,7 +7346,7 @@ pub fn build_padded_restore_batch(real_tags: &[HintTag]) -> Vec<HintTag> {
     out
 }
 
-fn compute_completed_receive_key(
+pub(crate) fn compute_completed_receive_key(
     fed_id: &Hash32,
     in_tree_id: u32,
     nullifiers: &[Hash32],

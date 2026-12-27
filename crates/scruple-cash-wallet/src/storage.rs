@@ -15,6 +15,7 @@ use chacha20poly1305::aead::{Aead, KeyInit};
 use chacha20poly1305::{ChaCha20Poly1305, Key, Nonce};
 use rand::rngs::OsRng;
 use rand::RngCore;
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
@@ -570,6 +571,11 @@ pub struct WalletData {
     /// Monotonic per-federation counter for per-quote SQIsign mint claim key derivation.
     #[serde(default)]
     pub mint_claim_counters: BTreeMap<String, u32>,
+    /// Reserved SIP-0002 prepared receive counters per `"{fed_id_hex}:{tree_id}"` (Issue #24).
+    /// Stores ONLY counter indices (never raw secrets) so repeated `prepare_receive_secrets()`
+    /// calls refill unused slots without blindly advancing `counters` and creating restore gaps.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub reserved_receive_counters: BTreeMap<String, Vec<u32>>,
     #[serde(default)]
     pub next_local_seq: u64,
 }
@@ -634,6 +640,7 @@ impl WalletData {
             completed_receives: BTreeMap::new(),
             htlc_secrets: BTreeMap::new(),
             mint_claim_counters: BTreeMap::new(),
+            reserved_receive_counters: BTreeMap::new(),
             next_local_seq: 1,
         }
     }
@@ -668,8 +675,14 @@ impl WalletData {
             completed_receives: BTreeMap::new(),
             htlc_secrets: BTreeMap::new(),
             mint_claim_counters: BTreeMap::new(),
+            reserved_receive_counters: BTreeMap::new(),
             next_local_seq: 1,
         }
+    }
+
+    /// Canonical key in [`Self::reserved_receive_counters`] for `(fed_id, tree_id)`.
+    pub fn reserved_receive_key(fed_id: &Hash32, tree_id: u32) -> String {
+        format!("{}:{tree_id}", hex::encode(fed_id))
     }
 
     /// Return `true` if this wallet is backed by a SIP-0003 sub-seed rather than a master mnemonic.
@@ -720,9 +733,9 @@ impl WalletData {
 
 #[derive(Debug, Deserialize)]
 #[serde(tag = "format", rename_all = "snake_case")]
-enum DiskEnvelope {
+enum DiskEnvelope<T> {
     Plain {
-        data: Box<WalletData>,
+        data: Box<T>,
     },
     /// Legacy pre-Argon2id BLAKE3-KDF envelope (read-only backward compatibility).
     EncryptedChaCha20Poly1305 {
@@ -743,9 +756,9 @@ enum DiskEnvelope {
 
 #[derive(Serialize)]
 #[serde(tag = "format", rename_all = "snake_case")]
-enum DiskEnvelopeRef<'a> {
+enum DiskEnvelopeRef<'a, T> {
     Plain {
-        data: &'a WalletData,
+        data: &'a T,
     },
     EncryptedArgon2idChaCha20Poly1305 {
         salt_hex: String,
@@ -965,8 +978,13 @@ impl WalletDirLock {
     /// Release the lock after creating, importing or restoring a wallet failed, and remove what
     /// taking it created, the lock file and an empty new folder, unless a wallet was saved there.
     pub fn discard_if_unused(self) {
-        let wallet_saved = fs::symlink_metadata(self.dir.join(WALLET_STATE_FILE)).is_ok();
-        if !wallet_saved {
+        self.discard_if_unused_for(WALLET_STATE_FILE);
+    }
+
+    /// Release the lock and remove what taking it created unless `state_file` exists in the folder.
+    pub(crate) fn discard_if_unused_for(self, state_file: &str) {
+        let state_saved = fs::symlink_metadata(self.dir.join(state_file)).is_ok();
+        if !state_saved {
             if self.created_file {
                 let _ = fs::remove_file(self.dir.join(WALLET_LOCK_FILE));
             }
@@ -1018,8 +1036,16 @@ fn lock_file_options(create_new: bool) -> OpenOptions {
 
 impl WalletStore {
     pub fn new(wallet_dir: impl AsRef<Path>, passphrase: Option<String>) -> Self {
+        Self::with_file_name(wallet_dir, WALLET_STATE_FILE, passphrase)
+    }
+
+    pub(crate) fn with_file_name(
+        dir: impl AsRef<Path>,
+        file_name: &str,
+        passphrase: Option<String>,
+    ) -> Self {
         Self {
-            path: wallet_dir.as_ref().join(WALLET_STATE_FILE),
+            path: dir.as_ref().join(file_name),
             passphrase: passphrase.filter(|p| !p.is_empty()).map(Zeroizing::new),
             cached_key: Arc::new(Mutex::new(None)),
         }
@@ -1054,6 +1080,10 @@ impl WalletStore {
     }
 
     pub fn save(&self, data: &WalletData) -> WalletResult<()> {
+        self.save_json(data)
+    }
+
+    pub(crate) fn save_json<T: Serialize>(&self, data: &T) -> WalletResult<()> {
         if let Some(parent) = self.path.parent() {
             fs::create_dir_all(parent).map_err(|e| WalletError::Storage(e.to_string()))?;
         }
@@ -1086,10 +1116,14 @@ impl WalletStore {
         // Unique per-process/per-save temp file so concurrent saves never truncate each other (#5).
         let rand_suffix = OsRng.next_u64();
         let pid = std::process::id();
-        let tmp = self.path.with_file_name(format!(
-            ".{}.{pid}.{rand_suffix:016x}.tmp",
-            WALLET_STATE_FILE
-        ));
+        let base_name = self
+            .path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or(WALLET_STATE_FILE);
+        let tmp = self
+            .path
+            .with_file_name(format!(".{base_name}.{pid}.{rand_suffix:016x}.tmp"));
         {
             let mut opts = OpenOptions::new();
             opts.create_new(true).write(true);
@@ -1124,13 +1158,17 @@ impl WalletStore {
     }
 
     pub fn load(&self) -> WalletResult<WalletData> {
+        self.load_json()
+    }
+
+    pub(crate) fn load_json<T: DeserializeOwned>(&self) -> WalletResult<T> {
         let bytes = Zeroizing::new(fs::read(&self.path).map_err(|e| {
             WalletError::Storage(format!(
                 "failed to open wallet at {}: {e}",
                 self.path.display()
             ))
         })?);
-        let envelope: DiskEnvelope = serde_json::from_slice(bytes.as_slice())
+        let envelope: DiskEnvelope<T> = serde_json::from_slice(bytes.as_slice())
             .map_err(|e| WalletError::Storage(format!("corrupt wallet file: {e}")))?;
 
         let (salt_hex, nonce_hex, ciphertext_hex, argon2_params) = match envelope {
@@ -1180,7 +1218,7 @@ impl WalletStore {
             }
             (None, None) => derive_wallet_enc_key_legacy(pass.as_str(), &salt),
         };
-        let data = decrypt_wallet_json(&key, &nonce, &ct)?;
+        let data = decrypt_json_value(&key, &nonce, &ct)?;
         if let Ok(mut guard) = self.cached_key.lock() {
             if current_argon2 {
                 let prev_saves = guard
@@ -1279,7 +1317,11 @@ fn decode_encrypted_fields(
     Ok((salt, nonce, ct))
 }
 
-fn decrypt_wallet_json(key: &[u8; 32], nonce: &[u8; 12], ct: &[u8]) -> WalletResult<WalletData> {
+fn decrypt_json_value<T: DeserializeOwned>(
+    key: &[u8; 32],
+    nonce: &[u8; 12],
+    ct: &[u8],
+) -> WalletResult<T> {
     let cipher = ChaCha20Poly1305::new(Key::from_slice(key));
     let pt = Zeroizing::new(cipher.decrypt(Nonce::from_slice(nonce), ct).map_err(|_| {
         WalletError::Crypto("wallet decryption failed (wrong passphrase or tampered file)".into())
