@@ -883,6 +883,8 @@ internal interface UniffiForeignFutureCompleteVoid : com.sun.jna.Callback {
 
 
 
+
+
 // For large crates we prevent `MethodTooLargeException` (see #2340)
 // N.B. the name of the extension is very misleading, since it is 
 // rather `InterfaceTooLargeException`, caused by too many methods 
@@ -977,6 +979,8 @@ fun uniffi_scruple_cash_ffi_checksum_method_ffiwallet_derive_sub_seed_token(
 fun uniffi_scruple_cash_ffi_checksum_method_ffiwallet_dismiss_sent_token(
 ): Short
 fun uniffi_scruple_cash_ffi_checksum_method_ffiwallet_execute_pending_melt(
+): Short
+fun uniffi_scruple_cash_ffi_checksum_method_ffiwallet_htlc_check_preimage(
 ): Short
 fun uniffi_scruple_cash_ffi_checksum_method_ffiwallet_htlc_claim(
 ): Short
@@ -1146,6 +1150,8 @@ fun uniffi_scruple_cash_ffi_fn_method_ffiwallet_derive_sub_seed_token(`ptr`: Poi
 fun uniffi_scruple_cash_ffi_fn_method_ffiwallet_dismiss_sent_token(`ptr`: Pointer,`sentId`: RustBuffer.ByValue,
 ): Long
 fun uniffi_scruple_cash_ffi_fn_method_ffiwallet_execute_pending_melt(`ptr`: Pointer,`quoteId`: RustBuffer.ByValue,
+): Long
+fun uniffi_scruple_cash_ffi_fn_method_ffiwallet_htlc_check_preimage(`ptr`: Pointer,`token`: RustBuffer.ByValue,
 ): Long
 fun uniffi_scruple_cash_ffi_fn_method_ffiwallet_htlc_claim(`ptr`: Pointer,`token`: RustBuffer.ByValue,`preimageHex`: RustBuffer.ByValue,
 ): Long
@@ -1519,6 +1525,9 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_scruple_cash_ffi_checksum_method_ffiwallet_execute_pending_melt() != 51702.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_scruple_cash_ffi_checksum_method_ffiwallet_htlc_check_preimage() != 5149.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_scruple_cash_ffi_checksum_method_ffiwallet_htlc_claim() != 17199.toShort()) {
@@ -2670,6 +2679,12 @@ public interface FfiWalletInterface {
     suspend fun `executePendingMelt`(`quoteId`: kotlin.String): FfiMeltSubmission
     
     /**
+     * Ask the federation whether an HTLC (`0x02` or `0x03`) `scashA...` note has been claimed, and
+     * return the preimage if so. The preimage is checked against the note's hash lock.
+     */
+    suspend fun `htlcCheckPreimage`(`token`: kotlin.String): FfiHtlcPreimageStatus
+    
+    /**
      * Claim an incoming HTLC (BLAKE3 `0x02` or SHA-256 `0x03`) `scashA...` note by supplying the
      * 32-byte preimage hex.
      */
@@ -3158,6 +3173,31 @@ open class FfiWallet: Disposable, AutoCloseable, FfiWalletInterface
         { future -> UniffiLib.INSTANCE.ffi_scruple_cash_ffi_rust_future_free_rust_buffer(future) },
         // lift function
         { FfiConverterTypeFfiMeltSubmission.lift(it) },
+        // Error FFI converter
+        FfiWalletException.ErrorHandler,
+    )
+    }
+
+    
+    /**
+     * Ask the federation whether an HTLC (`0x02` or `0x03`) `scashA...` note has been claimed, and
+     * return the preimage if so. The preimage is checked against the note's hash lock.
+     */
+    @Throws(FfiWalletException::class)
+    @Suppress("ASSIGNED_BUT_NEVER_ACCESSED_VARIABLE")
+    override suspend fun `htlcCheckPreimage`(`token`: kotlin.String) : FfiHtlcPreimageStatus {
+        return uniffiRustCallAsync(
+        callWithPointer { thisPtr ->
+            UniffiLib.INSTANCE.uniffi_scruple_cash_ffi_fn_method_ffiwallet_htlc_check_preimage(
+                thisPtr,
+                FfiConverterString.lower(`token`),
+            )
+        },
+        { future, callback, continuation -> UniffiLib.INSTANCE.ffi_scruple_cash_ffi_rust_future_poll_rust_buffer(future, callback, continuation) },
+        { future, continuation -> UniffiLib.INSTANCE.ffi_scruple_cash_ffi_rust_future_complete_rust_buffer(future, continuation) },
+        { future -> UniffiLib.INSTANCE.ffi_scruple_cash_ffi_rust_future_free_rust_buffer(future) },
+        // lift function
+        { FfiConverterTypeFfiHtlcPreimageStatus.lift(it) },
         // Error FFI converter
         FfiWalletException.ErrorHandler,
     )
@@ -4332,7 +4372,8 @@ data class FfiFederationInfo (
     val `meltTimeoutSecs`: kotlin.ULong, 
     val `epochId`: kotlin.ULong, 
     val `epochTimestamp`: kotlin.ULong, 
-    val `supportedLockTags`: kotlin.ByteArray
+    val `supportedLockTags`: kotlin.ByteArray, 
+    val `htlcPreimageDisclosure`: kotlin.Boolean
 ) {
     
     companion object
@@ -4368,6 +4409,7 @@ public object FfiConverterTypeFfiFederationInfo: FfiConverterRustBuffer<FfiFeder
             FfiConverterULong.read(buf),
             FfiConverterULong.read(buf),
             FfiConverterByteArray.read(buf),
+            FfiConverterBoolean.read(buf),
         )
     }
 
@@ -4395,7 +4437,8 @@ public object FfiConverterTypeFfiFederationInfo: FfiConverterRustBuffer<FfiFeder
             FfiConverterULong.allocationSize(value.`meltTimeoutSecs`) +
             FfiConverterULong.allocationSize(value.`epochId`) +
             FfiConverterULong.allocationSize(value.`epochTimestamp`) +
-            FfiConverterByteArray.allocationSize(value.`supportedLockTags`)
+            FfiConverterByteArray.allocationSize(value.`supportedLockTags`) +
+            FfiConverterBoolean.allocationSize(value.`htlcPreimageDisclosure`)
     )
 
     override fun write(value: FfiFederationInfo, buf: ByteBuffer) {
@@ -4423,6 +4466,7 @@ public object FfiConverterTypeFfiFederationInfo: FfiConverterRustBuffer<FfiFeder
             FfiConverterULong.write(value.`epochId`, buf)
             FfiConverterULong.write(value.`epochTimestamp`, buf)
             FfiConverterByteArray.write(value.`supportedLockTags`, buf)
+            FfiConverterBoolean.write(value.`htlcPreimageDisclosure`, buf)
     }
 }
 
@@ -5990,6 +6034,115 @@ public object FfiConverterTypeFfiFederationStatus: FfiConverterRustBuffer<FfiFed
 
     override fun write(value: FfiFederationStatus, buf: ByteBuffer) {
         buf.putInt(value.ordinal + 1)
+    }
+}
+
+
+
+
+
+/**
+ * What a federation says about an HTLC note, and its preimage once the receiver has claimed it.
+ */
+sealed class FfiHtlcPreimageStatus {
+    
+    object Unspent : FfiHtlcPreimageStatus()
+    
+    
+    object Pending : FfiHtlcPreimageStatus()
+    
+    
+    data class Claimed(
+        val `preimageHex`: kotlin.String) : FfiHtlcPreimageStatus() {
+        companion object
+    }
+    
+    object SpentWithoutPreimage : FfiHtlcPreimageStatus()
+    
+    
+    object Pruned : FfiHtlcPreimageStatus()
+    
+    
+
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeFfiHtlcPreimageStatus : FfiConverterRustBuffer<FfiHtlcPreimageStatus>{
+    override fun read(buf: ByteBuffer): FfiHtlcPreimageStatus {
+        return when(buf.getInt()) {
+            1 -> FfiHtlcPreimageStatus.Unspent
+            2 -> FfiHtlcPreimageStatus.Pending
+            3 -> FfiHtlcPreimageStatus.Claimed(
+                FfiConverterString.read(buf),
+                )
+            4 -> FfiHtlcPreimageStatus.SpentWithoutPreimage
+            5 -> FfiHtlcPreimageStatus.Pruned
+            else -> throw RuntimeException("invalid enum value, something is very wrong!!")
+        }
+    }
+
+    override fun allocationSize(value: FfiHtlcPreimageStatus) = when(value) {
+        is FfiHtlcPreimageStatus.Unspent -> {
+            // Add the size for the Int that specifies the variant plus the size needed for all fields
+            (
+                4UL
+            )
+        }
+        is FfiHtlcPreimageStatus.Pending -> {
+            // Add the size for the Int that specifies the variant plus the size needed for all fields
+            (
+                4UL
+            )
+        }
+        is FfiHtlcPreimageStatus.Claimed -> {
+            // Add the size for the Int that specifies the variant plus the size needed for all fields
+            (
+                4UL
+                + FfiConverterString.allocationSize(value.`preimageHex`)
+            )
+        }
+        is FfiHtlcPreimageStatus.SpentWithoutPreimage -> {
+            // Add the size for the Int that specifies the variant plus the size needed for all fields
+            (
+                4UL
+            )
+        }
+        is FfiHtlcPreimageStatus.Pruned -> {
+            // Add the size for the Int that specifies the variant plus the size needed for all fields
+            (
+                4UL
+            )
+        }
+    }
+
+    override fun write(value: FfiHtlcPreimageStatus, buf: ByteBuffer) {
+        when(value) {
+            is FfiHtlcPreimageStatus.Unspent -> {
+                buf.putInt(1)
+                Unit
+            }
+            is FfiHtlcPreimageStatus.Pending -> {
+                buf.putInt(2)
+                Unit
+            }
+            is FfiHtlcPreimageStatus.Claimed -> {
+                buf.putInt(3)
+                FfiConverterString.write(value.`preimageHex`, buf)
+                Unit
+            }
+            is FfiHtlcPreimageStatus.SpentWithoutPreimage -> {
+                buf.putInt(4)
+                Unit
+            }
+            is FfiHtlcPreimageStatus.Pruned -> {
+                buf.putInt(5)
+                Unit
+            }
+        }.let { /* this makes the `when` an expression, which ensures it is exhaustive */ }
     }
 }
 

@@ -1,6 +1,9 @@
 package money.scruple.ecash
 
+import com.sun.net.httpserver.HttpServer
 import java.io.File
+import java.net.InetAddress
+import java.net.InetSocketAddress
 import java.nio.file.Files
 import kotlinx.coroutines.test.runTest
 import money.scruple.ecash.ffi.FfiConverterTypeFfiFederationInfo
@@ -245,66 +248,7 @@ class ScrupleWalletSdkTest {
                     "counters": { "next_counters": {} },
                     "send_counters": { "next_counters": {} },
                     "federations": {
-                      "$fedId": {
-                        "info": {
-                          "federation_id": "$fedId",
-                          "network": "devnet",
-                          "suite_id": 1,
-                          "status": "ACTIVE",
-                          "migration_target_fed_id": null,
-                          "migration_deadline_unix": null,
-                          "custody": {
-                            "mode": "single_node_dev",
-                            "threshold": 1,
-                            "guardians_total": 1,
-                            "guardians": [],
-                            "cold_vault_addrs": [],
-                            "hot_pool_addrs": [],
-                            "hot_pool_cap_grains": 0,
-                            "hot_hourly_rate_limit_grains": 0,
-                            "hot_daily_rate_limit_grains": 0,
-                            "hot_refill_threshold_grains": 0
-                          },
-                          "trees": {
-                            "active_tree_id": 1,
-                            "retired_trees": [
-                              {
-                                "tree_id": 0,
-                                "final_root": "${"aa".repeat(32)}",
-                                "leaf_count": 16,
-                                "retired_at_epoch": 10,
-                                "sunset_unix": 1800000000
-                              }
-                            ]
-                          },
-                          "fees": {
-                            "swap_fee_grains": 100,
-                            "min_melt_fee_reserve_grains": 5000
-                          },
-                          "limits": {
-                            "min_mint_grains": 5000,
-                            "max_mint_grains": 1000000000,
-                            "min_melt_grains": 5000,
-                            "max_melt_grains": 1000000000,
-                            "max_stark_proof_bytes": 524288
-                          },
-                          "l1_policy": {
-                            "standard_confirmations": 6,
-                            "fast_confirmations": null,
-                            "fast_mint_max_grains": 0,
-                            "melt_batch_interval_secs": 300,
-                            "melt_timeout_secs": 3600,
-                            "late_deposit_monitor_secs": 86400
-                          },
-                          "epoch_id": 42,
-                          "epoch_timestamp": 1700000000
-                        },
-                        "guardian_urls": ["https://g1.devnet.example"],
-                        "soft_balance_cap_grains": 500000000,
-                        "cached_subtrees": {},
-                        "last_attested_epoch_id": 42,
-                        "last_attested_epoch_timestamp": 1700000000
-                      }
+                      "$fedId": ${federationRecordJson(fedId, "https://g1.devnet.example")}
                     },
                     "notes": [
                       {
@@ -451,6 +395,10 @@ class ScrupleWalletSdkTest {
                 val liftedInfo = FfiConverterTypeFfiFederationInfo.lift(FfiConverterTypeFfiFederationInfo.lower(sha256Info))
                 assertEquals(listOf(1, 2, 3), liftedInfo.toDomain().supportedLockTags)
                 assertTrue(liftedInfo.toDomain().supportsSha256Htlc)
+
+                assertFalse(legacyInfo.toDomain().htlcPreimageDisclosure)
+                val disclosingInfo = legacyInfo.copy(htlcPreimageDisclosure = true)
+                assertTrue(FfiConverterTypeFfiFederationInfo.lift(FfiConverterTypeFfiFederationInfo.lower(disclosingInfo)).toDomain().htlcPreimageDisclosure)
 
                 val snapBal = snap.balances.single()
                 assertEquals(fedId, snapBal.federationId)
@@ -1080,4 +1028,137 @@ class ScrupleWalletSdkTest {
             rootDir.deleteRecursively()
         }
     }
+
+    /** A wallet with a real HTLC token, asking a mint played by a local HTTP server. */
+    @Test
+    fun checkHtlcPreimageReadsTheMintsAnswer() = runTest {
+        val fedId = "11".repeat(32)
+        val preimage = "77".repeat(32)
+        // On federation 11.., locked with tag 0x03 to SHA256(77..), and the same note without a lock.
+        val htlcToken = "scashAAQERERERERERERERERERERERERERERERERERERERERERERlodHRwczovL2cxLmRldm5ldC5leGFtcGxlAAEBB6jDAQFVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVc8BA-KUQuYa01Tlywgx4ug1no-1DPAkrVqPQHyPneY733NxIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiII-FNlAAAAADMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzoZU4ng"
+        val bearerToken = "scashAAQERERERERERERERERERERERERERERERERERERERERERERlodHRwczovL2cxLmRldm5ldC5leGFtcGxlAAEBB6jDAQBVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVRRwvh0"
+        val note = ScrupleToken.inspect(htlcToken).notes.single()
+        assertEquals(ScrupleHtlc.computeSha256DigestHex(preimage), assertIs<TokenLockInfo.HtlcSha256>(note.lock).paymentHashHex)
+
+        // What the mint says about the note. It says UNSPENT about the decoys the wallet adds.
+        var state = "UNSPENT"
+        var revealed: String? = null
+        val server = HttpServer.create(InetSocketAddress(InetAddress.getLoopbackAddress(), 0), 0)
+        server.createContext("/v1/checkstate") { exchange ->
+            val request = exchange.requestBody.readBytes().decodeToString()
+            val asked = Regex("[0-9a-f]{64}").findAll(request).map { it.value }.toList()
+            val states = asked.joinToString(",") { if (it == note.nullifierHex) "\"$state\"" else "\"UNSPENT\"" }
+            val preimages = asked.joinToString(",") { nf -> revealed?.takeIf { nf == note.nullifierHex }?.let { "\"$it\"" } ?: "null" }
+            val disclosed = if (revealed == null) "" else ""","preimages":[$preimages]"""
+            val answer = """{"tree_id":1,"states":[$states]$disclosed}""".toByteArray()
+            exchange.responseHeaders.add("Content-Type", "application/json")
+            exchange.sendResponseHeaders(200, answer.size.toLong())
+            exchange.responseBody.use { it.write(answer) }
+        }
+        server.start()
+
+        val walletDir = Files.createTempDirectory("scruple-kotlin-htlc-preimage-test").toFile()
+        try {
+            File(walletDir, "wallet.json").writeText(
+                """
+                {
+                  "format": "plain",
+                  "data": {
+                    "version": 1,
+                    "network": "devnet",
+                    "mnemonic": "${ScrupleMnemonic.generate()}",
+                    "default_soft_balance_cap_grains": 10000000000,
+                    "counters": { "next_counters": {} },
+                    "federations": { "$fedId": ${federationRecordJson(fedId, "http://127.0.0.1:${server.address.port}")} },
+                    "notes": []
+                  }
+                }
+                """.trimIndent(),
+            )
+            ScrupleWallet.open(walletDir = walletDir, network = ScrupleNetwork.DEVNET).use { wallet ->
+                assertEquals(HtlcPreimageStatus.Unspent, wallet.checkHtlcPreimage(htlcToken))
+                state = "PENDING"
+                assertEquals(HtlcPreimageStatus.Pending, wallet.checkHtlcPreimage(htlcToken))
+                state = "PRUNED"
+                assertEquals(HtlcPreimageStatus.Pruned, wallet.checkHtlcPreimage(htlcToken))
+                state = "SPENT"
+                assertEquals(HtlcPreimageStatus.SpentWithoutPreimage, wallet.checkHtlcPreimage(htlcToken))
+                revealed = preimage
+                assertEquals(HtlcPreimageStatus.Claimed(preimage), wallet.checkHtlcPreimage(" $htlcToken\n"))
+
+                // A preimage that doesn't open the lock is refused, not passed on.
+                revealed = "78".repeat(32)
+                assertFailsWith<ScrupleError.ProtocolError> { wallet.checkHtlcPreimage(htlcToken) }
+                assertFailsWith<ScrupleError.InvalidArgument> { wallet.checkHtlcPreimage(bearerToken) }
+            }
+        } finally {
+            server.stop(0)
+            walletDir.deleteRecursively()
+        }
+    }
+
+    /** A federation as `wallet.json` stores it, from a mint without tag 0x03 or preimage disclosure. */
+    private fun federationRecordJson(fedId: String, guardianUrl: String): String =
+        """
+        {
+          "info": {
+            "federation_id": "$fedId",
+            "network": "devnet",
+            "suite_id": 1,
+            "status": "ACTIVE",
+            "migration_target_fed_id": null,
+            "migration_deadline_unix": null,
+            "custody": {
+              "mode": "single_node_dev",
+              "threshold": 1,
+              "guardians_total": 1,
+              "guardians": [],
+              "cold_vault_addrs": [],
+              "hot_pool_addrs": [],
+              "hot_pool_cap_grains": 0,
+              "hot_hourly_rate_limit_grains": 0,
+              "hot_daily_rate_limit_grains": 0,
+              "hot_refill_threshold_grains": 0
+            },
+            "trees": {
+              "active_tree_id": 1,
+              "retired_trees": [
+                {
+                  "tree_id": 0,
+                  "final_root": "${"aa".repeat(32)}",
+                  "leaf_count": 16,
+                  "retired_at_epoch": 10,
+                  "sunset_unix": 1800000000
+                }
+              ]
+            },
+            "fees": {
+              "swap_fee_grains": 100,
+              "min_melt_fee_reserve_grains": 5000
+            },
+            "limits": {
+              "min_mint_grains": 5000,
+              "max_mint_grains": 1000000000,
+              "min_melt_grains": 5000,
+              "max_melt_grains": 1000000000,
+              "max_stark_proof_bytes": 524288
+            },
+            "l1_policy": {
+              "standard_confirmations": 6,
+              "fast_confirmations": null,
+              "fast_mint_max_grains": 0,
+              "melt_batch_interval_secs": 300,
+              "melt_timeout_secs": 3600,
+              "late_deposit_monitor_secs": 86400
+            },
+            "epoch_id": 42,
+            "epoch_timestamp": 1700000000
+          },
+          "guardian_urls": ["$guardianUrl"],
+          "soft_balance_cap_grains": 500000000,
+          "cached_subtrees": {},
+          "last_attested_epoch_id": 42,
+          "last_attested_epoch_timestamp": 1700000000
+        }
+        """.trimIndent()
 }

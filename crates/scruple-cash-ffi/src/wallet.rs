@@ -21,13 +21,13 @@ use scruple_cash_wallet::{
 use crate::error::{FfiResult, FfiWalletError};
 use crate::types::{
     FfiAddressInfo, FfiCreatedWallet, FfiFederationBalance, FfiFederationInfo,
-    FfiFederationSummary, FfiHtlcInvoice, FfiHtlcNoteResult, FfiImportedPreparedNote, FfiMeltQuote,
-    FfiMeltSpeed, FfiMeltSubmission, FfiMintQuote, FfiMintResult, FfiNetwork, FfiPendingMelt,
-    FfiPendingReceive, FfiPendingSend, FfiPreparedReceiveBundle, FfiPreparedReceiveReceipt,
-    FfiPreparedRecoverySummary, FfiProvisionedSubSeed, FfiProvisionedSubSeedRecord,
-    FfiReceiveResult, FfiRecoverySummary, FfiRestoreSummary, FfiRestoredWallet, FfiSendResult,
-    FfiSentToken, FfiSubSeedInfo, FfiSubSeedSlotStatus, FfiTokenInfo, FfiWalletNote,
-    FfiWalletSnapshot,
+    FfiFederationSummary, FfiHtlcInvoice, FfiHtlcNoteResult, FfiHtlcPreimageStatus,
+    FfiImportedPreparedNote, FfiMeltQuote, FfiMeltSpeed, FfiMeltSubmission, FfiMintQuote,
+    FfiMintResult, FfiNetwork, FfiPendingMelt, FfiPendingReceive, FfiPendingSend,
+    FfiPreparedReceiveBundle, FfiPreparedReceiveReceipt, FfiPreparedRecoverySummary,
+    FfiProvisionedSubSeed, FfiProvisionedSubSeedRecord, FfiReceiveResult, FfiRecoverySummary,
+    FfiRestoreSummary, FfiRestoredWallet, FfiSendResult, FfiSentToken, FfiSubSeedInfo,
+    FfiSubSeedSlotStatus, FfiTokenInfo, FfiWalletNote, FfiWalletSnapshot,
 };
 
 fn parse_hash32_hex(label: &str, value: &str) -> FfiResult<Hash32> {
@@ -770,6 +770,13 @@ impl FfiWallet {
         let mut w = self.inner.lock().await;
         let (note, swap) = w.htlc_refund(token.trim()).await?;
         Ok(FfiReceiveResult::new(&note, &swap))
+    }
+
+    /// Ask the federation whether an HTLC (`0x02` or `0x03`) `scashA...` note has been claimed, and
+    /// return the preimage if so. The preimage is checked against the note's hash lock.
+    pub async fn htlc_check_preimage(&self, token: String) -> FfiResult<FfiHtlcPreimageStatus> {
+        let w = self.inner.lock().await;
+        Ok(w.htlc_check_preimage(token.trim()).await?.into())
     }
 }
 

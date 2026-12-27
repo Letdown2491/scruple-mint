@@ -678,6 +678,10 @@ class ScrupleWallet private constructor(
     /**
      * Lock an HTLC `scashA...` note to a Lightning payment hash (`SHA256(preimage)`), so paying the
      * invoice reveals the preimage that claims it. Fails if the federation doesn't support lock tag `0x03`.
+     *
+     * If you need [checkHtlcPreimage] to give you the preimage afterwards, as the seller behind a hold
+     * invoice does, call [syncFederation] first and don't lock unless [FederationInfo.htlcPreimageDisclosure]
+     * is true. This method doesn't check that for you.
      */
     suspend fun createHtlcSha256Note(
         amount: Grains,
@@ -713,6 +717,14 @@ class ScrupleWallet private constructor(
         val res = ffi.htlcRefund(token.trim()).toDomain()
         refreshAfterCall()
         res
+    }
+
+    /**
+     * Ask the federation whether the HTLC note in [token] has been claimed, and get its preimage if so.
+     * It works for any HTLC note on a federation this wallet has joined, and changes nothing.
+     */
+    suspend fun checkHtlcPreimage(token: String): HtlcPreimageStatus = mapFfiErrors {
+        ffi.htlcCheckPreimage(token.trim()).toDomain()
     }
 
     /**

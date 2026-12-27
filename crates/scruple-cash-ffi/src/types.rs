@@ -11,11 +11,11 @@ use scruple_cash_core::{
     RetiredTreeInfo, SwapResponse, TokenV1, BEARER_LOCK_HASH,
 };
 use scruple_cash_wallet::{
-    FederationBalance, FederationRecord, HtlcInvoice, MeltSubmission, PendingMeltRecord,
-    PendingMintQuoteRecord, PendingReceiveRecord, PendingSendRecord, PreparedReceiveBundle,
-    PreparedReceiveReceipt, PreparedReceiveRecoverySummary, ProvisionedSubSeedRecord,
-    RecoverySummary, RestoreSummary, SendResult, SentTokenRecord, SentTokenState,
-    SubSeedSlotStatus, WalletNote, WalletNoteState,
+    FederationBalance, FederationRecord, HtlcInvoice, HtlcPreimageStatus, MeltSubmission,
+    PendingMeltRecord, PendingMintQuoteRecord, PendingReceiveRecord, PendingSendRecord,
+    PreparedReceiveBundle, PreparedReceiveReceipt, PreparedReceiveRecoverySummary,
+    ProvisionedSubSeedRecord, RecoverySummary, RestoreSummary, SendResult, SentTokenRecord,
+    SentTokenState, SubSeedSlotStatus, WalletNote, WalletNoteState,
 };
 
 use crate::error::{FfiResult, FfiWalletError};
@@ -282,6 +282,7 @@ pub struct FfiFederationInfo {
     pub epoch_id: u64,
     pub epoch_timestamp: u64,
     pub supported_lock_tags: Vec<u8>,
+    pub htlc_preimage_disclosure: bool,
 }
 
 impl From<&FederationInfo> for FfiFederationInfo {
@@ -311,6 +312,7 @@ impl From<&FederationInfo> for FfiFederationInfo {
             epoch_id: info.epoch_id,
             epoch_timestamp: info.epoch_timestamp,
             supported_lock_tags: info.effective_supported_lock_tags(),
+            htlc_preimage_disclosure: info.htlc_preimage_disclosure,
         }
     }
 }
@@ -919,6 +921,30 @@ impl FfiHtlcNoteResult {
             receiver_pk_hex: hex::encode(lock.receiver_pk),
             refund_pk_hex: hex::encode(lock.refund_pk),
             locktime: lock.locktime,
+        }
+    }
+}
+
+/// What a federation says about an HTLC note, and its preimage once the receiver has claimed it.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Enum)]
+pub enum FfiHtlcPreimageStatus {
+    Unspent,
+    Pending,
+    Claimed { preimage_hex: String },
+    SpentWithoutPreimage,
+    Pruned,
+}
+
+impl From<HtlcPreimageStatus> for FfiHtlcPreimageStatus {
+    fn from(value: HtlcPreimageStatus) -> Self {
+        match value {
+            HtlcPreimageStatus::Unspent => Self::Unspent,
+            HtlcPreimageStatus::Pending => Self::Pending,
+            HtlcPreimageStatus::Claimed { preimage } => Self::Claimed {
+                preimage_hex: hex::encode(preimage),
+            },
+            HtlcPreimageStatus::SpentWithoutPreimage => Self::SpentWithoutPreimage,
+            HtlcPreimageStatus::Pruned => Self::Pruned,
         }
     }
 }

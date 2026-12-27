@@ -166,6 +166,11 @@ data class FederationInfo(
     val epochTimestamp: Long,
     /** Lock tags the federation accepts: `0x01` P2PK, `0x02` BLAKE3 HTLC, `0x03` SHA-256 HTLC. */
     val supportedLockTags: List<Int> = listOf(1, 2),
+    /**
+     * Whether the federation reveals an HTLC's preimage once it's claimed, so [ScrupleWallet.checkHtlcPreimage]
+     * can return it. This is what it said when last synced, so call [ScrupleWallet.syncFederation] before relying on it.
+     */
+    val htlcPreimageDisclosure: Boolean = false,
 ) {
     val quorumLabel: String get() = "$threshold-of-$guardiansTotal"
 
@@ -389,6 +394,24 @@ data class HtlcNoteReceipt(
     val refundPubkeyHex: String,
     val locktime: Long,
 )
+
+/** What a federation says about an HTLC note. See [ScrupleWallet.checkHtlcPreimage]. */
+sealed class HtlcPreimageStatus {
+    /** Not claimed or refunded yet. */
+    data object Unspent : HtlcPreimageStatus()
+
+    /** Being spent, but not final yet. Check again later. */
+    data object Pending : HtlcPreimageStatus()
+
+    /** Claimed with [preimageHex], which has been checked against the note's hash lock. */
+    data class Claimed(val preimageHex: String) : HtlcPreimageStatus()
+
+    /** Spent, but no preimage was revealed: it was refunded, or claimed on a mint that doesn't reveal them. */
+    data object SpentWithoutPreimage : HtlcPreimageStatus()
+
+    /** The federation has deleted the note's tree, so it can't say any more. */
+    data object Pruned : HtlcPreimageStatus()
+}
 
 sealed class TokenLockInfo {
     data object Bearer : TokenLockInfo()
@@ -682,6 +705,7 @@ internal fun FfiFederationInfo.toDomain() = FederationInfo(
     epochTimestamp = epochTimestamp.toLong(),
     // Mints from before lock tag 0x03 send no list; they accept 0x01 and 0x02, as in Rust.
     supportedLockTags = supportedLockTags.map { it.toInt() and 0xFF }.ifEmpty { listOf(1, 2) },
+    htlcPreimageDisclosure = htlcPreimageDisclosure,
 )
 
 internal fun FfiFederationSummary.toDomain() = FederationSummary(
@@ -875,6 +899,14 @@ internal fun FfiHtlcNoteResult.toDomain() = HtlcNoteReceipt(
     refundPubkeyHex = refundPkHex,
     locktime = locktime.toLong(),
 )
+
+internal fun FfiHtlcPreimageStatus.toDomain(): HtlcPreimageStatus = when (this) {
+    is FfiHtlcPreimageStatus.Unspent -> HtlcPreimageStatus.Unspent
+    is FfiHtlcPreimageStatus.Pending -> HtlcPreimageStatus.Pending
+    is FfiHtlcPreimageStatus.Claimed -> HtlcPreimageStatus.Claimed(preimageHex)
+    is FfiHtlcPreimageStatus.SpentWithoutPreimage -> HtlcPreimageStatus.SpentWithoutPreimage
+    is FfiHtlcPreimageStatus.Pruned -> HtlcPreimageStatus.Pruned
+}
 
 internal fun FfiTokenLockInfo.toDomain(): TokenLockInfo = when (this) {
     is FfiTokenLockInfo.Bearer -> TokenLockInfo.Bearer
