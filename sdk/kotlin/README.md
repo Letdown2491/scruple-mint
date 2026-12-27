@@ -10,7 +10,7 @@ Every cryptographic primitive — **Winterfell FRI STARK proofs**, **SQIsign Rou
 
 | Module | Artifact | Target | What it provides |
 | --- | --- | --- | --- |
-| `:scruple-cash-core` | `money.scruple:scruple-cash-core` | JVM + shared Kotlin | `ScrupleWallet`, live `StateFlow<WalletSnapshot>`, `Grains` exact currency type, `watchMintQuote` / `watchMelt` `Flow`s, `ScrupleToken` / `ScrupleAddress` / `ScrupleMnemonic` offline helpers, sealed `ScrupleError` hierarchy, UniFFI bindings |
+| `:scruple-cash-core` | `money.scruple:scruple-cash-core` | JVM + shared Kotlin | `ScrupleWallet`, live `StateFlow<WalletSnapshot>`, `Grains` exact currency type, `watchMintQuote` / `watchMelt` `Flow`s, `ScrupleToken` / `ScrupleAddress` / `ScrupleMnemonic` / `ScrupleSubSeed` offline helpers, SIP-0003 sub-seed wallets, sealed `ScrupleError` hierarchy, UniFFI bindings |
 | `:scruple-cash-android` | `money.scruple:scruple-cash-android` | Android AAR (`minSdk 24+`) | Everything in `:scruple-cash-core` + `ScrupleAndroidWallet` (app-private `filesDir` + automatic hardware-backed **Android Keystore AES-256-GCM** encryption) + bundled `jniLibs` (`arm64-v8a`, `armeabi-v7a`, `x86_64`) |
 
 ---
@@ -134,3 +134,4 @@ dependencies {
 - **Post-Quantum Locks & HTLCs**: `sendP2pk(...)`, `createHtlcInvoice(...)`, `createHtlcNote(...)`, `createHtlcSha256Note(...)` (locked to a Lightning payment hash), `claimHtlc(...)`, `refundHtlc(...)`.
 - **Automatic Crash Recovery**: Write-ahead records for sends, receives, mints, and melts are resumed automatically via `recoverPending()` (or `autoRecover = true` on `open` / `openOrCreate`).
 - **24-Word Seed Restore**: `ScrupleWallet.restore(...)` / `ScrupleAndroidWallet.restore(...)` scans retired and active trees using privacy-padded `/v1/restore` + `/v1/checkstate` while preserving monotonic HD counters.
+- **SIP-0003 Isolated Sub-Seed Wallets (`xslsubA...`)**: Provision secondary devices or headless agents from a primary wallet via `wallet.provisionNextSubSeed("tablet")` / `wallet.deriveSubSeedToken(1L)` (or offline `ScrupleSubSeed.deriveFromMnemonic(mnemonic, 1L)`), validate/inspect tokens without exposing raw seeds via `ScrupleSubSeed.inspect(token)`, initialize isolated sub-seed wallets via `ScrupleWallet.fromSubSeed(...)` / `ScrupleAndroidWallet.fromSubSeed(...)` (never storing the master 24-word mnemonic, refusing nested sub-seed derivation), and recover slots via `restoreFromSubSeed(...)` or `restoreSubSeedFromMnemonic(...)`. Check `wallet.isSubSeed`, `wallet.subseedIndex`, and `wallet.mnemonicOrNull()` when supporting both primary and sub-seed wallets.
