@@ -823,6 +823,32 @@ internal interface UniffiForeignFutureCompleteVoid : com.sun.jna.Callback {
 
 
 
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
 // For large crates we prevent `MethodTooLargeException` (see #2340)
 // N.B. the name of the extension is very misleading, since it is 
 // rather `InterfaceTooLargeException`, caused by too many methods 
@@ -848,21 +874,31 @@ fun uniffi_scruple_cash_ffi_checksum_func_compute_htlc_sha256_digest_hex(
 ): Short
 fun uniffi_scruple_cash_ffi_checksum_func_create_wallet(
 ): Short
+fun uniffi_scruple_cash_ffi_checksum_func_derive_sub_seed_token_from_mnemonic(
+): Short
 fun uniffi_scruple_cash_ffi_checksum_func_dust_floor_grains(
 ): Short
 fun uniffi_scruple_cash_ffi_checksum_func_generate_mnemonic(
 ): Short
 fun uniffi_scruple_cash_ffi_checksum_func_grains_per_scruple(
 ): Short
+fun uniffi_scruple_cash_ffi_checksum_func_inspect_sub_seed_token(
+): Short
 fun uniffi_scruple_cash_ffi_checksum_func_inspect_token(
 ): Short
 fun uniffi_scruple_cash_ffi_checksum_func_open_wallet(
 ): Short
+fun uniffi_scruple_cash_ffi_checksum_func_restore_sub_seed_wallet_from_mnemonic(
+): Short
 fun uniffi_scruple_cash_ffi_checksum_func_restore_wallet(
+): Short
+fun uniffi_scruple_cash_ffi_checksum_func_restore_wallet_from_sub_seed(
 ): Short
 fun uniffi_scruple_cash_ffi_checksum_func_validate_address(
 ): Short
 fun uniffi_scruple_cash_ffi_checksum_func_validate_mnemonic(
+): Short
+fun uniffi_scruple_cash_ffi_checksum_func_validate_sub_seed_token(
 ): Short
 fun uniffi_scruple_cash_ffi_checksum_func_verify_token_context(
 ): Short
@@ -870,11 +906,15 @@ fun uniffi_scruple_cash_ffi_checksum_func_wallet_exists(
 ): Short
 fun uniffi_scruple_cash_ffi_checksum_func_wallet_from_mnemonic(
 ): Short
+fun uniffi_scruple_cash_ffi_checksum_func_wallet_from_sub_seed(
+): Short
 fun uniffi_scruple_cash_ffi_checksum_method_ffiwallet_attested_epoch_timestamp(
 ): Short
 fun uniffi_scruple_cash_ffi_checksum_method_ffiwallet_balance_for_federation(
 ): Short
 fun uniffi_scruple_cash_ffi_checksum_method_ffiwallet_balances(
+): Short
+fun uniffi_scruple_cash_ffi_checksum_method_ffiwallet_derive_sub_seed_token(
 ): Short
 fun uniffi_scruple_cash_ffi_checksum_method_ffiwallet_dismiss_sent_token(
 ): Short
@@ -890,6 +930,8 @@ fun uniffi_scruple_cash_ffi_checksum_method_ffiwallet_htlc_create_sha256_note(
 ): Short
 fun uniffi_scruple_cash_ffi_checksum_method_ffiwallet_htlc_refund(
 ): Short
+fun uniffi_scruple_cash_ffi_checksum_method_ffiwallet_is_sub_seed(
+): Short
 fun uniffi_scruple_cash_ffi_checksum_method_ffiwallet_join_federation(
 ): Short
 fun uniffi_scruple_cash_ffi_checksum_method_ffiwallet_melt(
@@ -904,11 +946,17 @@ fun uniffi_scruple_cash_ffi_checksum_method_ffiwallet_mint_wait(
 ): Short
 fun uniffi_scruple_cash_ffi_checksum_method_ffiwallet_mnemonic(
 ): Short
+fun uniffi_scruple_cash_ffi_checksum_method_ffiwallet_mnemonic_opt(
+): Short
 fun uniffi_scruple_cash_ffi_checksum_method_ffiwallet_network(
 ): Short
 fun uniffi_scruple_cash_ffi_checksum_method_ffiwallet_poll_melt(
 ): Short
 fun uniffi_scruple_cash_ffi_checksum_method_ffiwallet_poll_mint_quote(
+): Short
+fun uniffi_scruple_cash_ffi_checksum_method_ffiwallet_provision_next_sub_seed(
+): Short
+fun uniffi_scruple_cash_ffi_checksum_method_ffiwallet_provisioned_subseeds(
 ): Short
 fun uniffi_scruple_cash_ffi_checksum_method_ffiwallet_receive(
 ): Short
@@ -930,9 +978,13 @@ fun uniffi_scruple_cash_ffi_checksum_method_ffiwallet_sent_tokens(
 ): Short
 fun uniffi_scruple_cash_ffi_checksum_method_ffiwallet_set_soft_balance_cap(
 ): Short
+fun uniffi_scruple_cash_ffi_checksum_method_ffiwallet_set_sub_seed_status(
+): Short
 fun uniffi_scruple_cash_ffi_checksum_method_ffiwallet_snapshot(
 ): Short
 fun uniffi_scruple_cash_ffi_checksum_method_ffiwallet_sqisign_pubkey_hex(
+): Short
+fun uniffi_scruple_cash_ffi_checksum_method_ffiwallet_subseed_index(
 ): Short
 fun uniffi_scruple_cash_ffi_checksum_method_ffiwallet_sync_federation(
 ): Short
@@ -999,6 +1051,8 @@ fun uniffi_scruple_cash_ffi_fn_method_ffiwallet_balance_for_federation(`ptr`: Po
 ): Long
 fun uniffi_scruple_cash_ffi_fn_method_ffiwallet_balances(`ptr`: Pointer,
 ): Long
+fun uniffi_scruple_cash_ffi_fn_method_ffiwallet_derive_sub_seed_token(`ptr`: Pointer,`subseedIndex`: Int,
+): Long
 fun uniffi_scruple_cash_ffi_fn_method_ffiwallet_dismiss_sent_token(`ptr`: Pointer,`sentId`: RustBuffer.ByValue,
 ): Long
 fun uniffi_scruple_cash_ffi_fn_method_ffiwallet_execute_pending_melt(`ptr`: Pointer,`quoteId`: RustBuffer.ByValue,
@@ -1013,6 +1067,8 @@ fun uniffi_scruple_cash_ffi_fn_method_ffiwallet_htlc_create_sha256_note(`ptr`: P
 ): Long
 fun uniffi_scruple_cash_ffi_fn_method_ffiwallet_htlc_refund(`ptr`: Pointer,`token`: RustBuffer.ByValue,
 ): Long
+fun uniffi_scruple_cash_ffi_fn_method_ffiwallet_is_sub_seed(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
+): Byte
 fun uniffi_scruple_cash_ffi_fn_method_ffiwallet_join_federation(`ptr`: Pointer,`bootstrapUrls`: RustBuffer.ByValue,`softBalanceCapGrains`: RustBuffer.ByValue,
 ): Long
 fun uniffi_scruple_cash_ffi_fn_method_ffiwallet_melt(`ptr`: Pointer,`federationId`: RustBuffer.ByValue,`targetAddress`: RustBuffer.ByValue,`amountGrains`: Long,`speed`: RustBuffer.ByValue,`useRefundNote`: Byte,
@@ -1027,11 +1083,17 @@ fun uniffi_scruple_cash_ffi_fn_method_ffiwallet_mint_wait(`ptr`: Pointer,`federa
 ): Long
 fun uniffi_scruple_cash_ffi_fn_method_ffiwallet_mnemonic(`ptr`: Pointer,
 ): Long
+fun uniffi_scruple_cash_ffi_fn_method_ffiwallet_mnemonic_opt(`ptr`: Pointer,
+): Long
 fun uniffi_scruple_cash_ffi_fn_method_ffiwallet_network(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
 ): RustBuffer.ByValue
 fun uniffi_scruple_cash_ffi_fn_method_ffiwallet_poll_melt(`ptr`: Pointer,`federationId`: RustBuffer.ByValue,`quoteId`: RustBuffer.ByValue,
 ): Long
 fun uniffi_scruple_cash_ffi_fn_method_ffiwallet_poll_mint_quote(`ptr`: Pointer,`federationId`: RustBuffer.ByValue,`quoteId`: RustBuffer.ByValue,
+): Long
+fun uniffi_scruple_cash_ffi_fn_method_ffiwallet_provision_next_sub_seed(`ptr`: Pointer,`label`: RustBuffer.ByValue,
+): Long
+fun uniffi_scruple_cash_ffi_fn_method_ffiwallet_provisioned_subseeds(`ptr`: Pointer,
 ): Long
 fun uniffi_scruple_cash_ffi_fn_method_ffiwallet_receive(`ptr`: Pointer,`token`: RustBuffer.ByValue,
 ): Long
@@ -1053,9 +1115,13 @@ fun uniffi_scruple_cash_ffi_fn_method_ffiwallet_sent_tokens(`ptr`: Pointer,`fede
 ): Long
 fun uniffi_scruple_cash_ffi_fn_method_ffiwallet_set_soft_balance_cap(`ptr`: Pointer,`federationId`: RustBuffer.ByValue,`capGrains`: Long,
 ): Long
+fun uniffi_scruple_cash_ffi_fn_method_ffiwallet_set_sub_seed_status(`ptr`: Pointer,`subseedIndex`: Int,`status`: RustBuffer.ByValue,`label`: RustBuffer.ByValue,
+): Long
 fun uniffi_scruple_cash_ffi_fn_method_ffiwallet_snapshot(`ptr`: Pointer,
 ): Long
 fun uniffi_scruple_cash_ffi_fn_method_ffiwallet_sqisign_pubkey_hex(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
+): RustBuffer.ByValue
+fun uniffi_scruple_cash_ffi_fn_method_ffiwallet_subseed_index(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
 ): RustBuffer.ByValue
 fun uniffi_scruple_cash_ffi_fn_method_ffiwallet_sync_federation(`ptr`: Pointer,`federationId`: RustBuffer.ByValue,
 ): Long
@@ -1073,27 +1139,39 @@ fun uniffi_scruple_cash_ffi_fn_func_compute_htlc_sha256_digest_hex(`preimageHex`
 ): RustBuffer.ByValue
 fun uniffi_scruple_cash_ffi_fn_func_create_wallet(`walletDir`: RustBuffer.ByValue,`network`: RustBuffer.ByValue,`passphrase`: RustBuffer.ByValue,`defaultSoftCapGrains`: RustBuffer.ByValue,
 ): Long
+fun uniffi_scruple_cash_ffi_fn_func_derive_sub_seed_token_from_mnemonic(`mnemonicPhrase`: RustBuffer.ByValue,`subseedIndex`: Int,uniffi_out_err: UniffiRustCallStatus, 
+): RustBuffer.ByValue
 fun uniffi_scruple_cash_ffi_fn_func_dust_floor_grains(uniffi_out_err: UniffiRustCallStatus, 
 ): Long
 fun uniffi_scruple_cash_ffi_fn_func_generate_mnemonic(uniffi_out_err: UniffiRustCallStatus, 
 ): RustBuffer.ByValue
 fun uniffi_scruple_cash_ffi_fn_func_grains_per_scruple(uniffi_out_err: UniffiRustCallStatus, 
 ): Long
+fun uniffi_scruple_cash_ffi_fn_func_inspect_sub_seed_token(`token`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+): RustBuffer.ByValue
 fun uniffi_scruple_cash_ffi_fn_func_inspect_token(`token`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
 ): RustBuffer.ByValue
 fun uniffi_scruple_cash_ffi_fn_func_open_wallet(`walletDir`: RustBuffer.ByValue,`expectedNetwork`: RustBuffer.ByValue,`passphrase`: RustBuffer.ByValue,
 ): Long
+fun uniffi_scruple_cash_ffi_fn_func_restore_sub_seed_wallet_from_mnemonic(`walletDir`: RustBuffer.ByValue,`network`: RustBuffer.ByValue,`mnemonicPhrase`: RustBuffer.ByValue,`subseedIndex`: Int,`passphrase`: RustBuffer.ByValue,`federationUrls`: RustBuffer.ByValue,`gapLimit`: RustBuffer.ByValue,
+): Long
 fun uniffi_scruple_cash_ffi_fn_func_restore_wallet(`walletDir`: RustBuffer.ByValue,`network`: RustBuffer.ByValue,`mnemonicPhrase`: RustBuffer.ByValue,`passphrase`: RustBuffer.ByValue,`federationUrls`: RustBuffer.ByValue,`gapLimit`: RustBuffer.ByValue,
+): Long
+fun uniffi_scruple_cash_ffi_fn_func_restore_wallet_from_sub_seed(`walletDir`: RustBuffer.ByValue,`network`: RustBuffer.ByValue,`subSeedToken`: RustBuffer.ByValue,`passphrase`: RustBuffer.ByValue,`federationUrls`: RustBuffer.ByValue,`gapLimit`: RustBuffer.ByValue,
 ): Long
 fun uniffi_scruple_cash_ffi_fn_func_validate_address(`address`: RustBuffer.ByValue,`network`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
 ): RustBuffer.ByValue
 fun uniffi_scruple_cash_ffi_fn_func_validate_mnemonic(`phrase`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+): Byte
+fun uniffi_scruple_cash_ffi_fn_func_validate_sub_seed_token(`token`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
 ): Byte
 fun uniffi_scruple_cash_ffi_fn_func_verify_token_context(`token`: RustBuffer.ByValue,`contextHashHex`: RustBuffer.ByValue,`saltHex`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
 ): Byte
 fun uniffi_scruple_cash_ffi_fn_func_wallet_exists(`walletDir`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
 ): Byte
 fun uniffi_scruple_cash_ffi_fn_func_wallet_from_mnemonic(`walletDir`: RustBuffer.ByValue,`network`: RustBuffer.ByValue,`mnemonicPhrase`: RustBuffer.ByValue,`passphrase`: RustBuffer.ByValue,`defaultSoftCapGrains`: RustBuffer.ByValue,
+): Long
+fun uniffi_scruple_cash_ffi_fn_func_wallet_from_sub_seed(`walletDir`: RustBuffer.ByValue,`network`: RustBuffer.ByValue,`subSeedToken`: RustBuffer.ByValue,`passphrase`: RustBuffer.ByValue,`defaultSoftCapGrains`: RustBuffer.ByValue,
 ): Long
 fun ffi_scruple_cash_ffi_rustbuffer_alloc(`size`: Long,uniffi_out_err: UniffiRustCallStatus, 
 ): RustBuffer.ByValue
@@ -1236,6 +1314,9 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if (lib.uniffi_scruple_cash_ffi_checksum_func_create_wallet() != 46081.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
+    if (lib.uniffi_scruple_cash_ffi_checksum_func_derive_sub_seed_token_from_mnemonic() != 43930.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if (lib.uniffi_scruple_cash_ffi_checksum_func_dust_floor_grains() != 11174.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
@@ -1245,19 +1326,31 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if (lib.uniffi_scruple_cash_ffi_checksum_func_grains_per_scruple() != 50433.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
+    if (lib.uniffi_scruple_cash_ffi_checksum_func_inspect_sub_seed_token() != 63987.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if (lib.uniffi_scruple_cash_ffi_checksum_func_inspect_token() != 49781.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_scruple_cash_ffi_checksum_func_open_wallet() != 17209.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
+    if (lib.uniffi_scruple_cash_ffi_checksum_func_restore_sub_seed_wallet_from_mnemonic() != 50987.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if (lib.uniffi_scruple_cash_ffi_checksum_func_restore_wallet() != 10492.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_scruple_cash_ffi_checksum_func_restore_wallet_from_sub_seed() != 27001.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_scruple_cash_ffi_checksum_func_validate_address() != 22097.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_scruple_cash_ffi_checksum_func_validate_mnemonic() != 5027.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_scruple_cash_ffi_checksum_func_validate_sub_seed_token() != 39722.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_scruple_cash_ffi_checksum_func_verify_token_context() != 19528.toShort()) {
@@ -1269,6 +1362,9 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if (lib.uniffi_scruple_cash_ffi_checksum_func_wallet_from_mnemonic() != 8259.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
+    if (lib.uniffi_scruple_cash_ffi_checksum_func_wallet_from_sub_seed() != 2578.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if (lib.uniffi_scruple_cash_ffi_checksum_method_ffiwallet_attested_epoch_timestamp() != 5195.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
@@ -1276,6 +1372,9 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_scruple_cash_ffi_checksum_method_ffiwallet_balances() != 25623.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_scruple_cash_ffi_checksum_method_ffiwallet_derive_sub_seed_token() != 22893.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_scruple_cash_ffi_checksum_method_ffiwallet_dismiss_sent_token() != 58343.toShort()) {
@@ -1299,6 +1398,9 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if (lib.uniffi_scruple_cash_ffi_checksum_method_ffiwallet_htlc_refund() != 7695.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
+    if (lib.uniffi_scruple_cash_ffi_checksum_method_ffiwallet_is_sub_seed() != 63318.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if (lib.uniffi_scruple_cash_ffi_checksum_method_ffiwallet_join_federation() != 27834.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
@@ -1317,7 +1419,10 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if (lib.uniffi_scruple_cash_ffi_checksum_method_ffiwallet_mint_wait() != 17425.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_scruple_cash_ffi_checksum_method_ffiwallet_mnemonic() != 48177.toShort()) {
+    if (lib.uniffi_scruple_cash_ffi_checksum_method_ffiwallet_mnemonic() != 11298.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_scruple_cash_ffi_checksum_method_ffiwallet_mnemonic_opt() != 21557.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_scruple_cash_ffi_checksum_method_ffiwallet_network() != 10606.toShort()) {
@@ -1327,6 +1432,12 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_scruple_cash_ffi_checksum_method_ffiwallet_poll_mint_quote() != 40259.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_scruple_cash_ffi_checksum_method_ffiwallet_provision_next_sub_seed() != 43173.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_scruple_cash_ffi_checksum_method_ffiwallet_provisioned_subseeds() != 38985.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_scruple_cash_ffi_checksum_method_ffiwallet_receive() != 25391.toShort()) {
@@ -1359,10 +1470,16 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if (lib.uniffi_scruple_cash_ffi_checksum_method_ffiwallet_set_soft_balance_cap() != 62033.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
+    if (lib.uniffi_scruple_cash_ffi_checksum_method_ffiwallet_set_sub_seed_status() != 30932.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if (lib.uniffi_scruple_cash_ffi_checksum_method_ffiwallet_snapshot() != 36320.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_scruple_cash_ffi_checksum_method_ffiwallet_sqisign_pubkey_hex() != 30328.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_scruple_cash_ffi_checksum_method_ffiwallet_subseed_index() != 30833.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_scruple_cash_ffi_checksum_method_ffiwallet_sync_federation() != 61912.toShort()) {
@@ -1868,6 +1985,12 @@ public interface FfiWalletInterface {
     suspend fun `balances`(): List<FfiFederationBalance>
     
     /**
+     * Deterministically derive a SIP-0003 `xslsubA...` provisioning token for slot `subseed_index`
+     * (`>= 1`). Refuses index `0` and refuses if called on a sub-seed wallet.
+     */
+    suspend fun `deriveSubSeedToken`(`subseedIndex`: kotlin.UInt): kotlin.String
+    
+    /**
      * Dismiss a terminal (`ClaimedByRecipient` / `ReclaimedBySelf`) sent token record from local
      * history. Refuses to delete `Unclaimed` tokens.
      */
@@ -1908,6 +2031,11 @@ public interface FfiWalletInterface {
     suspend fun `htlcRefund`(`token`: kotlin.String): FfiReceiveResult
     
     /**
+     * Return `true` if this wallet is backed by a SIP-0003 sub-seed instead of a 24-word mnemonic.
+     */
+    fun `isSubSeed`(): kotlin.Boolean
+    
+    /**
      * Join a federation from one or more bootstrap guardian URLs.
      * Enforces network match, normative `3M > 2N` quorum safety, deterministic `federation_id`,
      * and `M-of-N` ML-DSA-65 root attestation before persisting.
@@ -1944,8 +2072,14 @@ public interface FfiWalletInterface {
     
     /**
      * Return the 24-word BIP-39 recovery mnemonic for backup display.
+     * Fails with `InvalidArgument` on SIP-0003 sub-seed wallets (which never store a master phrase).
      */
     suspend fun `mnemonic`(): kotlin.String
+    
+    /**
+     * Return `Some(mnemonic)` for primary 24-word wallets, or `None` for SIP-0003 sub-seed wallets.
+     */
+    suspend fun `mnemonicOpt`(): kotlin.String?
     
     /**
      * Active network (`Mainnet`, `Testnet`, or `Devnet`) bound to this wallet.
@@ -1962,6 +2096,17 @@ public interface FfiWalletInterface {
      * Poll an L1 deposit mint quote, verifying its `M-of-N` ML-DSA-65 attestation signatures.
      */
     suspend fun `pollMintQuote`(`federationId`: kotlin.String, `quoteId`: kotlin.String): FfiMintQuote
+    
+    /**
+     * Allocate the next sequential SIP-0003 child slot on this primary wallet, persist non-secret
+     * slot metadata, and return `(subseed_index, token, label)`. Refuses on sub-seed wallets.
+     */
+    suspend fun `provisionNextSubSeed`(`label`: kotlin.String?): FfiProvisionedSubSeed
+    
+    /**
+     * Return non-secret metadata for all SIP-0003 child slots provisioned from this primary wallet.
+     */
+    suspend fun `provisionedSubseeds`(): List<FfiProvisionedSubSeedRecord>
     
     /**
      * Receive an incoming `scashA...` token with mandatory swap-on-receipt into a fresh
@@ -2021,6 +2166,12 @@ public interface FfiWalletInterface {
     suspend fun `setSoftBalanceCap`(`federationId`: kotlin.String, `capGrains`: kotlin.ULong)
     
     /**
+     * Update the status (`Active`, `Retired`, `Compromised`) and optional label of a SIP-0003
+     * child slot on this primary wallet. Refuses index `0` and refuses on sub-seed wallets.
+     */
+    suspend fun `setSubSeedStatus`(`subseedIndex`: kotlin.UInt, `status`: FfiSubSeedSlotStatus, `label`: kotlin.String?): FfiProvisionedSubSeedRecord
+    
+    /**
      * Return a complete point-in-time snapshot of balances, federations, notes, and pending ops.
      */
     suspend fun `snapshot`(): FfiWalletSnapshot
@@ -2029,6 +2180,11 @@ public interface FfiWalletInterface {
      * This wallet's 83-byte SQIsign Round-3 Level 1 lock public key (166 lowercase hex chars).
      */
     fun `sqisignPubkeyHex`(): kotlin.String
+    
+    /**
+     * Return the SIP-0003 slot index (`>= 1`) for sub-seed wallets, or `None` for primary wallets.
+     */
+    fun `subseedIndex`(): kotlin.UInt?
     
     /**
      * Refresh federation metadata, fee policy, retired trees, and ML-DSA-65 attested root.
@@ -2208,6 +2364,31 @@ open class FfiWallet: Disposable, AutoCloseable, FfiWalletInterface
 
     
     /**
+     * Deterministically derive a SIP-0003 `xslsubA...` provisioning token for slot `subseed_index`
+     * (`>= 1`). Refuses index `0` and refuses if called on a sub-seed wallet.
+     */
+    @Throws(FfiWalletException::class)
+    @Suppress("ASSIGNED_BUT_NEVER_ACCESSED_VARIABLE")
+    override suspend fun `deriveSubSeedToken`(`subseedIndex`: kotlin.UInt) : kotlin.String {
+        return uniffiRustCallAsync(
+        callWithPointer { thisPtr ->
+            UniffiLib.INSTANCE.uniffi_scruple_cash_ffi_fn_method_ffiwallet_derive_sub_seed_token(
+                thisPtr,
+                FfiConverterUInt.lower(`subseedIndex`),
+            )
+        },
+        { future, callback, continuation -> UniffiLib.INSTANCE.ffi_scruple_cash_ffi_rust_future_poll_rust_buffer(future, callback, continuation) },
+        { future, continuation -> UniffiLib.INSTANCE.ffi_scruple_cash_ffi_rust_future_complete_rust_buffer(future, continuation) },
+        { future -> UniffiLib.INSTANCE.ffi_scruple_cash_ffi_rust_future_free_rust_buffer(future) },
+        // lift function
+        { FfiConverterString.lift(it) },
+        // Error FFI converter
+        FfiWalletException.ErrorHandler,
+    )
+    }
+
+    
+    /**
      * Dismiss a terminal (`ClaimedByRecipient` / `ReclaimedBySelf`) sent token record from local
      * history. Refuses to delete `Unclaimed` tokens.
      */
@@ -2381,6 +2562,21 @@ open class FfiWallet: Disposable, AutoCloseable, FfiWalletInterface
 
     
     /**
+     * Return `true` if this wallet is backed by a SIP-0003 sub-seed instead of a 24-word mnemonic.
+     */override fun `isSubSeed`(): kotlin.Boolean {
+            return FfiConverterBoolean.lift(
+    callWithPointer {
+    uniffiRustCall() { _status ->
+    UniffiLib.INSTANCE.uniffi_scruple_cash_ffi_fn_method_ffiwallet_is_sub_seed(
+        it, _status)
+}
+    }
+    )
+    }
+    
+
+    
+    /**
      * Join a federation from one or more bootstrap guardian URLs.
      * Enforces network match, normative `3M > 2N` quorum safety, deterministic `federation_id`,
      * and `M-of-N` ML-DSA-65 root attestation before persisting.
@@ -2531,7 +2727,9 @@ open class FfiWallet: Disposable, AutoCloseable, FfiWalletInterface
     
     /**
      * Return the 24-word BIP-39 recovery mnemonic for backup display.
+     * Fails with `InvalidArgument` on SIP-0003 sub-seed wallets (which never store a master phrase).
      */
+    @Throws(FfiWalletException::class)
     @Suppress("ASSIGNED_BUT_NEVER_ACCESSED_VARIABLE")
     override suspend fun `mnemonic`() : kotlin.String {
         return uniffiRustCallAsync(
@@ -2546,6 +2744,29 @@ open class FfiWallet: Disposable, AutoCloseable, FfiWalletInterface
         { future -> UniffiLib.INSTANCE.ffi_scruple_cash_ffi_rust_future_free_rust_buffer(future) },
         // lift function
         { FfiConverterString.lift(it) },
+        // Error FFI converter
+        FfiWalletException.ErrorHandler,
+    )
+    }
+
+    
+    /**
+     * Return `Some(mnemonic)` for primary 24-word wallets, or `None` for SIP-0003 sub-seed wallets.
+     */
+    @Suppress("ASSIGNED_BUT_NEVER_ACCESSED_VARIABLE")
+    override suspend fun `mnemonicOpt`() : kotlin.String? {
+        return uniffiRustCallAsync(
+        callWithPointer { thisPtr ->
+            UniffiLib.INSTANCE.uniffi_scruple_cash_ffi_fn_method_ffiwallet_mnemonic_opt(
+                thisPtr,
+                
+            )
+        },
+        { future, callback, continuation -> UniffiLib.INSTANCE.ffi_scruple_cash_ffi_rust_future_poll_rust_buffer(future, callback, continuation) },
+        { future, continuation -> UniffiLib.INSTANCE.ffi_scruple_cash_ffi_rust_future_complete_rust_buffer(future, continuation) },
+        { future -> UniffiLib.INSTANCE.ffi_scruple_cash_ffi_rust_future_free_rust_buffer(future) },
+        // lift function
+        { FfiConverterOptionalString.lift(it) },
         // Error FFI converter
         UniffiNullRustCallStatusErrorHandler,
     )
@@ -2612,6 +2833,54 @@ open class FfiWallet: Disposable, AutoCloseable, FfiWalletInterface
         { FfiConverterTypeFfiMintQuote.lift(it) },
         // Error FFI converter
         FfiWalletException.ErrorHandler,
+    )
+    }
+
+    
+    /**
+     * Allocate the next sequential SIP-0003 child slot on this primary wallet, persist non-secret
+     * slot metadata, and return `(subseed_index, token, label)`. Refuses on sub-seed wallets.
+     */
+    @Throws(FfiWalletException::class)
+    @Suppress("ASSIGNED_BUT_NEVER_ACCESSED_VARIABLE")
+    override suspend fun `provisionNextSubSeed`(`label`: kotlin.String?) : FfiProvisionedSubSeed {
+        return uniffiRustCallAsync(
+        callWithPointer { thisPtr ->
+            UniffiLib.INSTANCE.uniffi_scruple_cash_ffi_fn_method_ffiwallet_provision_next_sub_seed(
+                thisPtr,
+                FfiConverterOptionalString.lower(`label`),
+            )
+        },
+        { future, callback, continuation -> UniffiLib.INSTANCE.ffi_scruple_cash_ffi_rust_future_poll_rust_buffer(future, callback, continuation) },
+        { future, continuation -> UniffiLib.INSTANCE.ffi_scruple_cash_ffi_rust_future_complete_rust_buffer(future, continuation) },
+        { future -> UniffiLib.INSTANCE.ffi_scruple_cash_ffi_rust_future_free_rust_buffer(future) },
+        // lift function
+        { FfiConverterTypeFfiProvisionedSubSeed.lift(it) },
+        // Error FFI converter
+        FfiWalletException.ErrorHandler,
+    )
+    }
+
+    
+    /**
+     * Return non-secret metadata for all SIP-0003 child slots provisioned from this primary wallet.
+     */
+    @Suppress("ASSIGNED_BUT_NEVER_ACCESSED_VARIABLE")
+    override suspend fun `provisionedSubseeds`() : List<FfiProvisionedSubSeedRecord> {
+        return uniffiRustCallAsync(
+        callWithPointer { thisPtr ->
+            UniffiLib.INSTANCE.uniffi_scruple_cash_ffi_fn_method_ffiwallet_provisioned_subseeds(
+                thisPtr,
+                
+            )
+        },
+        { future, callback, continuation -> UniffiLib.INSTANCE.ffi_scruple_cash_ffi_rust_future_poll_rust_buffer(future, callback, continuation) },
+        { future, continuation -> UniffiLib.INSTANCE.ffi_scruple_cash_ffi_rust_future_complete_rust_buffer(future, continuation) },
+        { future -> UniffiLib.INSTANCE.ffi_scruple_cash_ffi_rust_future_free_rust_buffer(future) },
+        // lift function
+        { FfiConverterSequenceTypeFfiProvisionedSubSeedRecord.lift(it) },
+        // Error FFI converter
+        UniffiNullRustCallStatusErrorHandler,
     )
     }
 
@@ -2865,6 +3134,31 @@ open class FfiWallet: Disposable, AutoCloseable, FfiWalletInterface
 
     
     /**
+     * Update the status (`Active`, `Retired`, `Compromised`) and optional label of a SIP-0003
+     * child slot on this primary wallet. Refuses index `0` and refuses on sub-seed wallets.
+     */
+    @Throws(FfiWalletException::class)
+    @Suppress("ASSIGNED_BUT_NEVER_ACCESSED_VARIABLE")
+    override suspend fun `setSubSeedStatus`(`subseedIndex`: kotlin.UInt, `status`: FfiSubSeedSlotStatus, `label`: kotlin.String?) : FfiProvisionedSubSeedRecord {
+        return uniffiRustCallAsync(
+        callWithPointer { thisPtr ->
+            UniffiLib.INSTANCE.uniffi_scruple_cash_ffi_fn_method_ffiwallet_set_sub_seed_status(
+                thisPtr,
+                FfiConverterUInt.lower(`subseedIndex`),FfiConverterTypeFfiSubSeedSlotStatus.lower(`status`),FfiConverterOptionalString.lower(`label`),
+            )
+        },
+        { future, callback, continuation -> UniffiLib.INSTANCE.ffi_scruple_cash_ffi_rust_future_poll_rust_buffer(future, callback, continuation) },
+        { future, continuation -> UniffiLib.INSTANCE.ffi_scruple_cash_ffi_rust_future_complete_rust_buffer(future, continuation) },
+        { future -> UniffiLib.INSTANCE.ffi_scruple_cash_ffi_rust_future_free_rust_buffer(future) },
+        // lift function
+        { FfiConverterTypeFfiProvisionedSubSeedRecord.lift(it) },
+        // Error FFI converter
+        FfiWalletException.ErrorHandler,
+    )
+    }
+
+    
+    /**
      * Return a complete point-in-time snapshot of balances, federations, notes, and pending ops.
      */
     @Suppress("ASSIGNED_BUT_NEVER_ACCESSED_VARIABLE")
@@ -2894,6 +3188,21 @@ open class FfiWallet: Disposable, AutoCloseable, FfiWalletInterface
     callWithPointer {
     uniffiRustCall() { _status ->
     UniffiLib.INSTANCE.uniffi_scruple_cash_ffi_fn_method_ffiwallet_sqisign_pubkey_hex(
+        it, _status)
+}
+    }
+    )
+    }
+    
+
+    
+    /**
+     * Return the SIP-0003 slot index (`>= 1`) for sub-seed wallets, or `None` for primary wallets.
+     */override fun `subseedIndex`(): kotlin.UInt? {
+            return FfiConverterOptionalUInt.lift(
+    callWithPointer {
+    uniffiRustCall() { _status ->
+    UniffiLib.INSTANCE.uniffi_scruple_cash_ffi_fn_method_ffiwallet_subseed_index(
         it, _status)
 }
     }
@@ -3902,6 +4211,82 @@ public object FfiConverterTypeFfiPendingSend: FfiConverterRustBuffer<FfiPendingS
 
 
 
+data class FfiProvisionedSubSeed (
+    val `subseedIndex`: kotlin.UInt, 
+    val `token`: kotlin.String, 
+    val `label`: kotlin.String
+) {
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeFfiProvisionedSubSeed: FfiConverterRustBuffer<FfiProvisionedSubSeed> {
+    override fun read(buf: ByteBuffer): FfiProvisionedSubSeed {
+        return FfiProvisionedSubSeed(
+            FfiConverterUInt.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: FfiProvisionedSubSeed) = (
+            FfiConverterUInt.allocationSize(value.`subseedIndex`) +
+            FfiConverterString.allocationSize(value.`token`) +
+            FfiConverterString.allocationSize(value.`label`)
+    )
+
+    override fun write(value: FfiProvisionedSubSeed, buf: ByteBuffer) {
+            FfiConverterUInt.write(value.`subseedIndex`, buf)
+            FfiConverterString.write(value.`token`, buf)
+            FfiConverterString.write(value.`label`, buf)
+    }
+}
+
+
+
+data class FfiProvisionedSubSeedRecord (
+    val `subseedIndex`: kotlin.UInt, 
+    val `label`: kotlin.String, 
+    val `createdUnix`: kotlin.ULong, 
+    val `status`: FfiSubSeedSlotStatus
+) {
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeFfiProvisionedSubSeedRecord: FfiConverterRustBuffer<FfiProvisionedSubSeedRecord> {
+    override fun read(buf: ByteBuffer): FfiProvisionedSubSeedRecord {
+        return FfiProvisionedSubSeedRecord(
+            FfiConverterUInt.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterULong.read(buf),
+            FfiConverterTypeFfiSubSeedSlotStatus.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: FfiProvisionedSubSeedRecord) = (
+            FfiConverterUInt.allocationSize(value.`subseedIndex`) +
+            FfiConverterString.allocationSize(value.`label`) +
+            FfiConverterULong.allocationSize(value.`createdUnix`) +
+            FfiConverterTypeFfiSubSeedSlotStatus.allocationSize(value.`status`)
+    )
+
+    override fun write(value: FfiProvisionedSubSeedRecord, buf: ByteBuffer) {
+            FfiConverterUInt.write(value.`subseedIndex`, buf)
+            FfiConverterString.write(value.`label`, buf)
+            FfiConverterULong.write(value.`createdUnix`, buf)
+            FfiConverterTypeFfiSubSeedSlotStatus.write(value.`status`, buf)
+    }
+}
+
+
+
 data class FfiReceiveResult (
     val `note`: FfiWalletNote, 
     val `swap`: FfiSwapReceipt
@@ -4231,6 +4616,38 @@ public object FfiConverterTypeFfiSentToken: FfiConverterRustBuffer<FfiSentToken>
 
 
 
+data class FfiSubSeedInfo (
+    val `version`: kotlin.UByte, 
+    val `subseedIndex`: kotlin.UInt
+) {
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeFfiSubSeedInfo: FfiConverterRustBuffer<FfiSubSeedInfo> {
+    override fun read(buf: ByteBuffer): FfiSubSeedInfo {
+        return FfiSubSeedInfo(
+            FfiConverterUByte.read(buf),
+            FfiConverterUInt.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: FfiSubSeedInfo) = (
+            FfiConverterUByte.allocationSize(value.`version`) +
+            FfiConverterUInt.allocationSize(value.`subseedIndex`)
+    )
+
+    override fun write(value: FfiSubSeedInfo, buf: ByteBuffer) {
+            FfiConverterUByte.write(value.`version`, buf)
+            FfiConverterUInt.write(value.`subseedIndex`, buf)
+    }
+}
+
+
+
 data class FfiSwapReceipt (
     val `requestId`: kotlin.String, 
     val `outTreeId`: kotlin.UInt, 
@@ -4450,7 +4867,9 @@ data class FfiWalletSnapshot (
     val `pendingMints`: List<FfiMintQuote>, 
     val `pendingSends`: List<FfiPendingSend>, 
     val `pendingReceives`: List<FfiPendingReceive>, 
-    val `pendingMelts`: List<FfiPendingMelt>
+    val `pendingMelts`: List<FfiPendingMelt>, 
+    val `isSubSeed`: kotlin.Boolean, 
+    val `subseedIndex`: kotlin.UInt?
 ) {
     
     companion object
@@ -4477,6 +4896,8 @@ public object FfiConverterTypeFfiWalletSnapshot: FfiConverterRustBuffer<FfiWalle
             FfiConverterSequenceTypeFfiPendingSend.read(buf),
             FfiConverterSequenceTypeFfiPendingReceive.read(buf),
             FfiConverterSequenceTypeFfiPendingMelt.read(buf),
+            FfiConverterBoolean.read(buf),
+            FfiConverterOptionalUInt.read(buf),
         )
     }
 
@@ -4495,7 +4916,9 @@ public object FfiConverterTypeFfiWalletSnapshot: FfiConverterRustBuffer<FfiWalle
             FfiConverterSequenceTypeFfiMintQuote.allocationSize(value.`pendingMints`) +
             FfiConverterSequenceTypeFfiPendingSend.allocationSize(value.`pendingSends`) +
             FfiConverterSequenceTypeFfiPendingReceive.allocationSize(value.`pendingReceives`) +
-            FfiConverterSequenceTypeFfiPendingMelt.allocationSize(value.`pendingMelts`)
+            FfiConverterSequenceTypeFfiPendingMelt.allocationSize(value.`pendingMelts`) +
+            FfiConverterBoolean.allocationSize(value.`isSubSeed`) +
+            FfiConverterOptionalUInt.allocationSize(value.`subseedIndex`)
     )
 
     override fun write(value: FfiWalletSnapshot, buf: ByteBuffer) {
@@ -4514,6 +4937,8 @@ public object FfiConverterTypeFfiWalletSnapshot: FfiConverterRustBuffer<FfiWalle
             FfiConverterSequenceTypeFfiPendingSend.write(value.`pendingSends`, buf)
             FfiConverterSequenceTypeFfiPendingReceive.write(value.`pendingReceives`, buf)
             FfiConverterSequenceTypeFfiPendingMelt.write(value.`pendingMelts`, buf)
+            FfiConverterBoolean.write(value.`isSubSeed`, buf)
+            FfiConverterOptionalUInt.write(value.`subseedIndex`, buf)
     }
 }
 
@@ -4830,6 +5255,37 @@ public object FfiConverterTypeFfiSentTokenState: FfiConverterRustBuffer<FfiSentT
     override fun allocationSize(value: FfiSentTokenState) = 4UL
 
     override fun write(value: FfiSentTokenState, buf: ByteBuffer) {
+        buf.putInt(value.ordinal + 1)
+    }
+}
+
+
+
+
+
+
+enum class FfiSubSeedSlotStatus {
+    
+    ACTIVE,
+    RETIRED,
+    COMPROMISED;
+    companion object
+}
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeFfiSubSeedSlotStatus: FfiConverterRustBuffer<FfiSubSeedSlotStatus> {
+    override fun read(buf: ByteBuffer) = try {
+        FfiSubSeedSlotStatus.values()[buf.getInt() - 1]
+    } catch (e: IndexOutOfBoundsException) {
+        throw RuntimeException("invalid enum value, something is very wrong!!", e)
+    }
+
+    override fun allocationSize(value: FfiSubSeedSlotStatus) = 4UL
+
+    override fun write(value: FfiSubSeedSlotStatus, buf: ByteBuffer) {
         buf.putInt(value.ordinal + 1)
     }
 }
@@ -5777,6 +6233,34 @@ public object FfiConverterSequenceTypeFfiPendingSend: FfiConverterRustBuffer<Lis
 /**
  * @suppress
  */
+public object FfiConverterSequenceTypeFfiProvisionedSubSeedRecord: FfiConverterRustBuffer<List<FfiProvisionedSubSeedRecord>> {
+    override fun read(buf: ByteBuffer): List<FfiProvisionedSubSeedRecord> {
+        val len = buf.getInt()
+        return List<FfiProvisionedSubSeedRecord>(len) {
+            FfiConverterTypeFfiProvisionedSubSeedRecord.read(buf)
+        }
+    }
+
+    override fun allocationSize(value: List<FfiProvisionedSubSeedRecord>): ULong {
+        val sizeForLength = 4UL
+        val sizeForItems = value.map { FfiConverterTypeFfiProvisionedSubSeedRecord.allocationSize(it) }.sum()
+        return sizeForLength + sizeForItems
+    }
+
+    override fun write(value: List<FfiProvisionedSubSeedRecord>, buf: ByteBuffer) {
+        buf.putInt(value.size)
+        value.iterator().forEach {
+            FfiConverterTypeFfiProvisionedSubSeedRecord.write(it, buf)
+        }
+    }
+}
+
+
+
+
+/**
+ * @suppress
+ */
 public object FfiConverterSequenceTypeFfiRestoreSummary: FfiConverterRustBuffer<List<FfiRestoreSummary>> {
     override fun read(buf: ByteBuffer): List<FfiRestoreSummary> {
         val len = buf.getInt()
@@ -6058,6 +6542,20 @@ public object FfiConverterMapUIntUInt: FfiConverterRustBuffer<Map<kotlin.UInt, k
     }
 
         /**
+         * Derive a SIP-0003 `xslsubA...` provisioning envelope from a 24-word BIP-39 mnemonic and
+         * child slot `subseed_index` (`>= 1`). Refuses index `0`.
+         */
+    @Throws(FfiWalletException::class) fun `deriveSubSeedTokenFromMnemonic`(`mnemonicPhrase`: kotlin.String, `subseedIndex`: kotlin.UInt): kotlin.String {
+            return FfiConverterString.lift(
+    uniffiRustCallWithError(FfiWalletException) { _status ->
+    UniffiLib.INSTANCE.uniffi_scruple_cash_ffi_fn_func_derive_sub_seed_token_from_mnemonic(
+        FfiConverterString.lower(`mnemonicPhrase`),FfiConverterUInt.lower(`subseedIndex`),_status)
+}
+    )
+    }
+    
+
+        /**
          * Return the Scruple L1 dust floor in grains (`5_000`).
          */ fun `dustFloorGrains`(): kotlin.ULong {
             return FfiConverterULong.lift(
@@ -6089,6 +6587,20 @@ public object FfiConverterMapUIntUInt: FfiConverterRustBuffer<Map<kotlin.UInt, k
     uniffiRustCall() { _status ->
     UniffiLib.INSTANCE.uniffi_scruple_cash_ffi_fn_func_grains_per_scruple(
         _status)
+}
+    )
+    }
+    
+
+        /**
+         * Strictly validate a SIP-0003 `xslsubA...` envelope offline and return non-secret metadata
+         * (`version` and `subseed_index`) without ever exposing raw sub-seed bytes.
+         */
+    @Throws(FfiWalletException::class) fun `inspectSubSeedToken`(`token`: kotlin.String): FfiSubSeedInfo {
+            return FfiConverterTypeFfiSubSeedInfo.lift(
+    uniffiRustCallWithError(FfiWalletException) { _status ->
+    UniffiLib.INSTANCE.uniffi_scruple_cash_ffi_fn_func_inspect_sub_seed_token(
+        FfiConverterString.lower(`token`),_status)
 }
     )
     }
@@ -6127,6 +6639,25 @@ public object FfiConverterMapUIntUInt: FfiConverterRustBuffer<Map<kotlin.UInt, k
     }
 
         /**
+         * Restore a specific SIP-0003 child slot (`subseed_index >= 1`) directly from a master 24-word
+         * BIP-39 mnemonic across one or more federation URLs without persisting the master mnemonic.
+         */
+    @Throws(FfiWalletException::class)
+    @Suppress("ASSIGNED_BUT_NEVER_ACCESSED_VARIABLE")
+     suspend fun `restoreSubSeedWalletFromMnemonic`(`walletDir`: kotlin.String, `network`: FfiNetwork, `mnemonicPhrase`: kotlin.String, `subseedIndex`: kotlin.UInt, `passphrase`: kotlin.String?, `federationUrls`: List<kotlin.String>, `gapLimit`: kotlin.UInt?) : FfiRestoredWallet {
+        return uniffiRustCallAsync(
+        UniffiLib.INSTANCE.uniffi_scruple_cash_ffi_fn_func_restore_sub_seed_wallet_from_mnemonic(FfiConverterString.lower(`walletDir`),FfiConverterTypeFfiNetwork.lower(`network`),FfiConverterString.lower(`mnemonicPhrase`),FfiConverterUInt.lower(`subseedIndex`),FfiConverterOptionalString.lower(`passphrase`),FfiConverterSequenceString.lower(`federationUrls`),FfiConverterOptionalUInt.lower(`gapLimit`),),
+        { future, callback, continuation -> UniffiLib.INSTANCE.ffi_scruple_cash_ffi_rust_future_poll_rust_buffer(future, callback, continuation) },
+        { future, continuation -> UniffiLib.INSTANCE.ffi_scruple_cash_ffi_rust_future_complete_rust_buffer(future, continuation) },
+        { future -> UniffiLib.INSTANCE.ffi_scruple_cash_ffi_rust_future_free_rust_buffer(future) },
+        // lift function
+        { FfiConverterTypeFfiRestoredWallet.lift(it) },
+        // Error FFI converter
+        FfiWalletException.ErrorHandler,
+    )
+    }
+
+        /**
          * Restore a wallet from a 24-word BIP-39 mnemonic across one or more federation URLs using
          * privacy-padded `/v1/restore` + `/v1/checkstate` batches while preserving monotonic HD counters.
          */
@@ -6135,6 +6666,25 @@ public object FfiConverterMapUIntUInt: FfiConverterRustBuffer<Map<kotlin.UInt, k
      suspend fun `restoreWallet`(`walletDir`: kotlin.String, `network`: FfiNetwork, `mnemonicPhrase`: kotlin.String, `passphrase`: kotlin.String?, `federationUrls`: List<kotlin.String>, `gapLimit`: kotlin.UInt?) : FfiRestoredWallet {
         return uniffiRustCallAsync(
         UniffiLib.INSTANCE.uniffi_scruple_cash_ffi_fn_func_restore_wallet(FfiConverterString.lower(`walletDir`),FfiConverterTypeFfiNetwork.lower(`network`),FfiConverterString.lower(`mnemonicPhrase`),FfiConverterOptionalString.lower(`passphrase`),FfiConverterSequenceString.lower(`federationUrls`),FfiConverterOptionalUInt.lower(`gapLimit`),),
+        { future, callback, continuation -> UniffiLib.INSTANCE.ffi_scruple_cash_ffi_rust_future_poll_rust_buffer(future, callback, continuation) },
+        { future, continuation -> UniffiLib.INSTANCE.ffi_scruple_cash_ffi_rust_future_complete_rust_buffer(future, continuation) },
+        { future -> UniffiLib.INSTANCE.ffi_scruple_cash_ffi_rust_future_free_rust_buffer(future) },
+        // lift function
+        { FfiConverterTypeFfiRestoredWallet.lift(it) },
+        // Error FFI converter
+        FfiWalletException.ErrorHandler,
+    )
+    }
+
+        /**
+         * Restore an isolated SIP-0003 sub-seed wallet from an `xslsubA...` envelope across one or more
+         * federation URLs using privacy-padded `/v1/restore` + `/v1/checkstate`.
+         */
+    @Throws(FfiWalletException::class)
+    @Suppress("ASSIGNED_BUT_NEVER_ACCESSED_VARIABLE")
+     suspend fun `restoreWalletFromSubSeed`(`walletDir`: kotlin.String, `network`: FfiNetwork, `subSeedToken`: kotlin.String, `passphrase`: kotlin.String?, `federationUrls`: List<kotlin.String>, `gapLimit`: kotlin.UInt?) : FfiRestoredWallet {
+        return uniffiRustCallAsync(
+        UniffiLib.INSTANCE.uniffi_scruple_cash_ffi_fn_func_restore_wallet_from_sub_seed(FfiConverterString.lower(`walletDir`),FfiConverterTypeFfiNetwork.lower(`network`),FfiConverterString.lower(`subSeedToken`),FfiConverterOptionalString.lower(`passphrase`),FfiConverterSequenceString.lower(`federationUrls`),FfiConverterOptionalUInt.lower(`gapLimit`),),
         { future, callback, continuation -> UniffiLib.INSTANCE.ffi_scruple_cash_ffi_rust_future_poll_rust_buffer(future, callback, continuation) },
         { future, continuation -> UniffiLib.INSTANCE.ffi_scruple_cash_ffi_rust_future_complete_rust_buffer(future, continuation) },
         { future -> UniffiLib.INSTANCE.ffi_scruple_cash_ffi_rust_future_free_rust_buffer(future) },
@@ -6165,6 +6715,20 @@ public object FfiConverterMapUIntUInt: FfiConverterRustBuffer<Map<kotlin.UInt, k
     uniffiRustCall() { _status ->
     UniffiLib.INSTANCE.uniffi_scruple_cash_ffi_fn_func_validate_mnemonic(
         FfiConverterString.lower(`phrase`),_status)
+}
+    )
+    }
+    
+
+        /**
+         * Return `true` if `token` is a strictly valid SIP-0003 `xslsubA...` envelope (exact prefix,
+         * 105-char length, canonical unpadded Base64url, valid 4-byte checksum, version 1, index >= 1,
+         * non-zero 64-byte sub-seed; surrounding whitespace is rejected).
+         */ fun `validateSubSeedToken`(`token`: kotlin.String): kotlin.Boolean {
+            return FfiConverterBoolean.lift(
+    uniffiRustCall() { _status ->
+    UniffiLib.INSTANCE.uniffi_scruple_cash_ffi_fn_func_validate_sub_seed_token(
+        FfiConverterString.lower(`token`),_status)
 }
     )
     }
@@ -6204,6 +6768,26 @@ public object FfiConverterMapUIntUInt: FfiConverterRustBuffer<Map<kotlin.UInt, k
      suspend fun `walletFromMnemonic`(`walletDir`: kotlin.String, `network`: FfiNetwork, `mnemonicPhrase`: kotlin.String, `passphrase`: kotlin.String?, `defaultSoftCapGrains`: kotlin.ULong?) : FfiWallet {
         return uniffiRustCallAsync(
         UniffiLib.INSTANCE.uniffi_scruple_cash_ffi_fn_func_wallet_from_mnemonic(FfiConverterString.lower(`walletDir`),FfiConverterTypeFfiNetwork.lower(`network`),FfiConverterString.lower(`mnemonicPhrase`),FfiConverterOptionalString.lower(`passphrase`),FfiConverterOptionalULong.lower(`defaultSoftCapGrains`),),
+        { future, callback, continuation -> UniffiLib.INSTANCE.ffi_scruple_cash_ffi_rust_future_poll_pointer(future, callback, continuation) },
+        { future, continuation -> UniffiLib.INSTANCE.ffi_scruple_cash_ffi_rust_future_complete_pointer(future, continuation) },
+        { future -> UniffiLib.INSTANCE.ffi_scruple_cash_ffi_rust_future_free_pointer(future) },
+        // lift function
+        { FfiConverterTypeFfiWallet.lift(it) },
+        // Error FFI converter
+        FfiWalletException.ErrorHandler,
+    )
+    }
+
+        /**
+         * Initialize a new isolated SIP-0003 sub-seed wallet from an `xslsubA...` envelope without
+         * scanning federations yet. Strictly validates per SIP-0003 §3.4 and refuses overwriting an
+         * existing wallet. Never persists a master mnemonic.
+         */
+    @Throws(FfiWalletException::class)
+    @Suppress("ASSIGNED_BUT_NEVER_ACCESSED_VARIABLE")
+     suspend fun `walletFromSubSeed`(`walletDir`: kotlin.String, `network`: FfiNetwork, `subSeedToken`: kotlin.String, `passphrase`: kotlin.String?, `defaultSoftCapGrains`: kotlin.ULong?) : FfiWallet {
+        return uniffiRustCallAsync(
+        UniffiLib.INSTANCE.uniffi_scruple_cash_ffi_fn_func_wallet_from_sub_seed(FfiConverterString.lower(`walletDir`),FfiConverterTypeFfiNetwork.lower(`network`),FfiConverterString.lower(`subSeedToken`),FfiConverterOptionalString.lower(`passphrase`),FfiConverterOptionalULong.lower(`defaultSoftCapGrains`),),
         { future, callback, continuation -> UniffiLib.INSTANCE.ffi_scruple_cash_ffi_rust_future_poll_pointer(future, callback, continuation) },
         { future, continuation -> UniffiLib.INSTANCE.ffi_scruple_cash_ffi_rust_future_complete_pointer(future, continuation) },
         { future -> UniffiLib.INSTANCE.ffi_scruple_cash_ffi_rust_future_free_pointer(future) },

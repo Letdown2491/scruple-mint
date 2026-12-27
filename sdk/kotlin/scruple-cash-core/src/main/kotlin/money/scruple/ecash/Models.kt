@@ -335,6 +335,8 @@ data class WalletSnapshot(
     val pendingSends: List<PendingSend>,
     val pendingReceives: List<PendingReceive>,
     val pendingMelts: List<PendingMelt>,
+    val isSubSeed: Boolean = false,
+    val subseedIndex: Long? = null,
 ) {
     val hasJoinedFederations: Boolean get() = federations.isNotEmpty()
     val hasRetiredNotes: Boolean get() = totalRetiredTree.isPositive
@@ -443,6 +445,67 @@ data class AddressInfo(
     val isMultisig: Boolean,
     val hashHex: String,
 )
+
+/** Non-secret metadata decoded from a SIP-0003 `xslsubA...` envelope (never exposes raw seed bytes). */
+data class SubSeedInfo(
+    val version: Int,
+    val subseedIndex: Long,
+)
+
+/** Lifecycle status of a provisioned SIP-0003 child slot tracked by a primary wallet (§3.5). */
+enum class SubSeedSlotStatus {
+    ACTIVE,
+    RETIRED,
+    COMPROMISED;
+
+    internal fun toFfi(): FfiSubSeedSlotStatus = when (this) {
+        ACTIVE -> FfiSubSeedSlotStatus.ACTIVE
+        RETIRED -> FfiSubSeedSlotStatus.RETIRED
+        COMPROMISED -> FfiSubSeedSlotStatus.COMPROMISED
+    }
+
+    companion object {
+        internal fun fromFfi(value: FfiSubSeedSlotStatus): SubSeedSlotStatus = when (value) {
+            FfiSubSeedSlotStatus.ACTIVE -> ACTIVE
+            FfiSubSeedSlotStatus.RETIRED -> RETIRED
+            FfiSubSeedSlotStatus.COMPROMISED -> COMPROMISED
+        }
+    }
+}
+
+/** Non-secret slot metadata stored on a primary wallet for a provisioned SIP-0003 sub-wallet. */
+data class ProvisionedSubSeedRecord(
+    val subseedIndex: Long,
+    val label: String,
+    val createdUnix: Long,
+    val status: SubSeedSlotStatus,
+)
+
+/**
+ * Result of provisioning a new sequential SIP-0003 child slot from a primary wallet.
+ * [token] carries full spending authority for [subseedIndex], so [toString] redacts it.
+ */
+class ProvisionedSubSeed(
+    val subseedIndex: Long,
+    val token: String,
+    val label: String,
+) {
+    override fun equals(other: Any?): Boolean {
+        if (this === other) return true
+        if (other !is ProvisionedSubSeed) return false
+        return subseedIndex == other.subseedIndex && token == other.token && label == other.label
+    }
+
+    override fun hashCode(): Int {
+        var result = subseedIndex.hashCode()
+        result = 31 * result + token.hashCode()
+        result = 31 * result + label.hashCode()
+        return result
+    }
+
+    override fun toString(): String =
+        "ProvisionedSubSeed(subseedIndex=$subseedIndex, label=$label, token=<redacted>)"
+}
 
 data class CreatedWallet(
     val wallet: ScrupleWallet,
@@ -694,6 +757,8 @@ internal fun FfiWalletSnapshot.toDomain() = WalletSnapshot(
     pendingSends = pendingSends.map { it.toDomain() },
     pendingReceives = pendingReceives.map { it.toDomain() },
     pendingMelts = pendingMelts.map { it.toDomain() },
+    isSubSeed = isSubSeed,
+    subseedIndex = subseedIndex?.toLong(),
 )
 
 internal fun FfiRecoverySummary.toDomain() = RecoverySummary(
@@ -775,4 +840,22 @@ internal fun FfiAddressInfo.toDomain() = AddressInfo(
     version = version.toInt(),
     isMultisig = isMultisig,
     hashHex = hashHex,
+)
+
+internal fun FfiSubSeedInfo.toDomain() = SubSeedInfo(
+    version = version.toInt() and 0xFF,
+    subseedIndex = subseedIndex.toLong(),
+)
+
+internal fun FfiProvisionedSubSeedRecord.toDomain() = ProvisionedSubSeedRecord(
+    subseedIndex = subseedIndex.toLong(),
+    label = label,
+    createdUnix = createdUnix.toLong(),
+    status = SubSeedSlotStatus.fromFfi(status),
+)
+
+internal fun FfiProvisionedSubSeed.toDomain() = ProvisionedSubSeed(
+    subseedIndex = subseedIndex.toLong(),
+    token = token,
+    label = label,
 )

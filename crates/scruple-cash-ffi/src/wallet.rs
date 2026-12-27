@@ -8,9 +8,10 @@ use tokio::sync::Mutex;
 
 use scruple_cash_core::{
     blake3_hash, compute_context_secret, compute_htlc_digest, compute_htlc_sha256_digest,
-    generate_mnemonic_24, parse_address_for_network, parse_mnemonic_24, Hash32, LockDescriptor,
-    Network, P2pkLock, TokenV1, ADDR_VERSION_MULTISIG_SQISIGN_L1, DEFAULT_RESTORE_GAP_LIMIT,
-    DUST_FLOOR, GRAINS_PER_SCRUPLE, PK_LEN,
+    decode_sub_seed_token, derive_sub_seed, encode_sub_seed_token, generate_mnemonic_24,
+    mnemonic_to_master_seed, parse_address_for_network, parse_mnemonic_24, CoreError, Hash32,
+    LockDescriptor, Network, P2pkLock, TokenV1, ADDR_VERSION_MULTISIG_SQISIGN_L1,
+    DEFAULT_RESTORE_GAP_LIMIT, DUST_FLOOR, GRAINS_PER_SCRUPLE, PK_LEN, SUBSEED_TOKEN_VERSION_V1,
 };
 use scruple_cash_wallet::{Wallet, WalletDirLock, WalletError, WalletStore};
 
@@ -19,8 +20,9 @@ use crate::types::{
     FfiAddressInfo, FfiCreatedWallet, FfiFederationBalance, FfiFederationInfo,
     FfiFederationSummary, FfiHtlcInvoice, FfiHtlcNoteResult, FfiMeltQuote, FfiMeltSpeed,
     FfiMeltSubmission, FfiMintQuote, FfiMintResult, FfiNetwork, FfiPendingMelt, FfiPendingReceive,
-    FfiPendingSend, FfiReceiveResult, FfiRecoverySummary, FfiRestoreSummary, FfiRestoredWallet,
-    FfiSendResult, FfiSentToken, FfiTokenInfo, FfiWalletNote, FfiWalletSnapshot,
+    FfiPendingSend, FfiProvisionedSubSeed, FfiProvisionedSubSeedRecord, FfiReceiveResult,
+    FfiRecoverySummary, FfiRestoreSummary, FfiRestoredWallet, FfiSendResult, FfiSentToken,
+    FfiSubSeedInfo, FfiSubSeedSlotStatus, FfiTokenInfo, FfiWalletNote, FfiWalletSnapshot,
 };
 
 fn parse_hash32_hex(label: &str, value: &str) -> FfiResult<Hash32> {
@@ -97,6 +99,8 @@ fn build_snapshot(wallet: &Wallet, sqisign_pubkey_hex: &str) -> FfiWalletSnapsho
         pending_sends,
         pending_receives,
         pending_melts,
+        is_sub_seed: wallet.is_sub_seed(),
+        subseed_index: wallet.subseed_index(),
     }
 }
 
@@ -106,6 +110,8 @@ pub struct FfiWallet {
     inner: Mutex<Wallet>,
     sqisign_pubkey_hex: String,
     network: FfiNetwork,
+    is_sub_seed: bool,
+    subseed_index: Option<u32>,
     /// Held while this wallet is open, because a second copy would save its own older state over
     /// this one's. Declared after `inner`, so the wallet is dropped before the lock is released.
     _dir_lock: WalletDirLock,
@@ -115,10 +121,14 @@ impl FfiWallet {
     fn from_wallet(wallet: Wallet, dir_lock: WalletDirLock) -> Self {
         let sqisign_pubkey_hex = hex::encode(wallet.sqisign_pubkey());
         let network = wallet.network().into();
+        let is_sub_seed = wallet.is_sub_seed();
+        let subseed_index = wallet.subseed_index();
         Self {
             inner: Mutex::new(wallet),
             sqisign_pubkey_hex,
             network,
+            is_sub_seed,
+            subseed_index,
             _dir_lock: dir_lock,
         }
     }
@@ -161,10 +171,75 @@ impl FfiWallet {
         self.sqisign_pubkey_hex.clone()
     }
 
+    /// Return `true` if this wallet is backed by a SIP-0003 sub-seed instead of a 24-word mnemonic.
+    pub fn is_sub_seed(&self) -> bool {
+        self.is_sub_seed
+    }
+
+    /// Return the SIP-0003 slot index (`>= 1`) for sub-seed wallets, or `None` for primary wallets.
+    pub fn subseed_index(&self) -> Option<u32> {
+        self.subseed_index
+    }
+
     /// Return the 24-word BIP-39 recovery mnemonic for backup display.
-    pub async fn mnemonic(&self) -> String {
+    /// Fails with `InvalidArgument` on SIP-0003 sub-seed wallets (which never store a master phrase).
+    pub async fn mnemonic(&self) -> FfiResult<String> {
         let w = self.inner.lock().await;
-        w.mnemonic().to_string()
+        w.mnemonic_opt()
+            .map(str::to_string)
+            .ok_or_else(|| FfiWalletError::InvalidArgument {
+                detail: "sub-seed wallet has no 24-word mnemonic".into(),
+            })
+    }
+
+    /// Return `Some(mnemonic)` for primary 24-word wallets, or `None` for SIP-0003 sub-seed wallets.
+    pub async fn mnemonic_opt(&self) -> Option<String> {
+        let w = self.inner.lock().await;
+        w.mnemonic_opt().map(str::to_string)
+    }
+
+    /// Deterministically derive a SIP-0003 `xslsubA...` provisioning token for slot `subseed_index`
+    /// (`>= 1`). Refuses index `0` and refuses if called on a sub-seed wallet.
+    pub async fn derive_sub_seed_token(&self, subseed_index: u32) -> FfiResult<String> {
+        let w = self.inner.lock().await;
+        Ok(w.derive_sub_seed_token(subseed_index)?.to_string())
+    }
+
+    /// Allocate the next sequential SIP-0003 child slot on this primary wallet, persist non-secret
+    /// slot metadata, and return `(subseed_index, token, label)`. Refuses on sub-seed wallets.
+    pub async fn provision_next_sub_seed(
+        &self,
+        label: Option<String>,
+    ) -> FfiResult<FfiProvisionedSubSeed> {
+        let mut w = self.inner.lock().await;
+        let (subseed_index, token) = w.provision_next_sub_seed(label.clone())?;
+        Ok(FfiProvisionedSubSeed {
+            subseed_index,
+            token: token.to_string(),
+            label: label.unwrap_or_default(),
+        })
+    }
+
+    /// Return non-secret metadata for all SIP-0003 child slots provisioned from this primary wallet.
+    pub async fn provisioned_subseeds(&self) -> Vec<FfiProvisionedSubSeedRecord> {
+        let w = self.inner.lock().await;
+        w.provisioned_subseeds()
+            .into_iter()
+            .map(Into::into)
+            .collect()
+    }
+
+    /// Update the status (`Active`, `Retired`, `Compromised`) and optional label of a SIP-0003
+    /// child slot on this primary wallet. Refuses index `0` and refuses on sub-seed wallets.
+    pub async fn set_sub_seed_status(
+        &self,
+        subseed_index: u32,
+        status: FfiSubSeedSlotStatus,
+        label: Option<String>,
+    ) -> FfiResult<FfiProvisionedSubSeedRecord> {
+        let mut w = self.inner.lock().await;
+        let rec = w.set_sub_seed_status(subseed_index, status.into(), label)?;
+        Ok(rec.into())
     }
 
     /// Return a complete point-in-time snapshot of balances, federations, notes, and pending ops.
@@ -756,6 +831,128 @@ pub async fn restore_wallet(
     })
 }
 
+/// Initialize a new isolated SIP-0003 sub-seed wallet from an `xslsubA...` envelope without
+/// scanning federations yet. Strictly validates per SIP-0003 §3.4 and refuses overwriting an
+/// existing wallet. Never persists a master mnemonic.
+#[uniffi::export(async_runtime = "tokio")]
+pub async fn wallet_from_sub_seed(
+    wallet_dir: String,
+    network: FfiNetwork,
+    sub_seed_token: String,
+    passphrase: Option<String>,
+    default_soft_cap_grains: Option<u64>,
+) -> FfiResult<Arc<FfiWallet>> {
+    decode_sub_seed_token(&sub_seed_token)?; // Before locking creates the folder.
+    let dir_lock = lock_wallet_dir(&wallet_dir, true).await?;
+    tokio::task::spawn_blocking(move || {
+        let imported = Wallet::from_sub_seed(
+            wallet_dir,
+            network.into(),
+            &sub_seed_token,
+            passphrase,
+            default_soft_cap_grains,
+        );
+        match imported {
+            Ok(wallet) => Ok(Arc::new(FfiWallet::from_wallet(wallet, dir_lock))),
+            Err(e) => {
+                dir_lock.discard_if_unused();
+                Err(e.into())
+            }
+        }
+    })
+    .await
+    .map_err(|e| FfiWalletError::Storage {
+        detail: format!("wallet from_sub_seed task panicked: {e}"),
+    })?
+}
+
+/// Restore an isolated SIP-0003 sub-seed wallet from an `xslsubA...` envelope across one or more
+/// federation URLs using privacy-padded `/v1/restore` + `/v1/checkstate`.
+#[uniffi::export(async_runtime = "tokio")]
+pub async fn restore_wallet_from_sub_seed(
+    wallet_dir: String,
+    network: FfiNetwork,
+    sub_seed_token: String,
+    passphrase: Option<String>,
+    federation_urls: Vec<String>,
+    gap_limit: Option<u32>,
+) -> FfiResult<FfiRestoredWallet> {
+    decode_sub_seed_token(&sub_seed_token)?; // Before locking creates the folder.
+    let dir_lock = lock_wallet_dir(&wallet_dir, true).await?;
+    let restored = Wallet::restore_from_sub_seed(
+        wallet_dir,
+        network.into(),
+        &sub_seed_token,
+        passphrase,
+        &federation_urls,
+        gap_limit,
+    )
+    .await;
+    let (wallet, summaries) = match restored {
+        Ok(restored) => restored,
+        Err(e) => {
+            dir_lock.discard_if_unused();
+            return Err(e.into());
+        }
+    };
+    let ffi_wallet =
+        tokio::task::spawn_blocking(move || Arc::new(FfiWallet::from_wallet(wallet, dir_lock)))
+            .await
+            .map_err(|e| FfiWalletError::Storage {
+                detail: format!("wallet key derivation task panicked: {e}"),
+            })?;
+    Ok(FfiRestoredWallet {
+        wallet: ffi_wallet,
+        summaries: summaries.into_iter().map(Into::into).collect(),
+    })
+}
+
+/// Restore a specific SIP-0003 child slot (`subseed_index >= 1`) directly from a master 24-word
+/// BIP-39 mnemonic across one or more federation URLs without persisting the master mnemonic.
+#[uniffi::export(async_runtime = "tokio")]
+pub async fn restore_sub_seed_wallet_from_mnemonic(
+    wallet_dir: String,
+    network: FfiNetwork,
+    mnemonic_phrase: String,
+    subseed_index: u32,
+    passphrase: Option<String>,
+    federation_urls: Vec<String>,
+    gap_limit: Option<u32>,
+) -> FfiResult<FfiRestoredWallet> {
+    parse_mnemonic_24(&mnemonic_phrase)?; // Before locking creates the folder.
+    if subseed_index == 0 {
+        return Err(CoreError::InvalidSubSeedIndex(0).into());
+    }
+    let dir_lock = lock_wallet_dir(&wallet_dir, true).await?;
+    let restored = Wallet::restore_sub_seed_from_mnemonic(
+        wallet_dir,
+        network.into(),
+        &mnemonic_phrase,
+        subseed_index,
+        passphrase,
+        &federation_urls,
+        gap_limit,
+    )
+    .await;
+    let (wallet, summaries) = match restored {
+        Ok(restored) => restored,
+        Err(e) => {
+            dir_lock.discard_if_unused();
+            return Err(e.into());
+        }
+    };
+    let ffi_wallet =
+        tokio::task::spawn_blocking(move || Arc::new(FfiWallet::from_wallet(wallet, dir_lock)))
+            .await
+            .map_err(|e| FfiWalletError::Storage {
+                detail: format!("wallet key derivation task panicked: {e}"),
+            })?;
+    Ok(FfiRestoredWallet {
+        wallet: ffi_wallet,
+        summaries: summaries.into_iter().map(Into::into).collect(),
+    })
+}
+
 // ---------------------------------------------------------------------------
 // Stateless Utility Functions (Offline UI Helpers)
 // ---------------------------------------------------------------------------
@@ -799,6 +996,38 @@ pub fn generate_mnemonic() -> FfiResult<String> {
 #[uniffi::export]
 pub fn validate_mnemonic(phrase: String) -> bool {
     parse_mnemonic_24(&phrase).is_ok()
+}
+
+/// Derive a SIP-0003 `xslsubA...` provisioning envelope from a 24-word BIP-39 mnemonic and
+/// child slot `subseed_index` (`>= 1`). Refuses index `0`.
+#[uniffi::export]
+pub fn derive_sub_seed_token_from_mnemonic(
+    mnemonic_phrase: String,
+    subseed_index: u32,
+) -> FfiResult<String> {
+    let mnemonic = parse_mnemonic_24(&mnemonic_phrase)?;
+    let master_seed = mnemonic_to_master_seed(&mnemonic, "");
+    let sub_seed = derive_sub_seed(&master_seed, subseed_index)?;
+    Ok(encode_sub_seed_token(subseed_index, &sub_seed)?.to_string())
+}
+
+/// Return `true` if `token` is a strictly valid SIP-0003 `xslsubA...` envelope (exact prefix,
+/// 105-char length, canonical unpadded Base64url, valid 4-byte checksum, version 1, index >= 1,
+/// non-zero 64-byte sub-seed; surrounding whitespace is rejected).
+#[uniffi::export]
+pub fn validate_sub_seed_token(token: String) -> bool {
+    decode_sub_seed_token(&token).is_ok()
+}
+
+/// Strictly validate a SIP-0003 `xslsubA...` envelope offline and return non-secret metadata
+/// (`version` and `subseed_index`) without ever exposing raw sub-seed bytes.
+#[uniffi::export]
+pub fn inspect_sub_seed_token(token: String) -> FfiResult<FfiSubSeedInfo> {
+    let decoded = decode_sub_seed_token(&token)?;
+    Ok(FfiSubSeedInfo {
+        version: SUBSEED_TOKEN_VERSION_V1,
+        subseed_index: decoded.subseed_index,
+    })
 }
 
 /// Compute the BLAKE3 HTLC digest (`64-hex`) from a 32-byte preimage (`64-hex`).

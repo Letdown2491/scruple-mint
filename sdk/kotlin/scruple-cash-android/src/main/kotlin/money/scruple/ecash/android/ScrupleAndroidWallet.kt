@@ -117,6 +117,75 @@ object ScrupleAndroidWallet {
         )
     }
 
+    /** Initialize a new isolated SIP-0003 sub-seed wallet from an `xslsubA...` envelope in app-private storage. */
+    suspend fun fromSubSeed(
+        context: Context,
+        network: ScrupleNetwork,
+        subSeedToken: String,
+        walletName: String = DEFAULT_WALLET_NAME,
+        passphrase: String? = null,
+        useKeystoreEncryption: Boolean = true,
+        defaultSoftCap: Grains? = null,
+    ): ScrupleWallet {
+        val resolvedPassphrase = resolvePassphrase(context, walletName, passphrase, useKeystoreEncryption)
+        return ScrupleWallet.fromSubSeed(
+            walletDir = walletDir(context, walletName),
+            network = network,
+            subSeedToken = subSeedToken,
+            passphrase = resolvedPassphrase,
+            defaultSoftCap = defaultSoftCap,
+        )
+    }
+
+    /** Restore an isolated SIP-0003 sub-seed wallet from an `xslsubA...` envelope across one or more federations. */
+    suspend fun restoreFromSubSeed(
+        context: Context,
+        network: ScrupleNetwork,
+        subSeedToken: String,
+        federationUrls: List<String>,
+        walletName: String = DEFAULT_WALLET_NAME,
+        passphrase: String? = null,
+        useKeystoreEncryption: Boolean = true,
+        gapLimit: Int? = null,
+    ): RestoredWallet {
+        val resolvedPassphrase = resolvePassphrase(context, walletName, passphrase, useKeystoreEncryption)
+        return ScrupleWallet.restoreFromSubSeed(
+            walletDir = walletDir(context, walletName),
+            network = network,
+            subSeedToken = subSeedToken,
+            federationUrls = federationUrls,
+            passphrase = resolvedPassphrase,
+            gapLimit = gapLimit,
+        )
+    }
+
+    /**
+     * Recover a specific SIP-0003 child slot (`subseedIndex >= 1`) directly from a master 24-word
+     * BIP-39 mnemonic without persisting the master mnemonic on this device.
+     */
+    suspend fun restoreSubSeedFromMnemonic(
+        context: Context,
+        network: ScrupleNetwork,
+        mnemonic: String,
+        subseedIndex: Long,
+        federationUrls: List<String>,
+        walletName: String = DEFAULT_WALLET_NAME,
+        passphrase: String? = null,
+        useKeystoreEncryption: Boolean = true,
+        gapLimit: Int? = null,
+    ): RestoredWallet {
+        val resolvedPassphrase = resolvePassphrase(context, walletName, passphrase, useKeystoreEncryption)
+        return ScrupleWallet.restoreSubSeedFromMnemonic(
+            walletDir = walletDir(context, walletName),
+            network = network,
+            mnemonic = mnemonic,
+            subseedIndex = subseedIndex,
+            federationUrls = federationUrls,
+            passphrase = resolvedPassphrase,
+            gapLimit = gapLimit,
+        )
+    }
+
     private fun resolvePassphrase(
         context: Context,
         walletName: String,

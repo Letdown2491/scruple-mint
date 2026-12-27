@@ -595,4 +595,150 @@ class ScrupleWalletSdkTest {
         assertFalse(token.hasP2pk)
         assertFalse(token.isBearerOnly)
     }
+
+    @Test
+    fun sip0003SubSeedGoldenVectorsLifecycleAndGuards() = runTest {
+        val phrase = "abandon ".repeat(23) + "art"
+        val vectorBSlot1 =
+            "xslsubAAQEAAADdpX_NsIenK_CIWQ_HLRGyCgtodNE-VFvfCY84YGHNXLWcRfBX9mbMQwZggJTZOcRZyI6kpfeihbg7KWuUha0QA87XVQ"
+
+        // 1. Offline helpers match SIP-0003 §3.6 Vector B and reject invalid indices/tokens strictly.
+        for (badIndex in listOf(0L, -1L, Long.MIN_VALUE, 0x1_0000_0000L)) {
+            assertFailsWith<ScrupleError.InvalidArgument> {
+                ScrupleSubSeed.deriveFromMnemonic(phrase, badIndex)
+            }
+        }
+        val derived1 = ScrupleSubSeed.deriveFromMnemonic(phrase, 1L)
+        assertEquals(ScrupleSubSeed.TOKEN_LENGTH, derived1.length)
+        assertEquals(vectorBSlot1, derived1)
+        assertTrue(ScrupleSubSeed.isValid(derived1))
+        assertFalse(ScrupleSubSeed.isValid(" $derived1"))
+        assertFalse(ScrupleSubSeed.isValid("$derived1\n"))
+        assertFalse(ScrupleSubSeed.isValid(phrase))
+
+        val maxIndexToken = ScrupleSubSeed.deriveFromMnemonic(phrase, 0xFFFF_FFFFL)
+        val maxInfo = ScrupleSubSeed.inspect(maxIndexToken)
+        assertEquals(1, maxInfo.version)
+        assertEquals(0xFFFF_FFFFL, maxInfo.subseedIndex)
+
+        val info1 = ScrupleSubSeed.inspect(derived1)
+        assertEquals(1, info1.version)
+        assertEquals(1L, info1.subseedIndex)
+        assertNull(ScrupleSubSeed.inspectOrNull("${derived1}A"))
+        val badInspect = assertFailsWith<ScrupleError.ProtocolError> {
+            ScrupleSubSeed.inspect("${derived1.dropLast(1)}B")
+        }
+        assertFalse(badInspect.message.contains(derived1))
+
+        // 2. Primary wallet provisioning, slot status tracking, and redacted toString().
+        val rootDir = Files.createTempDirectory("scruple-kotlin-sip0003").toFile()
+        try {
+            val primaryDir = File(rootDir, "primary")
+            val primary = ScrupleWallet.fromMnemonic(primaryDir, ScrupleNetwork.DEVNET, phrase, passphrase = "p1")
+            try {
+                assertFalse(primary.isSubSeed)
+                assertNull(primary.subseedIndex)
+                assertFalse(primary.state.value.isSubSeed)
+                assertNull(primary.state.value.subseedIndex)
+                assertEquals(phrase, primary.mnemonic())
+                assertEquals(phrase, primary.mnemonicOrNull())
+
+                assertFailsWith<ScrupleError.InvalidArgument> { primary.deriveSubSeedToken(0L) }
+                assertFailsWith<ScrupleError.InvalidArgument> { primary.deriveSubSeedToken(-5L) }
+                assertEquals(vectorBSlot1, primary.deriveSubSeedToken(1L))
+
+                val prov1 = primary.provisionNextSubSeed("agent-1")
+                assertEquals(1L, prov1.subseedIndex)
+                assertEquals(vectorBSlot1, prov1.token)
+                assertEquals("agent-1", prov1.label)
+                assertFalse(prov1.toString().contains(vectorBSlot1))
+                assertTrue(prov1.toString().contains("<redacted>"))
+
+                val prov2 = primary.provisionNextSubSeed("tablet")
+                assertEquals(2L, prov2.subseedIndex)
+                assertNotEquals(prov1.token, prov2.token)
+
+                val slots = primary.provisionedSubSeeds()
+                assertEquals(2, slots.size)
+                assertEquals(SubSeedSlotStatus.ACTIVE, slots[0].status)
+                val retired = primary.setSubSeedStatus(2L, SubSeedSlotStatus.COMPROMISED, "lost-device")
+                assertEquals(SubSeedSlotStatus.COMPROMISED, retired.status)
+                assertEquals("lost-device", retired.label)
+
+                val primaryPk = primary.sqisignPubkeyHex
+
+                // 3. Sub-seed wallet lifecycle: isolated keys, no mnemonic, refuses nested derivation.
+                val sub1Dir = File(rootDir, "sub1")
+                val sub1 = ScrupleWallet.fromSubSeed(
+                    walletDir = sub1Dir,
+                    network = ScrupleNetwork.DEVNET,
+                    subSeedToken = prov1.token,
+                    passphrase = "s1",
+                    defaultSoftCap = "5".xsl,
+                )
+                try {
+                    assertTrue(sub1.isSubSeed)
+                    assertEquals(1L, sub1.subseedIndex)
+                    assertTrue(sub1.state.value.isSubSeed)
+                    assertEquals(1L, sub1.state.value.subseedIndex)
+                    assertNotEquals(primaryPk, sub1.sqisignPubkeyHex)
+                    assertNull(sub1.mnemonicOrNull())
+                    assertFailsWith<ScrupleError.InvalidArgument> { sub1.mnemonic() }
+                    assertFailsWith<ScrupleError.InvalidArgument> { sub1.deriveSubSeedToken(1L) }
+                    assertFailsWith<ScrupleError.InvalidArgument> { sub1.provisionNextSubSeed("nested") }
+                    assertFailsWith<ScrupleError.InvalidArgument> {
+                        sub1.setSubSeedStatus(1L, SubSeedSlotStatus.RETIRED)
+                    }
+
+                    // Lock exclusion applies to sub-seed wallets too.
+                    assertFailsWith<ScrupleError.WalletInUse> {
+                        ScrupleWallet.open(sub1Dir, ScrupleNetwork.DEVNET, passphrase = "s1")
+                    }
+                    val sub1Pk = sub1.sqisignPubkeyHex
+                    sub1.close()
+
+                    // Refuses overwriting existing sub-seed wallet.
+                    assertFailsWith<ScrupleError.StorageError> {
+                        ScrupleWallet.fromSubSeed(sub1Dir, ScrupleNetwork.DEVNET, prov1.token, passphrase = "s1")
+                    }
+
+                    // Reopening preserves sub-seed identity & pubkey.
+                    val reopened = ScrupleWallet.open(sub1Dir, ScrupleNetwork.DEVNET, passphrase = "s1")
+                    try {
+                        assertTrue(reopened.isSubSeed)
+                        assertEquals(1L, reopened.subseedIndex)
+                        assertEquals(sub1Pk, reopened.sqisignPubkeyHex)
+                        assertNull(reopened.mnemonicOrNull())
+                    } finally {
+                        reopened.close()
+                    }
+                } finally {
+                    sub1.close()
+                }
+
+                // Plaintext sub-seed wallet file must never contain the master mnemonic.
+                val sub2Dir = File(rootDir, "sub2")
+                val sub2 = ScrupleWallet.fromSubSeed(sub2Dir, ScrupleNetwork.DEVNET, prov2.token)
+                try {
+                    assertNotEquals(primaryPk, sub2.sqisignPubkeyHex)
+                    val diskJson = File(sub2Dir, "wallet.json").readText()
+                    assertFalse(diskJson.contains("abandon"))
+                    assertFalse(diskJson.contains("\"mnemonic\""))
+                } finally {
+                    sub2.close()
+                }
+
+                // Invalid sub-seed token leaves no directory behind.
+                val badDir = File(rootDir, "bad-sub")
+                assertFailsWith<ScrupleError.ProtocolError> {
+                    ScrupleWallet.fromSubSeed(badDir, ScrupleNetwork.DEVNET, phrase)
+                }
+                assertFalse(badDir.exists())
+            } finally {
+                primary.close()
+            }
+        } finally {
+            rootDir.deleteRecursively()
+        }
+    }
 }

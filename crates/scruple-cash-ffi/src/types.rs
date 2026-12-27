@@ -1,6 +1,7 @@
 //! UniFFI-exported data records and enums for the Scruple eCash Kotlin/JVM/Android SDK.
 
 use std::collections::HashMap;
+use std::fmt;
 use std::sync::Arc;
 
 use scruple_cash_core::{
@@ -11,8 +12,9 @@ use scruple_cash_core::{
 };
 use scruple_cash_wallet::{
     FederationBalance, FederationRecord, HtlcInvoice, MeltSubmission, PendingMeltRecord,
-    PendingMintQuoteRecord, PendingReceiveRecord, PendingSendRecord, RecoverySummary,
-    RestoreSummary, SendResult, SentTokenRecord, SentTokenState, WalletNote, WalletNoteState,
+    PendingMintQuoteRecord, PendingReceiveRecord, PendingSendRecord, ProvisionedSubSeedRecord,
+    RecoverySummary, RestoreSummary, SendResult, SentTokenRecord, SentTokenState,
+    SubSeedSlotStatus, WalletNote, WalletNoteState,
 };
 
 use crate::error::{FfiResult, FfiWalletError};
@@ -717,6 +719,86 @@ impl From<&PendingMeltRecord> for FfiPendingMelt {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum FfiSubSeedSlotStatus {
+    Active,
+    Retired,
+    Compromised,
+}
+
+impl From<SubSeedSlotStatus> for FfiSubSeedSlotStatus {
+    fn from(value: SubSeedSlotStatus) -> Self {
+        match value {
+            SubSeedSlotStatus::Active => Self::Active,
+            SubSeedSlotStatus::Retired => Self::Retired,
+            SubSeedSlotStatus::Compromised => Self::Compromised,
+        }
+    }
+}
+
+impl From<FfiSubSeedSlotStatus> for SubSeedSlotStatus {
+    fn from(value: FfiSubSeedSlotStatus) -> Self {
+        match value {
+            FfiSubSeedSlotStatus::Active => Self::Active,
+            FfiSubSeedSlotStatus::Retired => Self::Retired,
+            FfiSubSeedSlotStatus::Compromised => Self::Compromised,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiSubSeedInfo {
+    pub version: u8,
+    pub subseed_index: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiProvisionedSubSeedRecord {
+    pub subseed_index: u32,
+    pub label: String,
+    pub created_unix: u64,
+    pub status: FfiSubSeedSlotStatus,
+}
+
+impl From<&ProvisionedSubSeedRecord> for FfiProvisionedSubSeedRecord {
+    fn from(r: &ProvisionedSubSeedRecord) -> Self {
+        Self {
+            subseed_index: r.subseed_index,
+            label: r.label.clone(),
+            created_unix: r.created_unix,
+            status: r.status.into(),
+        }
+    }
+}
+
+impl From<ProvisionedSubSeedRecord> for FfiProvisionedSubSeedRecord {
+    fn from(r: ProvisionedSubSeedRecord) -> Self {
+        Self {
+            subseed_index: r.subseed_index,
+            label: r.label,
+            created_unix: r.created_unix,
+            status: r.status.into(),
+        }
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiProvisionedSubSeed {
+    pub subseed_index: u32,
+    pub token: String,
+    pub label: String,
+}
+
+impl fmt::Debug for FfiProvisionedSubSeed {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("FfiProvisionedSubSeed")
+            .field("subseed_index", &self.subseed_index)
+            .field("label", &self.label)
+            .field("token", &"<redacted>")
+            .finish()
+    }
+}
+
 #[derive(Debug, Clone, uniffi::Record)]
 pub struct FfiWalletSnapshot {
     pub network: FfiNetwork,
@@ -734,6 +816,8 @@ pub struct FfiWalletSnapshot {
     pub pending_sends: Vec<FfiPendingSend>,
     pub pending_receives: Vec<FfiPendingReceive>,
     pub pending_melts: Vec<FfiPendingMelt>,
+    pub is_sub_seed: bool,
+    pub subseed_index: Option<u32>,
 }
 
 // ---------------------------------------------------------------------------
