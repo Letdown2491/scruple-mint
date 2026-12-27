@@ -1793,6 +1793,14 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
                 &m.nullifiers,
                 state.epoch_id,
             )?;
+            if !m.claimed_htlc_preimages.is_empty() {
+                FedStorage::record_htlc_preimages_in_wtx(
+                    wtx,
+                    in_tree_id,
+                    &m.claimed_htlc_preimages,
+                )?;
+                m.claimed_htlc_preimages.clear();
+            }
 
             // Append held change commitments ONLY NOW that L1 reached standard_confirmations!
             let target_tree = m.out_tree_id.unwrap_or(state.active_tree_id);
@@ -2067,6 +2075,14 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
                     &m.nullifiers,
                     state.epoch_id,
                 )?;
+                if !m.claimed_htlc_preimages.is_empty() {
+                    FedStorage::record_htlc_preimages_in_wtx(
+                        wtx,
+                        in_tree_id,
+                        &m.claimed_htlc_preimages,
+                    )?;
+                    m.claimed_htlc_preimages.clear();
+                }
                 let target_tree = m.out_tree_id.unwrap_or(state.active_tree_id);
                 let melt_amount = m.payout_amount_grains.saturating_add(m.fee_reserve_grains);
                 let refund_lock = m.refund_lock_hash.unwrap_or(BEARER_LOCK_HASH);
@@ -2143,6 +2159,7 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
                 m.state = MeltState::Refunded;
                 m.refund_leaf_index = None;
                 m.change_leaf_indices.clear();
+                m.claimed_htlc_preimages.clear();
                 m.last_epoch_id = state.epoch_id;
                 m.last_epoch_timestamp = state.epoch_timestamp;
                 m.guardian_sigs = sigs;

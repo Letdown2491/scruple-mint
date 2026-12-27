@@ -29,7 +29,7 @@ pub use storage::{
 };
 pub use wallet::{
     build_padded_checkstate_batch, build_padded_restore_batch, FederationBalance, HtlcInvoice,
-    MeltSubmission, RecoverySummary, RestoreSummary, SendResult, Wallet,
+    HtlcPreimageStatus, MeltSubmission, RecoverySummary, RestoreSummary, SendResult, Wallet,
     CHECKSTATE_PADDING_MULTIPLE, MAX_REASONABLE_SWAP_FEE_GRAINS, RESTORE_PADDING_MULTIPLE,
     SUBTREE_BUCKET_HEIGHT, SUBTREE_BUCKET_SIZE, USER_LOCK_SQISIGN_ACCOUNT,
 };

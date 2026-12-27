@@ -228,6 +228,15 @@ enum Commands {
         /// Portable scashA... HTLC token string.
         token: String,
     },
+    /// Check an HTLC (0x02 / 0x03) note's status via privacy-padded `/v1/checkstate` and return its
+    /// cryptographically verified 32-byte claim preimage once claimed.
+    HtlcPreimage {
+        /// Portable scashA... HTLC token string (omit when passing --sent-id).
+        token: Option<String>,
+        /// Outgoing sent-token outbox ID (alternative to passing a raw token string).
+        #[arg(long)]
+        sent_id: Option<String>,
+    },
     /// Print this wallet's deterministic 83-byte SQIsign Level 1 public key (hex) for P2PK/HTLC locks.
     Pubkey,
 }
@@ -557,6 +566,25 @@ async fn run(cli: Cli) -> Result<(), String> {
                 "leaf_index": note.leaf_index,
                 "swap_response": swap,
             }))
+        }
+        Commands::HtlcPreimage { token, sent_id } => {
+            let status = match (token.as_deref(), sent_id.as_deref()) {
+                (Some(tok), None) => wallet
+                    .htlc_check_preimage(tok)
+                    .await
+                    .map_err(|e| e.to_string())?,
+                (None, Some(id)) => wallet
+                    .htlc_check_sent_preimage(id)
+                    .await
+                    .map_err(|e| e.to_string())?,
+                _ => {
+                    return Err(
+                        "provide either a positional scashA... token OR --sent-id (not both)"
+                            .into(),
+                    )
+                }
+            };
+            print_json(&status)
         }
         Commands::Pubkey => {
             println!("{}", hex::encode(wallet.sqisign_pubkey()));

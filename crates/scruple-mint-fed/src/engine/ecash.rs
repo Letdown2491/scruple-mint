@@ -289,7 +289,7 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
     /// immediately without ever entering STARK verification or BFT leader forwarding.
     pub fn pre_validate_melt(&self, req: &MeltRequest) -> FedResult<MeltQuote> {
         validate_melt_shape(req, &self.config.limits)?;
-        validate_enabled_lock_witnesses(&req.lock_witnesses, self.config.enable_sha256_htlc)?;
+        validate_melt_lock_witnesses(&req.lock_witnesses, self.config.enable_sha256_htlc, false)?;
         let state = self.load_state()?;
         let quote = self.load_unpaid_melt_for_ts(&req.quote_id, state.epoch_timestamp)?;
         self.validate_trees_and_anchor(
@@ -445,6 +445,7 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
         if let Some(resp) = self.cached_melt_response_with_hash(&req, req_hash)? {
             return Ok(resp);
         }
+        validate_melt_lock_witnesses(&req.lock_witnesses, self.config.enable_sha256_htlc, false)?;
 
         // 2. Load quote, validate trees/anchor snapshot, and verify bind_digest + STARK off-lock.
         let snapshot_state = self.load_state()?;
@@ -1015,6 +1016,12 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
             &req.nullifiers,
             state.epoch_id,
         )?;
+        let claimed_preimages = extract_claimed_htlc_preimages(
+            &req.nullifiers,
+            &req.in_lock_hashes,
+            &req.lock_witnesses,
+        );
+        FedStorage::record_htlc_preimages_in_wtx(wtx, req.in_tree_id, &claimed_preimages)?;
         let (leaf_indices, out_meta) = if req.out_commitments.is_empty() {
             let meta = FedStorage::load_tree_meta_in_wtx(wtx, req.out_tree_id)?
                 .ok_or_else(|| FedError::NotFound(format!("tree {}", req.out_tree_id)))?;
@@ -1133,6 +1140,11 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
         } else {
             None
         };
+        quote.claimed_htlc_preimages = extract_claimed_htlc_preimages(
+            &req.nullifiers,
+            &req.in_lock_hashes,
+            &req.lock_witnesses,
+        );
         quote.last_epoch_id = state.epoch_id;
         quote.last_epoch_timestamp = state.epoch_timestamp;
         quote.guardian_sigs = guardian_sigs;
@@ -1362,6 +1374,57 @@ pub(super) fn validate_enabled_lock_witnesses(
         }
     }
     Ok(())
+}
+
+/// Validate melt lock witnesses per SIP-0002 §6.4: in addition to enabled lock-tag checks, live
+/// `/v1/melt/xsl` requests MUST NOT spend HTLC inputs via the `Claim` witness path (`0x02` or
+/// `0x03`). HTLC claimants MUST claim via instant `/v1/swap` first so preimage disclosure is
+/// immediately atomic at BFT finality rather than delayed or reversed by the melt `PENDING` window.
+pub(super) fn validate_melt_lock_witnesses(
+    lock_witnesses: &[LockAuthorization],
+    allow_sha256_htlc: bool,
+    is_replay: bool,
+) -> FedResult<()> {
+    validate_enabled_lock_witnesses(lock_witnesses, allow_sha256_htlc)?;
+    if !is_replay {
+        for auth in lock_witnesses {
+            if auth.is_htlc_claim() {
+                return Err(FedError::LockVerificationFailed(format!(
+                    "input {}: HTLC claim witnesses must be spent via /v1/swap before melting to preserve atomic preimage disclosure",
+                    auth.input_index
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Extract verified `(nullifier, preimage)` pairs for locked HTLC inputs using the exact same
+/// `in_lock_hashes` + first-matching `input_index` lookup as `verify_input_locks`, ensuring
+/// unverified extra entries on bearer inputs or duplicate `input_index` records can never inject
+/// or overwrite entries in `HTLC_PREIMAGES_TABLE`.
+pub(super) fn extract_claimed_htlc_preimages(
+    nullifiers: &[Hash32],
+    in_lock_hashes: &[Hash32],
+    lock_witnesses: &[LockAuthorization],
+) -> Vec<(Hash32, Hash32)> {
+    let mut out = Vec::new();
+    for (idx, lock_hash) in in_lock_hashes.iter().enumerate() {
+        if *lock_hash == BEARER_LOCK_HASH {
+            continue;
+        }
+        let Some(&nf) = nullifiers.get(idx) else {
+            continue;
+        };
+        if let Some(preimage) = lock_witnesses
+            .iter()
+            .find(|w| w.input_index == idx)
+            .and_then(LockAuthorization::claimed_htlc_preimage)
+        {
+            out.push((nf, preimage));
+        }
+    }
+    out
 }
 
 #[allow(clippy::too_many_arguments)]

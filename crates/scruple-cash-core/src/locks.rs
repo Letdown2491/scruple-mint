@@ -360,6 +360,16 @@ impl LockDescriptor {
         }
     }
 
+    /// Verify that a 32-byte `preimage` matches this HTLC lock's digest (`0x02` BLAKE3 or `0x03`
+    /// SHA-256). Always returns `false` for non-HTLC locks (`P2pk`).
+    pub fn verify_htlc_preimage(&self, preimage: &Hash32) -> bool {
+        match self {
+            Self::Htlc(h) => compute_htlc_digest(preimage) == h.htlc_digest,
+            Self::HtlcSha256(h) => compute_htlc_sha256_digest(preimage) == h.htlc_digest,
+            Self::P2pk(_) => false,
+        }
+    }
+
     pub fn to_bytes(&self) -> Vec<u8> {
         let mut enc = Encoder::with_capacity(210);
         match self {
@@ -422,6 +432,27 @@ impl LockAuthorization {
             spend_digest,
             epoch_timestamp,
         )
+    }
+
+    /// Return `true` if this authorization uses an HTLC `Claim` witness (`0x02` or `0x03`).
+    pub fn is_htlc_claim(&self) -> bool {
+        matches!(
+            &self.witness,
+            LockWitness::Htlc(HtlcWitness::Claim { .. })
+                | LockWitness::HtlcSha256(HtlcWitness::Claim { .. })
+        )
+    }
+
+    /// Extract the 32-byte preimage if this authorization is a matched HTLC `Claim` (`0x02` or `0x03`).
+    pub fn claimed_htlc_preimage(&self) -> Option<Hash32> {
+        match (&self.descriptor, &self.witness) {
+            (LockDescriptor::Htlc(_), LockWitness::Htlc(HtlcWitness::Claim { preimage, .. }))
+            | (
+                LockDescriptor::HtlcSha256(_),
+                LockWitness::HtlcSha256(HtlcWitness::Claim { preimage, .. }),
+            ) => Some(*preimage),
+            _ => None,
+        }
     }
 }
 
@@ -883,5 +914,66 @@ mod tests {
             ),
             Err(CoreError::InvalidLockDescriptor(_))
         ));
+
+        // 7. Helper methods for preimage verification and claim extraction.
+        let p2pk_desc = LockDescriptor::P2pk(P2pkLock {
+            receiver_pk: rx_pk,
+            locktime,
+            refund_pk: rf_pk,
+        });
+        let real_blake3_desc = LockDescriptor::Htlc(HtlcLock {
+            htlc_digest: compute_htlc_digest(&preimage),
+            receiver_pk: rx_pk,
+            locktime,
+            refund_pk: rf_pk,
+        });
+        // Cross-domain: a 0x02 descriptor holding a SHA-256 digest rejects the SHA-256 preimage.
+        assert!(!blake3_desc.verify_htlc_preimage(&preimage));
+        assert!(real_blake3_desc.verify_htlc_preimage(&preimage));
+        assert!(!real_blake3_desc.verify_htlc_preimage(&[0x99u8; 32]));
+        assert!(sha_desc.verify_htlc_preimage(&preimage));
+        assert!(!sha_desc.verify_htlc_preimage(&[0x99u8; 32]));
+        assert!(!p2pk_desc.verify_htlc_preimage(&preimage));
+
+        let claim_02 = LockAuthorization {
+            input_index: 0,
+            descriptor: real_blake3_desc.clone(),
+            witness: LockWitness::Htlc(HtlcWitness::Claim {
+                preimage,
+                sig: rx_sig,
+            }),
+        };
+        assert!(claim_02.is_htlc_claim());
+        assert_eq!(claim_02.claimed_htlc_preimage(), Some(preimage));
+
+        let claim_03 = LockAuthorization {
+            input_index: 0,
+            descriptor: sha_desc.clone(),
+            witness: LockWitness::HtlcSha256(HtlcWitness::Claim {
+                preimage,
+                sig: rx_sig,
+            }),
+        };
+        assert!(claim_03.is_htlc_claim());
+        assert_eq!(claim_03.claimed_htlc_preimage(), Some(preimage));
+
+        let refund_03 = LockAuthorization {
+            input_index: 0,
+            descriptor: sha_desc.clone(),
+            witness: LockWitness::HtlcSha256(HtlcWitness::Refund { sig: rf_sig }),
+        };
+        assert!(!refund_03.is_htlc_claim());
+        assert_eq!(refund_03.claimed_htlc_preimage(), None);
+
+        let mismatched = LockAuthorization {
+            input_index: 0,
+            descriptor: blake3_desc,
+            witness: LockWitness::HtlcSha256(HtlcWitness::Claim {
+                preimage,
+                sig: rx_sig,
+            }),
+        };
+        assert!(mismatched.is_htlc_claim());
+        assert_eq!(mismatched.claimed_htlc_preimage(), None);
     }
 }

@@ -9,7 +9,7 @@ use scruple_cash_core::{
 };
 
 use crate::error::{WalletError, WalletResult};
-use crate::wallet::{HtlcInvoice, Wallet};
+use crate::wallet::{HtlcInvoice, HtlcPreimageStatus, Wallet};
 
 /// Minimum required locktime safety margin (seconds) between Federation A's incoming HTLC expiry
 /// and Federation B's outgoing HTLC expiry so Router always has ample time to claim leg A after
@@ -178,14 +178,26 @@ pub async fn cross_fed_htlc_swap(
     // 4. Bob claims Federation B HTLC note by revealing `preimage` + SQIsign signature.
     let (bob_note, _bob_swap) = bob.htlc_claim(&router_send.token, preimage).await?;
 
-    // 5. Router observes `preimage` from Bob's claim and claims Alice's Federation A HTLC note.
-    let (router_note, _router_swap) = router.htlc_claim(&alice_send.token, preimage).await?;
+    // 5. Router learns `preimage` non-interactively from Federation B's `/v1/checkstate` preimage
+    //    disclosure (verifying `BLAKE3("scruple-ecash-htlc-v1" || P) == htlc_digest`), and claims
+    //    Alice's Federation A HTLC note without relying on Bob to share `P` out-of-band.
+    let learned_preimage = match router.htlc_check_preimage(&router_send.token).await? {
+        HtlcPreimageStatus::Claimed { preimage: p } => p,
+        other => {
+            return Err(WalletError::Htlc(format!(
+                "expected Federation B HTLC note to disclose claim preimage, got {other:?}"
+            )));
+        }
+    };
+    let (router_note, _router_swap) = router
+        .htlc_claim(&alice_send.token, learned_preimage)
+        .await?;
 
     Ok(CrossFedHtlcSwapResult {
         fed_a_id: hex::encode(fed_a_id),
         fed_b_id: hex::encode(fed_b_id),
         htlc_digest_hex: invoice.htlc_digest_hex,
-        preimage_hex: hex::encode(preimage),
+        preimage_hex: hex::encode(learned_preimage),
         alice_to_router_token: alice_send.token,
         router_to_bob_token: router_send.token,
         bob_received_grains: bob_note.amount,

@@ -29,7 +29,8 @@ use scruple_cash_core::{
 };
 use scruple_cash_wallet::{
     epoch_attestation_digest, verify_mint_quote_sigs, verify_quorum_epoch_attestation,
-    verify_swap_response, PendingMeltRecord, Wallet, WalletError, WalletNoteState,
+    verify_swap_response, HtlcPreimageStatus, PendingMeltRecord, Wallet, WalletError,
+    WalletNoteState,
 };
 use scruple_mint_fed::{GuardianBftKeypair, ScrupleCashZkVerifier};
 
@@ -1614,6 +1615,130 @@ async fn ghsa_95wp_attacker_wallet_cannot_steal_victim_paid_quote_and_tampered_c
     let sup_id = polled_parent.additional_quote_ids[0].clone();
 
     assert!(attacker.mint(&fed_id, &sup_id).await.is_err());
-    let (sup_note, _sup_resp) = victim.mint(&fed_id, &quote.quote_id).await.unwrap();
+    let (sup_note, _sup_resp) = victim.mint(&fed_id, &sup_id).await.unwrap();
     assert_eq!(sup_note.amount, 25_000);
+}
+
+// ---------------------------------------------------------------------------
+// Issue #35: HTLC preimage disclosure across Byzantine & mixed-upgrade guardians
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn htlc_preimage_disclosure_ignores_byzantine_preimages_and_accepts_single_honest_guardian() {
+    #[derive(Clone, Copy)]
+    enum GuardianMode {
+        Honest,
+        BogusPreimage,
+        StripPreimages,
+    }
+
+    let modes = Arc::new(Mutex::new([
+        GuardianMode::BogusPreimage,
+        GuardianMode::Honest,
+        GuardianMode::Honest,
+        GuardianMode::Honest,
+    ]));
+
+    let make_ic = |idx: usize| -> InterceptFn {
+        let modes = Arc::clone(&modes);
+        Arc::new(move |method, path, _req, resp| {
+            if method == "POST" && path == "/v1/checkstate" {
+                let mode = modes.lock().unwrap()[idx];
+                match mode {
+                    GuardianMode::Honest => return None,
+                    GuardianMode::BogusPreimage => {
+                        if let Ok(mut cs) = serde_json::from_slice::<CheckStateResponse>(resp) {
+                            cs.preimages = cs
+                                .states
+                                .iter()
+                                .map(|st| (*st == NullifierState::Spent).then_some([0xEEu8; 32]))
+                                .collect();
+                            return respond_json(200, &serde_json::to_string(&cs).unwrap());
+                        }
+                    }
+                    GuardianMode::StripPreimages => {
+                        if let Ok(mut cs) = serde_json::from_slice::<CheckStateResponse>(resp) {
+                            cs.preimages.clear();
+                            return respond_json(200, &serde_json::to_string(&cs).unwrap());
+                        }
+                    }
+                }
+            }
+            None
+        })
+    };
+
+    let fed = spawn_multi_proxy_fed(
+        Network::Devnet,
+        96,
+        [make_ic(0), make_ic(1), make_ic(2), make_ic(3)],
+    )
+    .await;
+    let fed_id = fed.fed_id;
+
+    let alice_dir = tempfile::tempdir().unwrap();
+    let bob_dir = tempfile::tempdir().unwrap();
+    let (mut alice, _) = Wallet::init(alice_dir.path(), Network::Devnet, None, None).unwrap();
+    let (mut bob, _) = Wallet::init(bob_dir.path(), Network::Devnet, None, None).unwrap();
+    alice.join_federation(&fed.urls, None).await.unwrap();
+    bob.join_federation(&fed.urls, None).await.unwrap();
+    fund_wallet(&fed, &mut alice, 100_000).await;
+
+    let preimage = [0x5Au8; 32];
+    let digest = compute_htlc_digest(&preimage);
+    let (send_res, _) = alice
+        .htlc_create_note(
+            &fed_id,
+            50_000,
+            digest,
+            bob.sqisign_pubkey(),
+            600,
+            "htlc-02",
+        )
+        .await
+        .unwrap();
+
+    // Before claim: honest quorum reports Unspent.
+    assert_eq!(
+        alice.htlc_check_preimage(&send_res.token).await.unwrap(),
+        HtlcPreimageStatus::Unspent
+    );
+
+    // Bob claims the HTLC note.
+    let _ = bob.htlc_claim(&send_res.token, preimage).await.unwrap();
+
+    // Case 1: Guardian 0 returns a bogus preimage (`[0xEE; 32]`); wallet rejects it and returns
+    // the verified real preimage from the honest guardians!
+    assert_eq!(
+        alice.htlc_check_preimage(&send_res.token).await.unwrap(),
+        HtlcPreimageStatus::Claimed { preimage }
+    );
+
+    // Case 2 (rolling upgrade): 3 guardians strip `preimages` (simulating older mints returning
+    // SPENT only), while just 1 honest upgraded guardian discloses the real preimage -> wallet
+    // STILL recovers and verifies `Claimed { preimage }`!
+    *modes.lock().unwrap() = [
+        GuardianMode::StripPreimages,
+        GuardianMode::StripPreimages,
+        GuardianMode::StripPreimages,
+        GuardianMode::Honest,
+    ];
+    assert_eq!(
+        alice.htlc_check_preimage(&send_res.token).await.unwrap(),
+        HtlcPreimageStatus::Claimed { preimage }
+    );
+
+    // Case 3: All 4 guardians strip `preimages` (all-legacy federation) -> SpentWithoutPreimage.
+    *modes.lock().unwrap() = [GuardianMode::StripPreimages; 4];
+    assert_eq!(
+        alice.htlc_check_preimage(&send_res.token).await.unwrap(),
+        HtlcPreimageStatus::SpentWithoutPreimage
+    );
+
+    // Case 4: All 4 guardians return bogus preimages -> wallet NEVER accepts unverified preimage!
+    *modes.lock().unwrap() = [GuardianMode::BogusPreimage; 4];
+    assert!(matches!(
+        alice.htlc_check_preimage(&send_res.token).await,
+        Err(WalletError::InvalidResponse(_))
+    ));
 }

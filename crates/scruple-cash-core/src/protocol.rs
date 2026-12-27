@@ -4,7 +4,8 @@ use crate::crypto::{Hash32, HintTag};
 use crate::locks::{LockAuthorization, LOCK_TAG_HTLC, LOCK_TAG_P2PK};
 use crate::params::Network;
 use crate::serde_hex::{
-    hex16, hex16_vec, hex32, hex32_vec, hex83, hex_bytes, opt_hex176, opt_hex32, opt_hex83,
+    hex16, hex16_vec, hex32, hex32_vec, hex83, hex_bytes, opt_hex176, opt_hex32, opt_hex32_vec,
+    opt_hex83,
 };
 use crate::sqisign::{PK_LEN, SIG_LEN};
 
@@ -505,10 +506,25 @@ pub struct CheckStateRequest {
     pub nullifiers: Vec<Hash32>,
 }
 
+fn should_skip_preimages(preimages: &[Option<Hash32>]) -> bool {
+    preimages.is_empty() || preimages.iter().all(Option::is_none)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CheckStateResponse {
     pub tree_id: u32,
     pub states: Vec<NullifierState>,
+    /// Optional 32-byte HTLC claim preimages aligned index-for-index with `states` (SIP-0002 §6.5).
+    ///
+    /// Populated only for `SPENT` notes spent via an HTLC `Claim` witness (`0x02` BLAKE3 or `0x03`
+    /// SHA-256). Omitted completely from JSON whenever no nullifier in the batch has a recorded
+    /// preimage, preserving zero overhead on standard bearer queries and backward compatibility.
+    #[serde(
+        default,
+        skip_serializing_if = "should_skip_preimages",
+        with = "opt_hex32_vec"
+    )]
+    pub preimages: Vec<Option<Hash32>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -741,5 +757,58 @@ mod tests {
             let s = serde_json::to_string(&state).unwrap();
             assert_eq!(serde_json::from_str::<MeltState>(&s).unwrap(), state);
         }
+
+        // CheckStateResponse omits `preimages` when empty or all None (backward-compatible).
+        let cs_empty = CheckStateResponse {
+            tree_id: 0,
+            states: vec![NullifierState::Unspent, NullifierState::Spent],
+            preimages: Vec::new(),
+        };
+        let cs_empty_json = serde_json::to_string(&cs_empty).unwrap();
+        assert!(!cs_empty_json.contains("preimages"));
+        assert_eq!(
+            serde_json::from_str::<CheckStateResponse>(&cs_empty_json).unwrap(),
+            cs_empty
+        );
+
+        let cs_all_none = CheckStateResponse {
+            tree_id: 0,
+            states: vec![NullifierState::Unspent, NullifierState::Spent],
+            preimages: vec![None, None],
+        };
+        let cs_all_none_json = serde_json::to_string(&cs_all_none).unwrap();
+        assert!(!cs_all_none_json.contains("preimages"));
+        assert_eq!(
+            serde_json::from_str::<CheckStateResponse>(&cs_all_none_json).unwrap(),
+            cs_empty
+        );
+
+        // Legacy response without `preimages` deserializes cleanly.
+        let cs_legacy: CheckStateResponse =
+            serde_json::from_str(r#"{"tree_id":1,"states":["SPENT","UNSPENT"]}"#).unwrap();
+        assert_eq!(cs_legacy.tree_id, 1);
+        assert_eq!(
+            cs_legacy.states,
+            vec![NullifierState::Spent, NullifierState::Unspent]
+        );
+        assert!(cs_legacy.preimages.is_empty());
+
+        // Non-empty `preimages` round-trips null / 64-hex entries aligned with `states`.
+        let preimage = [0xABu8; 32];
+        let cs_with_preimage = CheckStateResponse {
+            tree_id: 2,
+            states: vec![
+                NullifierState::Unspent,
+                NullifierState::Spent,
+                NullifierState::Spent,
+            ],
+            preimages: vec![None, Some(preimage), None],
+        };
+        let cs_json = serde_json::to_string(&cs_with_preimage).unwrap();
+        assert!(cs_json.contains(&format!("[null,\"{}\",null]", hex::encode(preimage))));
+        assert_eq!(
+            serde_json::from_str::<CheckStateResponse>(&cs_json).unwrap(),
+            cs_with_preimage
+        );
     }
 }

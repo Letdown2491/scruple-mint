@@ -50,6 +50,11 @@ pub const MERKLE_TREE_META_TABLE: TableDefinition<u32, &[u8]> =
     TableDefinition::new("MERKLE_TREE_META_TABLE");
 pub const SPENT_NULLIFIERS_TABLE: TableDefinition<(u32, &[u8]), u64> =
     TableDefinition::new("SPENT_NULLIFIERS_TABLE");
+/// Sparse table mapping `(tree_id, spent_nullifier_32) -> htlc_preimage_32` for `SPENT` notes
+/// unlocked via an HTLC `Claim` witness (`0x02` BLAKE3 or `0x03` SHA-256) per SIP-0002 §6.5.
+/// Pruned atomically alongside `SPENT_NULLIFIERS_TABLE` when a retired tree sunsets.
+pub const HTLC_PREIMAGES_TABLE: TableDefinition<(u32, &[u8]), [u8; 32]> =
+    TableDefinition::new("HTLC_PREIMAGES_TABLE");
 pub const PENDING_NULLIFIERS_TABLE: TableDefinition<(u32, &[u8]), &str> =
     TableDefinition::new("PENDING_NULLIFIERS_TABLE");
 pub const MELTS_TABLE: TableDefinition<&str, &[u8]> = TableDefinition::new("MELTS_TABLE");
@@ -436,6 +441,11 @@ pub struct StoredMeltRecord {
     pub change_leaf_indices: Vec<u32>,
     /// Populated only on Path B `REFUNDED` when `refund_note_id` was committed.
     pub refund_leaf_index: Option<u32>,
+    /// Historical-replay fallback: `(nullifier, preimage)` pairs from HTLC `Claim` inputs on a
+    /// melt, promoted to `HTLC_PREIMAGES_TABLE` only if the melt transitions `PENDING -> SPENT`
+    /// (`CONFIRMED` or Path B `REFUNDED`), and discarded on Path A un-spend.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub claimed_htlc_preimages: Vec<(Hash32, Hash32)>,
     pub last_epoch_id: u64,
     pub last_epoch_timestamp: u64,
     pub guardian_sigs: Vec<GuardianSignature>,
@@ -761,6 +771,7 @@ impl FedStorage {
             wtx.open_table(MERKLE_TREES_TABLE).db_err()?;
             wtx.open_table(MERKLE_TREE_META_TABLE).db_err()?;
             wtx.open_table(SPENT_NULLIFIERS_TABLE).db_err()?;
+            wtx.open_table(HTLC_PREIMAGES_TABLE).db_err()?;
             wtx.open_table(PENDING_NULLIFIERS_TABLE).db_err()?;
             wtx.open_table(MELTS_TABLE).db_err()?;
             wtx.open_table(UNPAID_MELT_EXPIRY_TABLE).db_err()?;
@@ -1574,6 +1585,23 @@ impl FedStorage {
             count
         };
 
+        // 4. Prune HTLC_PREIMAGES_TABLE partition for tree_id alongside SPENT_NULLIFIERS_TABLE.
+        {
+            let mut tbl = wtx.open_table(HTLC_PREIMAGES_TABLE).db_err()?;
+            let mut keys: Vec<Vec<u8>> = Vec::new();
+            for item in tbl
+                .range((tree_id, &[][..])..=(tree_id, &[0xffu8; 32][..]))
+                .db_err()?
+            {
+                let (k, _) = item.db_err()?;
+                let (_, nf) = k.value();
+                keys.push(nf.to_vec());
+            }
+            for nf in &keys {
+                tbl.remove((tree_id, nf.as_slice())).db_err()?;
+            }
+        }
+
         Ok((pruned_nodes, pruned_nfs, pruned_hints, nf_digest))
     }
 
@@ -1584,26 +1612,48 @@ impl FedStorage {
         tree_id: u32,
         nullifiers: &[Hash32],
     ) -> FedResult<Vec<NullifierState>> {
+        self.check_nullifier_states_with_preimages(tree_id, nullifiers)
+            .map(|(states, _)| states)
+    }
+
+    /// Check nullifier states together with any recorded HTLC claim preimages inside a single
+    /// consistent `redb` read snapshot (SIP-0002 §6.5).
+    ///
+    /// Returns an empty `preimages` vector whenever no queried nullifier has a recorded preimage,
+    /// avoiding extra allocation and keeping standard bearer responses zero-overhead on the wire.
+    pub fn check_nullifier_states_with_preimages(
+        &self,
+        tree_id: u32,
+        nullifiers: &[Hash32],
+    ) -> FedResult<(Vec<NullifierState>, Vec<Option<Hash32>>)> {
         let rtx = self.db.begin_read().db_err()?;
         let meta_tbl = rtx.open_table(MERKLE_TREE_META_TABLE).db_err()?;
         let probe: TreeStateProbe = Self::get_json_from_table(&meta_tbl, tree_id, "tree meta")?
             .ok_or_else(|| FedError::NotFound(format!("merkle tree {tree_id}")))?;
         if probe.state == TreeState::Pruned {
-            return Ok(vec![NullifierState::Pruned; nullifiers.len()]);
+            return Ok((vec![NullifierState::Pruned; nullifiers.len()], Vec::new()));
         }
         let spent = rtx.open_table(SPENT_NULLIFIERS_TABLE).db_err()?;
         let pending = rtx.open_table(PENDING_NULLIFIERS_TABLE).db_err()?;
+        let htlc_preimages = rtx.open_table(HTLC_PREIMAGES_TABLE).db_err()?;
         let mut states = Vec::with_capacity(nullifiers.len());
-        for nf in nullifiers {
+        let mut preimages: Vec<Option<Hash32>> = Vec::new();
+        for (idx, nf) in nullifiers.iter().enumerate() {
             if spent.get((tree_id, nf.as_slice())).db_err()?.is_some() {
                 states.push(NullifierState::Spent);
+                if let Some(guard) = htlc_preimages.get((tree_id, nf.as_slice())).db_err()? {
+                    if preimages.is_empty() {
+                        preimages.resize(nullifiers.len(), None);
+                    }
+                    preimages[idx] = Some(guard.value());
+                }
             } else if pending.get((tree_id, nf.as_slice())).db_err()?.is_some() {
                 states.push(NullifierState::Pending);
             } else {
                 states.push(NullifierState::Unspent);
             }
         }
-        Ok(states)
+        Ok((states, preimages))
     }
 
     pub fn ensure_nullifiers_unspent_in_wtx(
@@ -1643,6 +1693,35 @@ impl FedStorage {
             spent.insert((tree_id, nf.as_slice()), epoch_id).db_err()?;
         }
         Ok(())
+    }
+
+    pub fn record_htlc_preimages_in_wtx(
+        wtx: &WriteTransaction,
+        tree_id: u32,
+        preimages: &[(Hash32, Hash32)],
+    ) -> FedResult<()> {
+        if preimages.is_empty() {
+            return Ok(());
+        }
+        let mut tbl = wtx.open_table(HTLC_PREIMAGES_TABLE).db_err()?;
+        for (nf, preimage) in preimages {
+            tbl.insert((tree_id, nf.as_slice()), *preimage).db_err()?;
+        }
+        Ok(())
+    }
+
+    pub fn htlc_preimage_count_for_tree(&self, tree_id: u32) -> FedResult<usize> {
+        let rtx = self.db.begin_read().db_err()?;
+        let tbl = rtx.open_table(HTLC_PREIMAGES_TABLE).db_err()?;
+        let mut count = 0usize;
+        for item in tbl
+            .range((tree_id, &[][..])..=(tree_id, &[0xffu8; 32][..]))
+            .db_err()?
+        {
+            let _ = item.db_err()?;
+            count += 1;
+        }
+        Ok(count)
     }
 
     pub fn lock_nullifiers_pending_in_wtx(
