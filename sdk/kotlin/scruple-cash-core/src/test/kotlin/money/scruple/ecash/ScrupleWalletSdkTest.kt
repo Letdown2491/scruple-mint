@@ -3,13 +3,16 @@ package money.scruple.ecash
 import java.io.File
 import java.nio.file.Files
 import kotlinx.coroutines.test.runTest
+import money.scruple.ecash.ffi.FfiConverterTypeFfiFederationInfo
 import money.scruple.ecash.ffi.FfiConverterTypeFfiRestoreSummary
 import money.scruple.ecash.ffi.FfiConverterTypeFfiSendResult
+import money.scruple.ecash.ffi.FfiConverterTypeFfiTokenLockInfo
 import money.scruple.ecash.ffi.FfiNetwork
 import money.scruple.ecash.ffi.FfiRestoreSummary
 import money.scruple.ecash.ffi.FfiSendResult
 import money.scruple.ecash.ffi.FfiSentTokenState
 import money.scruple.ecash.ffi.FfiSwapReceipt
+import money.scruple.ecash.ffi.FfiTokenLockInfo
 import money.scruple.ecash.ffi.FfiWalletException
 import money.scruple.ecash.ffi.openWallet
 import kotlin.test.Test
@@ -17,6 +20,7 @@ import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertIs
+import kotlin.test.assertNotEquals
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
@@ -63,6 +67,13 @@ class ScrupleWalletSdkTest {
         assertFailsWith<ScrupleError.InvalidArgument> {
             ScrupleHtlc.computeDigestHex("abcd")
         }
+
+        // Lightning payment hash: plain SHA256(preimage), with no domain tag.
+        assertEquals("9a2db2e23f1504cd056606553ac049c5e718e8f9ce9233876df1a7a1821af885", ScrupleHtlc.computeSha256DigestHex(preimageHex))
+        assertFailsWith<ScrupleError.InvalidArgument> {
+            ScrupleHtlc.computeSha256DigestHex("abcd")
+        }
+        assertNotEquals(digestHex, ScrupleHtlc.computeSha256DigestHex(preimageHex))
 
         assertNull(ScrupleToken.inspectOrNull("scashA_invalid_token_payload"))
         assertFalse(ScrupleToken.isValid("hello world"))
@@ -130,6 +141,16 @@ class ScrupleWalletSdkTest {
                 ScrupleHtlc.computeDigestHex(invoice.preimageHex),
                 invoice.htlcDigestHex,
             )
+
+            // A zero or negative lock time is refused before anything else is checked.
+            for (offset in listOf(0L, -1L, -2_000_000_000L, Long.MIN_VALUE)) {
+                assertFailsWith<ScrupleError.InvalidArgument> {
+                    wallet.createHtlcNote(25_000.grains, invoice.htlcDigestHex, wallet.sqisignPubkeyHex, offset)
+                }
+                assertFailsWith<ScrupleError.InvalidArgument> {
+                    wallet.createHtlcSha256Note(25_000.grains, invoice.htlcDigestHex, wallet.sqisignPubkeyHex, offset)
+                }
+            }
 
             wallet.close()
 
@@ -403,6 +424,15 @@ class ScrupleWalletSdkTest {
                 assertEquals(1, snap.federations.size)
                 assertEquals(4, snap.notes.size)
 
+                // This federation's info has no `supported_lock_tags`, as from a mint without tag 0x03.
+                val legacyInfo = snap.federations.single().info
+                assertEquals(listOf(1, 2), legacyInfo.toDomain().supportedLockTags)
+                assertFalse(legacyInfo.toDomain().supportsSha256Htlc)
+                val sha256Info = legacyInfo.copy(supportedLockTags = byteArrayOf(1, 2, 3))
+                val liftedInfo = FfiConverterTypeFfiFederationInfo.lift(FfiConverterTypeFfiFederationInfo.lower(sha256Info))
+                assertEquals(listOf(1, 2, 3), liftedInfo.toDomain().supportedLockTags)
+                assertTrue(liftedInfo.toDomain().supportsSha256Htlc)
+
                 val snapBal = snap.balances.single()
                 assertEquals(fedId, snapBal.federationId)
                 assertEquals(115_000UL, snapBal.unspentGrains)
@@ -518,5 +548,32 @@ class ScrupleWalletSdkTest {
         } finally {
             walletDir.deleteRecursively()
         }
+    }
+
+    @Test
+    fun sha256HtlcLockWireRoundTrip() {
+        val paymentHash = "9a".repeat(32)
+        val receiver = "aa".repeat(83)
+        val refund = "bb".repeat(83)
+        val ffiLock = FfiTokenLockInfo.HtlcSha256(paymentHash, receiver, 1_700_000_000UL, refund)
+        val lifted = FfiConverterTypeFfiTokenLockInfo.lift(FfiConverterTypeFfiTokenLockInfo.lower(ffiLock))
+        assertEquals(ffiLock, lifted)
+
+        val lock = lifted.toDomain()
+        assertEquals(TokenLockInfo.HtlcSha256(paymentHash, receiver, 1_700_000_000L, refund), lock)
+
+        val token = TokenInfo(
+            version = 1,
+            suiteId = 1,
+            federationId = "11".repeat(32),
+            gatewayUrl = "https://g1.devnet.example",
+            memo = "",
+            totalAmount = 25_000.grains,
+            noteCount = 1,
+            notes = listOf(TokenNoteInfo(treeId = 1, leafIndex = 3L, amount = 25_000.grains, lock = lock)),
+        )
+        assertTrue(token.hasHtlc)
+        assertFalse(token.hasP2pk)
+        assertFalse(token.isBearerOnly)
     }
 }
