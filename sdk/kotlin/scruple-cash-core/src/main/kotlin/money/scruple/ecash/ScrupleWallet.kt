@@ -109,10 +109,35 @@ class ScrupleWallet private constructor(
     suspend fun mnemonicOrNull(): String? = ffi.mnemonicOpt()
 
     /**
-     * Deterministically derive a SIP-0003 `xslsubA...` provisioning token for child slot
-     * [subseedIndex] (`1..=4294967295`).
+     * Return `true` if this primary wallet has confirmed its starting SIP-0003 slot index for
+     * sequential provisioning ([provisionNextSubSeed]).
      *
-     * Refuses `0`, negative, and out-of-range indices, and refuses if this wallet is itself a
+     * Returns `true` on newly created primary wallets ([create]) and legacy pre-SIP-0003 wallet
+     * files, `false` on primary wallets imported via [fromMnemonic] or restored via [restore]
+     * until [confirmNextSubSeedIndex] is called, and `false` on sub-seed wallets.
+     */
+    suspend fun isSubSeedAllocationConfirmed(): Boolean = ffi.isSubseedAllocationConfirmed()
+
+    /**
+     * Confirm the starting SIP-0003 child slot index (`1..=4294967295`) for sequential
+     * provisioning on a primary wallet, advancing `next_subseed_index` monotonically to at least
+     * [minNextIndex] and persisting the confirmation.
+     *
+     * Returns the effective next sequential slot index (`>= minNextIndex`). Refuses `0`, negative,
+     * and out-of-range indices, and refuses if this wallet is itself a sub-seed wallet.
+     */
+    suspend fun confirmNextSubSeedIndex(minNextIndex: Long): Long = mapFfiErrors {
+        val index = requireValidSubSeedIndex(minNextIndex)
+        ffi.confirmNextSubseedIndex(index).toLong()
+    }
+
+    /**
+     * Deterministically derive a SIP-0003 `xslsubA...` provisioning token for child slot
+     * [subseedIndex] (`1..=4294967295`), persisting active slot metadata and advancing
+     * `next_subseed_index` so sequential provisioning never hands out the same slot twice.
+     *
+     * Re-exporting an already-`ACTIVE` slot is allowed. Refuses `0`, negative, and out-of-range
+     * indices, refuses `RETIRED` or `COMPROMISED` slots, and refuses if this wallet is itself a
      * sub-seed wallet (enforcing SIP-0003 §3.2/§3.5 primary-only allocation).
      */
     suspend fun deriveSubSeedToken(subseedIndex: Long): String = mapFfiErrors {
@@ -124,7 +149,9 @@ class ScrupleWallet private constructor(
      * Allocate the next sequential SIP-0003 child slot (`1, 2, 3, ...`) from this primary wallet,
      * persist non-secret slot metadata, and return the [ProvisionedSubSeed].
      *
-     * Refuses if this wallet is itself a sub-seed wallet.
+     * Refuses if this wallet is itself a sub-seed wallet, or if this primary wallet was imported or
+     * restored from an existing 24-word mnemonic and [confirmNextSubSeedIndex] has not yet been
+     * called.
      */
     suspend fun provisionNextSubSeed(label: String? = null): ProvisionedSubSeed = mapFfiErrors {
         ffi.provisionNextSubSeed(label).toDomain()
@@ -136,7 +163,8 @@ class ScrupleWallet private constructor(
 
     /**
      * Record or update the status (`ACTIVE`, `RETIRED`, `COMPROMISED`) of a SIP-0003 child slot
-     * on this primary wallet (SIP-0003 §3.5).
+     * on this primary wallet (SIP-0003 §3.5). Status transitions are strictly monotonic:
+     * `RETIRED` and `COMPROMISED` slots cannot be reactivated, and `COMPROMISED` is permanent.
      */
     suspend fun setSubSeedStatus(
         subseedIndex: Long,

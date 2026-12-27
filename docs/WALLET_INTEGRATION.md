@@ -155,8 +155,15 @@ use scruple_cash_wallet::{SubSeedSlotStatus, Wallet};
 
 // 1. Primary human wallet allocates the next sequential child slot (1, 2, 3, ...)
 //    and persists non-secret slot metadata (refuses index 0; refuses on sub-seed wallets).
+//    NOTE: If the primary wallet was imported/restored from existing words (`from_mnemonic` /
+//    `restore_from_mnemonic`), confirm the starting slot index first so live sub-wallets on
+//    other devices are never handed a duplicate slot:
+if !primary_wallet.is_subseed_allocation_confirmed() {
+    primary_wallet.confirm_next_subseed_index(1)?; // or max_known_slot + 1
+}
 let (slot_idx, subseed_token) = primary_wallet.provision_next_sub_seed(Some("agent-1".into()))?;
-// Or derive a specific slot without mutating metadata:
+// Explicit-index derivation also persists active slot metadata & advances `next_subseed_index`
+// (and refuses `Retired` or `Compromised` slots):
 // let subseed_token = primary_wallet.derive_sub_seed_token(1)?;
 
 // 2. Initialize the secondary/agent wallet strictly from the `xslsubA...` envelope.
@@ -194,7 +201,8 @@ let (_recovered_slot, _summaries) = Wallet::restore_sub_seed_from_mnemonic(
     None,
 ).await?;
 
-// 5. Compromise / retirement tracking on the primary wallet:
+// 5. Compromise / retirement tracking on the primary wallet (strictly monotonic: `Retired` and
+//    `Compromised` slots can never be reactivated; `Compromised` is permanent):
 primary_wallet.set_sub_seed_status(1, SubSeedSlotStatus::Compromised, Some("rotated".into()))?;
 ```
 
@@ -203,6 +211,10 @@ CLI provisioning & recovery (`scruple-cash`, piping over stdin to keep `xslsubA.
 # Primary wallet provisions next sequential slot and pipes directly to sub-wallet init:
 scruple-cash --network testnet --wallet-dir ./primary derive-subseed --label agent-1 --raw \
   | scruple-cash --network testnet --wallet-dir ./agent-1 init-subseed --subseed-stdin
+
+# After restoring a primary wallet from existing 24 words, confirm the next unused slot index
+# before sequential `derive-subseed` allocation (avoids colliding with live sub-wallets):
+scruple-cash --network testnet --wallet-dir ./restored-primary confirm-subseed-index --next-index 3
 
 # Restore slot 1 from either its xslsubA... token or the master 24-word phrase:
 scruple-cash --network testnet --wallet-dir ./agent-1-restored restore \

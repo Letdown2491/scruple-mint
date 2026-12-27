@@ -849,6 +849,10 @@ internal interface UniffiForeignFutureCompleteVoid : com.sun.jna.Callback {
 
 
 
+
+
+
+
 // For large crates we prevent `MethodTooLargeException` (see #2340)
 // N.B. the name of the extension is very misleading, since it is 
 // rather `InterfaceTooLargeException`, caused by too many methods 
@@ -914,6 +918,8 @@ fun uniffi_scruple_cash_ffi_checksum_method_ffiwallet_balance_for_federation(
 ): Short
 fun uniffi_scruple_cash_ffi_checksum_method_ffiwallet_balances(
 ): Short
+fun uniffi_scruple_cash_ffi_checksum_method_ffiwallet_confirm_next_subseed_index(
+): Short
 fun uniffi_scruple_cash_ffi_checksum_method_ffiwallet_derive_sub_seed_token(
 ): Short
 fun uniffi_scruple_cash_ffi_checksum_method_ffiwallet_dismiss_sent_token(
@@ -931,6 +937,8 @@ fun uniffi_scruple_cash_ffi_checksum_method_ffiwallet_htlc_create_sha256_note(
 fun uniffi_scruple_cash_ffi_checksum_method_ffiwallet_htlc_refund(
 ): Short
 fun uniffi_scruple_cash_ffi_checksum_method_ffiwallet_is_sub_seed(
+): Short
+fun uniffi_scruple_cash_ffi_checksum_method_ffiwallet_is_subseed_allocation_confirmed(
 ): Short
 fun uniffi_scruple_cash_ffi_checksum_method_ffiwallet_join_federation(
 ): Short
@@ -1051,6 +1059,8 @@ fun uniffi_scruple_cash_ffi_fn_method_ffiwallet_balance_for_federation(`ptr`: Po
 ): Long
 fun uniffi_scruple_cash_ffi_fn_method_ffiwallet_balances(`ptr`: Pointer,
 ): Long
+fun uniffi_scruple_cash_ffi_fn_method_ffiwallet_confirm_next_subseed_index(`ptr`: Pointer,`minNextIndex`: Int,
+): Long
 fun uniffi_scruple_cash_ffi_fn_method_ffiwallet_derive_sub_seed_token(`ptr`: Pointer,`subseedIndex`: Int,
 ): Long
 fun uniffi_scruple_cash_ffi_fn_method_ffiwallet_dismiss_sent_token(`ptr`: Pointer,`sentId`: RustBuffer.ByValue,
@@ -1069,6 +1079,8 @@ fun uniffi_scruple_cash_ffi_fn_method_ffiwallet_htlc_refund(`ptr`: Pointer,`toke
 ): Long
 fun uniffi_scruple_cash_ffi_fn_method_ffiwallet_is_sub_seed(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
 ): Byte
+fun uniffi_scruple_cash_ffi_fn_method_ffiwallet_is_subseed_allocation_confirmed(`ptr`: Pointer,
+): Long
 fun uniffi_scruple_cash_ffi_fn_method_ffiwallet_join_federation(`ptr`: Pointer,`bootstrapUrls`: RustBuffer.ByValue,`softBalanceCapGrains`: RustBuffer.ByValue,
 ): Long
 fun uniffi_scruple_cash_ffi_fn_method_ffiwallet_melt(`ptr`: Pointer,`federationId`: RustBuffer.ByValue,`targetAddress`: RustBuffer.ByValue,`amountGrains`: Long,`speed`: RustBuffer.ByValue,`useRefundNote`: Byte,
@@ -1374,7 +1386,10 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if (lib.uniffi_scruple_cash_ffi_checksum_method_ffiwallet_balances() != 25623.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_scruple_cash_ffi_checksum_method_ffiwallet_derive_sub_seed_token() != 22893.toShort()) {
+    if (lib.uniffi_scruple_cash_ffi_checksum_method_ffiwallet_confirm_next_subseed_index() != 60379.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_scruple_cash_ffi_checksum_method_ffiwallet_derive_sub_seed_token() != 6512.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_scruple_cash_ffi_checksum_method_ffiwallet_dismiss_sent_token() != 58343.toShort()) {
@@ -1399,6 +1414,9 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_scruple_cash_ffi_checksum_method_ffiwallet_is_sub_seed() != 63318.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_scruple_cash_ffi_checksum_method_ffiwallet_is_subseed_allocation_confirmed() != 64025.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_scruple_cash_ffi_checksum_method_ffiwallet_join_federation() != 27834.toShort()) {
@@ -1434,7 +1452,7 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if (lib.uniffi_scruple_cash_ffi_checksum_method_ffiwallet_poll_mint_quote() != 40259.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_scruple_cash_ffi_checksum_method_ffiwallet_provision_next_sub_seed() != 43173.toShort()) {
+    if (lib.uniffi_scruple_cash_ffi_checksum_method_ffiwallet_provision_next_sub_seed() != 23558.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_scruple_cash_ffi_checksum_method_ffiwallet_provisioned_subseeds() != 38985.toShort()) {
@@ -1470,7 +1488,7 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if (lib.uniffi_scruple_cash_ffi_checksum_method_ffiwallet_set_soft_balance_cap() != 62033.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_scruple_cash_ffi_checksum_method_ffiwallet_set_sub_seed_status() != 30932.toShort()) {
+    if (lib.uniffi_scruple_cash_ffi_checksum_method_ffiwallet_set_sub_seed_status() != 32474.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_scruple_cash_ffi_checksum_method_ffiwallet_snapshot() != 36320.toShort()) {
@@ -1985,8 +2003,17 @@ public interface FfiWalletInterface {
     suspend fun `balances`(): List<FfiFederationBalance>
     
     /**
+     * Confirm the starting SIP-0003 child slot index (`>= 1`) for sequential provisioning on a
+     * primary wallet, advancing `next_subseed_index` monotonically to at least `min_next_index`
+     * and persisting the confirmation. Refuses index `0` and refuses on sub-seed wallets.
+     */
+    suspend fun `confirmNextSubseedIndex`(`minNextIndex`: kotlin.UInt): kotlin.UInt
+    
+    /**
      * Deterministically derive a SIP-0003 `xslsubA...` provisioning token for slot `subseed_index`
-     * (`>= 1`). Refuses index `0` and refuses if called on a sub-seed wallet.
+     * (`>= 1`), persisting active slot metadata and advancing `next_subseed_index` so sequential
+     * provisioning never hands out the same slot twice. Refuses index `0`, refuses `Retired` or
+     * `Compromised` slots, and refuses if called on a sub-seed wallet.
      */
     suspend fun `deriveSubSeedToken`(`subseedIndex`: kotlin.UInt): kotlin.String
     
@@ -2034,6 +2061,14 @@ public interface FfiWalletInterface {
      * Return `true` if this wallet is backed by a SIP-0003 sub-seed instead of a 24-word mnemonic.
      */
     fun `isSubSeed`(): kotlin.Boolean
+    
+    /**
+     * Return `true` if this primary wallet has confirmed its starting SIP-0003 slot index for
+     * sequential provisioning (`provision_next_sub_seed`). Returns `false` on primary wallets
+     * imported or restored from an existing 24-word mnemonic until `confirm_next_subseed_index`
+     * is called, and `false` on sub-seed wallets.
+     */
+    suspend fun `isSubseedAllocationConfirmed`(): kotlin.Boolean
     
     /**
      * Join a federation from one or more bootstrap guardian URLs.
@@ -2099,7 +2134,8 @@ public interface FfiWalletInterface {
     
     /**
      * Allocate the next sequential SIP-0003 child slot on this primary wallet, persist non-secret
-     * slot metadata, and return `(subseed_index, token, label)`. Refuses on sub-seed wallets.
+     * slot metadata, and return `(subseed_index, token, label)`. Refuses on sub-seed wallets and
+     * refuses on imported/restored primary wallets until `confirm_next_subseed_index` is called.
      */
     suspend fun `provisionNextSubSeed`(`label`: kotlin.String?): FfiProvisionedSubSeed
     
@@ -2167,7 +2203,9 @@ public interface FfiWalletInterface {
     
     /**
      * Update the status (`Active`, `Retired`, `Compromised`) and optional label of a SIP-0003
-     * child slot on this primary wallet. Refuses index `0` and refuses on sub-seed wallets.
+     * child slot on this primary wallet. Transitions are strictly monotonic (`Retired` and
+     * `Compromised` cannot be reactivated; `Compromised` is permanent). Refuses index `0` and
+     * refuses on sub-seed wallets.
      */
     suspend fun `setSubSeedStatus`(`subseedIndex`: kotlin.UInt, `status`: FfiSubSeedSlotStatus, `label`: kotlin.String?): FfiProvisionedSubSeedRecord
     
@@ -2364,8 +2402,36 @@ open class FfiWallet: Disposable, AutoCloseable, FfiWalletInterface
 
     
     /**
+     * Confirm the starting SIP-0003 child slot index (`>= 1`) for sequential provisioning on a
+     * primary wallet, advancing `next_subseed_index` monotonically to at least `min_next_index`
+     * and persisting the confirmation. Refuses index `0` and refuses on sub-seed wallets.
+     */
+    @Throws(FfiWalletException::class)
+    @Suppress("ASSIGNED_BUT_NEVER_ACCESSED_VARIABLE")
+    override suspend fun `confirmNextSubseedIndex`(`minNextIndex`: kotlin.UInt) : kotlin.UInt {
+        return uniffiRustCallAsync(
+        callWithPointer { thisPtr ->
+            UniffiLib.INSTANCE.uniffi_scruple_cash_ffi_fn_method_ffiwallet_confirm_next_subseed_index(
+                thisPtr,
+                FfiConverterUInt.lower(`minNextIndex`),
+            )
+        },
+        { future, callback, continuation -> UniffiLib.INSTANCE.ffi_scruple_cash_ffi_rust_future_poll_u32(future, callback, continuation) },
+        { future, continuation -> UniffiLib.INSTANCE.ffi_scruple_cash_ffi_rust_future_complete_u32(future, continuation) },
+        { future -> UniffiLib.INSTANCE.ffi_scruple_cash_ffi_rust_future_free_u32(future) },
+        // lift function
+        { FfiConverterUInt.lift(it) },
+        // Error FFI converter
+        FfiWalletException.ErrorHandler,
+    )
+    }
+
+    
+    /**
      * Deterministically derive a SIP-0003 `xslsubA...` provisioning token for slot `subseed_index`
-     * (`>= 1`). Refuses index `0` and refuses if called on a sub-seed wallet.
+     * (`>= 1`), persisting active slot metadata and advancing `next_subseed_index` so sequential
+     * provisioning never hands out the same slot twice. Refuses index `0`, refuses `Retired` or
+     * `Compromised` slots, and refuses if called on a sub-seed wallet.
      */
     @Throws(FfiWalletException::class)
     @Suppress("ASSIGNED_BUT_NEVER_ACCESSED_VARIABLE")
@@ -2574,6 +2640,32 @@ open class FfiWallet: Disposable, AutoCloseable, FfiWalletInterface
     )
     }
     
+
+    
+    /**
+     * Return `true` if this primary wallet has confirmed its starting SIP-0003 slot index for
+     * sequential provisioning (`provision_next_sub_seed`). Returns `false` on primary wallets
+     * imported or restored from an existing 24-word mnemonic until `confirm_next_subseed_index`
+     * is called, and `false` on sub-seed wallets.
+     */
+    @Suppress("ASSIGNED_BUT_NEVER_ACCESSED_VARIABLE")
+    override suspend fun `isSubseedAllocationConfirmed`() : kotlin.Boolean {
+        return uniffiRustCallAsync(
+        callWithPointer { thisPtr ->
+            UniffiLib.INSTANCE.uniffi_scruple_cash_ffi_fn_method_ffiwallet_is_subseed_allocation_confirmed(
+                thisPtr,
+                
+            )
+        },
+        { future, callback, continuation -> UniffiLib.INSTANCE.ffi_scruple_cash_ffi_rust_future_poll_i8(future, callback, continuation) },
+        { future, continuation -> UniffiLib.INSTANCE.ffi_scruple_cash_ffi_rust_future_complete_i8(future, continuation) },
+        { future -> UniffiLib.INSTANCE.ffi_scruple_cash_ffi_rust_future_free_i8(future) },
+        // lift function
+        { FfiConverterBoolean.lift(it) },
+        // Error FFI converter
+        UniffiNullRustCallStatusErrorHandler,
+    )
+    }
 
     
     /**
@@ -2839,7 +2931,8 @@ open class FfiWallet: Disposable, AutoCloseable, FfiWalletInterface
     
     /**
      * Allocate the next sequential SIP-0003 child slot on this primary wallet, persist non-secret
-     * slot metadata, and return `(subseed_index, token, label)`. Refuses on sub-seed wallets.
+     * slot metadata, and return `(subseed_index, token, label)`. Refuses on sub-seed wallets and
+     * refuses on imported/restored primary wallets until `confirm_next_subseed_index` is called.
      */
     @Throws(FfiWalletException::class)
     @Suppress("ASSIGNED_BUT_NEVER_ACCESSED_VARIABLE")
@@ -3135,7 +3228,9 @@ open class FfiWallet: Disposable, AutoCloseable, FfiWalletInterface
     
     /**
      * Update the status (`Active`, `Retired`, `Compromised`) and optional label of a SIP-0003
-     * child slot on this primary wallet. Refuses index `0` and refuses on sub-seed wallets.
+     * child slot on this primary wallet. Transitions are strictly monotonic (`Retired` and
+     * `Compromised` cannot be reactivated; `Compromised` is permanent). Refuses index `0` and
+     * refuses on sub-seed wallets.
      */
     @Throws(FfiWalletException::class)
     @Suppress("ASSIGNED_BUT_NEVER_ACCESSED_VARIABLE")

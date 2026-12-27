@@ -910,7 +910,7 @@ async fn sip0003_subseed_isolation_concurrent_wallets_and_two_pass_restore() {
     // 4c. Restore Primary purely from 24-word mnemonic: recovers ONLY Primary's own unspent note
     //     (79,999) + Primary's own unclaimed sent token (20,000), completely disjoint from slots 1 & 2!
     let restore_primary_dir = tempfile::tempdir().unwrap();
-    let (restored_primary, primary_summaries) = Wallet::restore_from_mnemonic(
+    let (mut restored_primary, primary_summaries) = Wallet::restore_from_mnemonic(
         restore_primary_dir.path(),
         Network::Devnet,
         &master_mnemonic,
@@ -924,4 +924,14 @@ async fn sip0003_subseed_isolation_concurrent_wallets_and_two_pass_restore() {
     assert_eq!(primary_summaries[0].restored_balance_grains, 79_999);
     assert_eq!(primary_summaries[0].unclaimed_sent_tokens_restored, 1);
     assert_eq!(primary_summaries[0].unclaimed_sent_grains, 20_000);
+    // Restored primary MUST refuse sequential sub-seed provisioning until the user confirms where
+    // to start (avoiding silently colliding with live slots 1 & 2 on other devices).
+    assert!(!restored_primary.is_subseed_allocation_confirmed());
+    assert!(restored_primary.provision_next_sub_seed(None).is_err());
+    assert_eq!(restored_primary.confirm_next_subseed_index(3).unwrap(), 3);
+    assert!(restored_primary.is_subseed_allocation_confirmed());
+    let (idx3, _tok3) = restored_primary
+        .provision_next_sub_seed(Some("new-device".into()))
+        .unwrap();
+    assert_eq!(idx3, 3);
 }

@@ -322,6 +322,10 @@ fn default_true() -> bool {
     true
 }
 
+fn is_true(v: &bool) -> bool {
+    *v
+}
+
 fn default_next_subseed_index() -> u32 {
     1
 }
@@ -371,6 +375,45 @@ mod opt_zeroizing_hex64 {
     }
 }
 
+/// Serde helper for `BTreeMap<u32, V>` that uses stringified decimal keys so deserialization works
+/// identically under both encrypted `serde_json::from_slice` AND plaintext `DiskEnvelope::Plain`
+/// (which buffers through serde's internally-tagged `Content` deserializer).
+mod u32_key_map {
+    use std::collections::BTreeMap;
+
+    use serde::ser::SerializeMap;
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    pub fn serialize<S: Serializer, V: Serialize>(
+        map: &BTreeMap<u32, V>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        let mut s = serializer.serialize_map(Some(map.len()))?;
+        for (k, v) in map {
+            s.serialize_entry(&k.to_string(), v)?;
+        }
+        s.end()
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>, V: Deserialize<'de>>(
+        deserializer: D,
+    ) -> Result<BTreeMap<u32, V>, D::Error> {
+        let raw = BTreeMap::<String, V>::deserialize(deserializer)?;
+        let mut out = BTreeMap::new();
+        for (k, v) in raw {
+            let idx = k.parse::<u32>().map_err(|_| {
+                serde::de::Error::custom(format!("expected u32 map key, got {k:?}"))
+            })?;
+            if out.insert(idx, v).is_some() {
+                return Err(serde::de::Error::custom(format!(
+                    "duplicate u32 map key {idx}"
+                )));
+            }
+        }
+        Ok(out)
+    }
+}
+
 /// Lifecycle status of a provisioned SIP-0003 sub-seed slot tracked by a primary wallet (§3.5).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
@@ -378,6 +421,23 @@ pub enum SubSeedSlotStatus {
     Active,
     Retired,
     Compromised,
+}
+
+impl SubSeedSlotStatus {
+    /// Return `true` if transitioning from `self` to `target` is permitted under SIP-0003 §3.5.
+    ///
+    /// Transitions are strictly monotonic:
+    /// - `Active -> Active | Retired | Compromised`
+    /// - `Retired -> Retired | Compromised`
+    /// - `Compromised -> Compromised` (permanent; never reactivated or downgraded)
+    pub fn can_transition_to(self, target: Self) -> bool {
+        matches!(
+            (self, target),
+            (Self::Active, _)
+                | (Self::Retired, Self::Retired | Self::Compromised)
+                | (Self::Compromised, Self::Compromised)
+        )
+    }
 }
 
 /// Non-secret metadata recorded on a primary wallet for a provisioned SIP-0003 sub-wallet slot.
@@ -458,8 +518,19 @@ pub struct WalletData {
         skip_serializing_if = "is_default_next_subseed_index"
     )]
     pub next_subseed_index: u32,
+    /// Whether sequential SIP-0003 slot allocation (`provision_next_sub_seed`) is confirmed safe
+    /// for this primary wallet. Defaults to `true` for freshly generated wallets (`Wallet::init`)
+    /// and legacy pre-SIP-0003 `wallet.json` files; initialized to `false` when a primary wallet
+    /// is imported or restored from an existing 24-word mnemonic (`Wallet::from_mnemonic` /
+    /// `Wallet::restore_from_mnemonic`) until `Wallet::confirm_next_subseed_index` is called.
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    pub subseed_allocation_confirmed: bool,
     /// Non-secret metadata for SIP-0003 child slots provisioned from this primary wallet.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    #[serde(
+        default,
+        skip_serializing_if = "BTreeMap::is_empty",
+        with = "u32_key_map"
+    )]
     pub provisioned_subseeds: BTreeMap<u32, ProvisionedSubSeedRecord>,
     pub default_soft_balance_cap_grains: u64,
     /// Monotonic HD derivation counters per `(federation_id, tree_id)`. NEVER resets backward!
@@ -519,6 +590,10 @@ impl fmt::Debug for WalletData {
             .field("subseed_index", &self.subseed_index)
             .field("sub_seed", &self.sub_seed.as_ref().map(|_| "<redacted>"))
             .field("next_subseed_index", &self.next_subseed_index)
+            .field(
+                "subseed_allocation_confirmed",
+                &self.subseed_allocation_confirmed,
+            )
             .field("provisioned_subseeds", &self.provisioned_subseeds)
             .field(
                 "default_soft_balance_cap_grains",
@@ -543,6 +618,7 @@ impl WalletData {
             subseed_index: None,
             sub_seed: None,
             next_subseed_index: 1,
+            subseed_allocation_confirmed: true,
             provisioned_subseeds: BTreeMap::new(),
             default_soft_balance_cap_grains,
             counters: MonotonicCounterTracker::new(),
@@ -576,6 +652,7 @@ impl WalletData {
             subseed_index: Some(subseed_index),
             sub_seed: Some(Zeroizing::new(sub_seed)),
             next_subseed_index: 1,
+            subseed_allocation_confirmed: true,
             provisioned_subseeds: BTreeMap::new(),
             default_soft_balance_cap_grains,
             counters: MonotonicCounterTracker::new(),
@@ -1324,7 +1401,23 @@ mod tests {
         assert_eq!(loaded.subseed_index, None);
         assert!(loaded.sub_seed.is_none());
         assert_eq!(loaded.next_subseed_index, 1);
+        assert!(loaded.subseed_allocation_confirmed);
         assert!(loaded.provisioned_subseeds.is_empty());
+
+        // `subseed_allocation_confirmed = false` serializes explicitly and persists across reload.
+        let mut unconfirmed = loaded.clone();
+        unconfirmed.subseed_allocation_confirmed = false;
+        let unconfirmed_dir = tempfile::tempdir().unwrap();
+        let unconfirmed_store = WalletStore::new(unconfirmed_dir.path(), None);
+        unconfirmed_store.save(&unconfirmed).unwrap();
+        let raw_unconfirmed = fs::read_to_string(unconfirmed_store.path()).unwrap();
+        assert!(raw_unconfirmed.contains("\"subseed_allocation_confirmed\": false"));
+        assert!(
+            !unconfirmed_store
+                .load()
+                .unwrap()
+                .subseed_allocation_confirmed
+        );
         assert!(loaded.sent_tokens.is_empty());
         assert_eq!(loaded.send_counters.peek(&[0x11u8; 32], 0), 0);
         // Debug redacts mnemonic.

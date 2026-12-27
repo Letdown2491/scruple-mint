@@ -198,15 +198,35 @@ impl FfiWallet {
         w.mnemonic_opt().map(str::to_string)
     }
 
-    /// Deterministically derive a SIP-0003 `xslsubA...` provisioning token for slot `subseed_index`
-    /// (`>= 1`). Refuses index `0` and refuses if called on a sub-seed wallet.
-    pub async fn derive_sub_seed_token(&self, subseed_index: u32) -> FfiResult<String> {
+    /// Return `true` if this primary wallet has confirmed its starting SIP-0003 slot index for
+    /// sequential provisioning (`provision_next_sub_seed`). Returns `false` on primary wallets
+    /// imported or restored from an existing 24-word mnemonic until `confirm_next_subseed_index`
+    /// is called, and `false` on sub-seed wallets.
+    pub async fn is_subseed_allocation_confirmed(&self) -> bool {
         let w = self.inner.lock().await;
+        w.is_subseed_allocation_confirmed()
+    }
+
+    /// Confirm the starting SIP-0003 child slot index (`>= 1`) for sequential provisioning on a
+    /// primary wallet, advancing `next_subseed_index` monotonically to at least `min_next_index`
+    /// and persisting the confirmation. Refuses index `0` and refuses on sub-seed wallets.
+    pub async fn confirm_next_subseed_index(&self, min_next_index: u32) -> FfiResult<u32> {
+        let mut w = self.inner.lock().await;
+        Ok(w.confirm_next_subseed_index(min_next_index)?)
+    }
+
+    /// Deterministically derive a SIP-0003 `xslsubA...` provisioning token for slot `subseed_index`
+    /// (`>= 1`), persisting active slot metadata and advancing `next_subseed_index` so sequential
+    /// provisioning never hands out the same slot twice. Refuses index `0`, refuses `Retired` or
+    /// `Compromised` slots, and refuses if called on a sub-seed wallet.
+    pub async fn derive_sub_seed_token(&self, subseed_index: u32) -> FfiResult<String> {
+        let mut w = self.inner.lock().await;
         Ok(w.derive_sub_seed_token(subseed_index)?.to_string())
     }
 
     /// Allocate the next sequential SIP-0003 child slot on this primary wallet, persist non-secret
-    /// slot metadata, and return `(subseed_index, token, label)`. Refuses on sub-seed wallets.
+    /// slot metadata, and return `(subseed_index, token, label)`. Refuses on sub-seed wallets and
+    /// refuses on imported/restored primary wallets until `confirm_next_subseed_index` is called.
     pub async fn provision_next_sub_seed(
         &self,
         label: Option<String>,
@@ -230,7 +250,9 @@ impl FfiWallet {
     }
 
     /// Update the status (`Active`, `Retired`, `Compromised`) and optional label of a SIP-0003
-    /// child slot on this primary wallet. Refuses index `0` and refuses on sub-seed wallets.
+    /// child slot on this primary wallet. Transitions are strictly monotonic (`Retired` and
+    /// `Compromised` cannot be reactivated; `Compromised` is permanent). Refuses index `0` and
+    /// refuses on sub-seed wallets.
     pub async fn set_sub_seed_status(
         &self,
         subseed_index: u32,
