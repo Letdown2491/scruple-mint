@@ -152,6 +152,25 @@ class ScrupleWalletSdkTest {
                 }
             }
 
+            // P2PK refuses negative lock times too, but null and 0 mean "no reclaim" and get past the check.
+            val hash = "11".repeat(32)
+            for (offset in listOf(-1L, -2_000_000_000L, Long.MIN_VALUE)) {
+                assertFailsWith<ScrupleError.InvalidArgument> {
+                    wallet.sendP2pk(25_000.grains, wallet.sqisignPubkeyHex, offset)
+                }
+                assertFailsWith<ScrupleError.InvalidArgument> {
+                    wallet.sendP2pkWithContext(25_000.grains, wallet.sqisignPubkeyHex, hash, hash, offset)
+                }
+            }
+            for (offset in listOf(null, 0L)) {
+                assertFailsWith<ScrupleError.NoFederationJoined> {
+                    wallet.sendP2pk(25_000.grains, wallet.sqisignPubkeyHex, offset)
+                }
+                assertFailsWith<ScrupleError.NoFederationJoined> {
+                    wallet.sendP2pkWithContext(25_000.grains, wallet.sqisignPubkeyHex, hash, hash, offset)
+                }
+            }
+
             wallet.close()
 
             // 2. Wrong passphrase fails with typed CryptoError
