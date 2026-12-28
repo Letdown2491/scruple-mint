@@ -51,6 +51,13 @@ pub const DOMAIN_MINT_CLAIM: &[u8] = b"scruple-ecash-mint-claim-v1";
 pub const DOMAIN_MINT_CLAIM_HD: &[u8] = b"scruple-ecash-mint-claim-hd-v1";
 /// Domain separation tag for canonical epoch Merkle root attestation messages.
 pub const DOMAIN_EPOCH_ATTEST: &[u8] = b"scruple-ecash-epoch-v1";
+
+// --- Exact SIP-0003 BLAKE3 Domain Separation Tags ---
+
+/// Domain separation tag for one-way 64-byte child sub-seed derivation.
+pub const DOMAIN_SUBSEED: &[u8] = b"scruple-subseed-v1";
+/// Domain separation tag for the 4-byte checksum of an `xslsubA...` sub-seed envelope.
+pub const DOMAIN_SUBSEED_TOKEN: &[u8] = b"scruple-subseed-token-v1";
 /// Domain separation context passed to FIPS-204 ML-DSA-65 for all SIP-0002 BFT attestations.
 pub const MLDSA65_BFT_CONTEXT: &[u8] = b"scruple-ecash-bft-v1";
 

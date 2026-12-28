@@ -4,11 +4,24 @@ import money.scruple.ecash.ffi.blake3HashHex
 import money.scruple.ecash.ffi.computeContextSecretHex
 import money.scruple.ecash.ffi.computeHtlcDigestHex
 import money.scruple.ecash.ffi.computeHtlcSha256DigestHex
+import money.scruple.ecash.ffi.deriveSubSeedTokenFromMnemonic
 import money.scruple.ecash.ffi.generateMnemonic
+import money.scruple.ecash.ffi.inspectSubSeedToken
 import money.scruple.ecash.ffi.inspectToken
 import money.scruple.ecash.ffi.validateAddress
 import money.scruple.ecash.ffi.validateMnemonic
+import money.scruple.ecash.ffi.validateSubSeedToken
 import money.scruple.ecash.ffi.verifyTokenContext
+
+/** SIP-0003 sub-seed indices are strictly positive unsigned 32-bit integers (`1..=0xFFFF_FFFF`). */
+internal fun requireValidSubSeedIndex(subseedIndex: Long): UInt {
+    if (subseedIndex < 1L || subseedIndex > 0xFFFF_FFFFL) {
+        throw ScrupleError.InvalidArgument(
+            "subseedIndex must be in 1..4294967295, got $subseedIndex",
+        )
+    }
+    return subseedIndex.toUInt()
+}
 
 /**
  * Offline helpers for parsing, validating, and detecting SIP-0002 `scashA...` bearer tokens
@@ -112,4 +125,43 @@ object ScrupleHtlc {
     fun computeSha256DigestHex(preimageHex: String): String = mapFfiErrors {
         computeHtlcSha256DigestHex(preimageHex.trim())
     }
+}
+
+/**
+ * Offline SIP-0003 (`scruple-subseed-v1` / `xslsubA...`) sub-seed derivation and validation helpers.
+ *
+ * Validation strictly follows SIP-0003 §3.4: leading/trailing whitespace, padding, non-canonical
+ * Base64url, wrong length (`!= 105`), invalid checksum, version `!= 1`, `subseedIndex == 0`, and
+ * all-zero seeds are rejected. Trim pasted user input explicitly before calling if desired.
+ */
+object ScrupleSubSeed {
+    const val PREFIX: String = "xslsubA"
+    const val TOKEN_LENGTH: Int = 105
+
+    /**
+     * Derive a SIP-0003 `xslsubA...` provisioning envelope from a 24-word BIP-39 [mnemonic] and
+     * slot [subseedIndex] (`1..=4294967295`). Refuses `0`, negative, and out-of-range values.
+     */
+    fun deriveFromMnemonic(mnemonic: String, subseedIndex: Long): String = mapFfiErrors {
+        val index = requireValidSubSeedIndex(subseedIndex)
+        deriveSubSeedTokenFromMnemonic(mnemonic.trim(), index)
+    }
+
+    /**
+     * Strictly validate a SIP-0003 `xslsubA...` envelope offline and return non-secret metadata
+     * ([SubSeedInfo.version] and [SubSeedInfo.subseedIndex]) without exposing raw seed bytes.
+     */
+    fun inspect(token: String): SubSeedInfo = mapFfiErrors {
+        inspectSubSeedToken(token).toDomain()
+    }
+
+    /** Same as [inspect], returning `null` instead of throwing on invalid input. */
+    fun inspectOrNull(token: String): SubSeedInfo? = try {
+        inspect(token)
+    } catch (_: ScrupleError) {
+        null
+    }
+
+    /** Return `true` if [token] strictly passes SIP-0003 §3.4 `xslsubA...` validation. */
+    fun isValid(token: String): Boolean = validateSubSeedToken(token)
 }

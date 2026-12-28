@@ -13,7 +13,7 @@ This guide documents how to integrate **SIP-0002 v1.1 100% Post-Quantum Federate
 
 ### Path A: Rust SDK (`scruple-cash-wallet`) — Recommended for Native Wallets
 Embed [`scruple-cash-wallet`](../crates/scruple-cash-wallet) directly in Rust applications (`scruple-gui`, desktop/CLI wallets) or expose it to mobile apps via UniFFI / JNI / C-ABI bindings. The SDK handles:
-- 24-word BIP-39 deterministic secret & recovery-hint derivation (`scruple-ecash-hd-v1`) with strictly monotonic persisted HD counters per `(federation_id, tree_id)`
+- 24-word BIP-39 deterministic secret & recovery-hint derivation (`scruple-ecash-hd-v1`) AND **SIP-0003 (`scruple-subseed-v1` / `xslsubA...`)** one-way isolated sub-seed wallets with strictly monotonic persisted HD counters per `(federation_id, tree_id)`
 - Optional ChaCha20-Poly1305 passphrase-encrypted atomic `wallet.json` persistence (`0600` on Unix)
 - Multi-guardian failover (`FederationClient`) across all $N$ guardian URLs
 - Normative **`3M > 2N`** BFT quorum-intersection checks and **$M$-of-$N$ NIST FIPS-204 ML-DSA-65** root attestation verification
@@ -143,6 +143,83 @@ Decrypt each `ciphertext` locally to `u64_le(amount) || lock_hash_32` (`40` B pl
 
 > [!IMPORTANT]
 > After restoring notes up to `max_discovered_counter` in `(federation_id, tree_id)`, **NEVER reset the HD counter to `0`**. Set `next_counter = max(existing_next, max_discovered_counter + 1 + 16)` to prevent secret and AEAD nonce reuse.
+
+#### SIP-0003 Multi-Device & Agent Isolation (`scruple-subseed-v1` / `xslsubA...`)
+
+> [!WARNING]
+> **NEVER run two live SIP-0002 wallets concurrently from the same raw 24-word BIP-39 mnemonic.** Walking overlapping `counter` / `send_counter` spaces causes equal-amount nullifier collisions (bricking the second note) and `RECOVERY_HINTS_TABLE` overwrites. Always provision a dedicated **SIP-0003** one-way sub-seed (`xslsubA...`, `subseed_index >= 1`) from the primary wallet for each secondary device, headless AI agent, or merchant daemon.
+
+```rust
+use scruple_cash_core::Network;
+use scruple_cash_wallet::{SubSeedSlotStatus, Wallet};
+
+// 1. Primary human wallet allocates the next sequential child slot (1, 2, 3, ...)
+//    and persists non-secret slot metadata (refuses index 0; refuses on sub-seed wallets).
+//    NOTE: If the primary wallet was imported/restored from existing words (`from_mnemonic` /
+//    `restore_from_mnemonic`), confirm the starting slot index first so live sub-wallets on
+//    other devices are never handed a duplicate slot:
+if !primary_wallet.is_subseed_allocation_confirmed() {
+    primary_wallet.confirm_next_subseed_index(1)?; // or max_known_slot + 1
+}
+let (slot_idx, subseed_token) = primary_wallet.provision_next_sub_seed(Some("agent-1".into()))?;
+// Explicit-index derivation also persists active slot metadata & advances `next_subseed_index`
+// (and refuses `Retired` or `Compromised` slots):
+// let subseed_token = primary_wallet.derive_sub_seed_token(1)?;
+
+// 2. Initialize the secondary/agent wallet strictly from the `xslsubA...` envelope.
+//    NEVER persists the master 24-word mnemonic on disk.
+let mut agent_wallet = Wallet::from_sub_seed(
+    "./agent-1-wallet",
+    Network::Testnet,
+    subseed_token.as_str(),
+    Some("agent-passphrase".into()),
+    Some(1_000_000_000), // tighter pocket-change cap for hot runtime
+)?;
+assert!(agent_wallet.is_sub_seed());
+assert_eq!(agent_wallet.subseed_index(), Some(slot_idx));
+assert_eq!(agent_wallet.mnemonic_opt(), None);
+
+// 3. Restore a sub-seed wallet from its `xslsubA...` envelope (two-pass /v1/restore):
+let (restored_agent, _summaries) = Wallet::restore_from_sub_seed(
+    "./restored-agent-1",
+    Network::Testnet,
+    subseed_token.as_str(),
+    Some("agent-passphrase".into()),
+    &["https://g1.testnet.example.com".to_string()],
+    None,
+).await?;
+
+// 4. Or perform SIP-0003 §3.5 targeted recovery of slot `k` directly from the master 24 words
+//    (persists ONLY the isolated sub-seed on disk — never stores the 24-word master phrase):
+let (_recovered_slot, _summaries) = Wallet::restore_sub_seed_from_mnemonic(
+    "./recovered-slot-1",
+    Network::Testnet,
+    &mnemonic_24,
+    1,
+    Some("agent-passphrase".into()),
+    &["https://g1.testnet.example.com".to_string()],
+    None,
+).await?;
+
+// 5. Compromise / retirement tracking on the primary wallet (strictly monotonic: `Retired` and
+//    `Compromised` slots can never be reactivated; `Compromised` is permanent):
+primary_wallet.set_sub_seed_status(1, SubSeedSlotStatus::Compromised, Some("rotated".into()))?;
+```
+
+CLI provisioning & recovery (`scruple-cash`, piping over stdin to keep `xslsubA...` out of process arguments):
+```bash
+# Primary wallet provisions next sequential slot and pipes directly to sub-wallet init:
+scruple-cash --network testnet --wallet-dir ./primary derive-subseed --label agent-1 --raw \
+  | scruple-cash --network testnet --wallet-dir ./agent-1 init-subseed --subseed-stdin
+
+# After restoring a primary wallet from existing 24 words, confirm the next unused slot index
+# before sequential `derive-subseed` allocation (avoids colliding with live sub-wallets):
+scruple-cash --network testnet --wallet-dir ./restored-primary confirm-subseed-index --next-index 3
+
+# Restore slot 1 from either its xslsubA... token or the master 24-word phrase:
+scruple-cash --network testnet --wallet-dir ./agent-1-restored restore \
+  --mnemonic "<24 words>" --subseed-index 1 --federations https://g1.testnet.example.com
+```
 
 ---
 
@@ -662,4 +739,5 @@ Before shipping any wallet integration, verify every item below:
 - [ ] **Padded, Shuffled, Split Privacy Queries:** Pad every `/v1/checkstate` batch with random 32-byte decoys to min `32` and multiples of `32`; pad every `/v1/restore` batch with random 16-byte decoys to multiples of `64`; uniformly shuffle and distribute batches across all $N$ guardians (and/or distinct Tor circuits).
 - [ ] **Per-Federation Pocket-Change Caps & Failover:** Enforce configurable per-federation soft balance caps (`soft_balance_cap_grains`), store all $N$ guardian URLs for automatic failover, and monitor `status == "MIGRATING"` and `retired_trees[].sunset_unix` for timely user exit/migration.
 - [ ] **Strict L1 Address & Dust Validation:** Validate Bech32m checksums and network-scoped HRPs (`dxsl` / `txsl` / `xsl`) plus `amount_grains >= 5,000` (`DUST_FLOOR`) client-side before requesting melt quotes or generating STARK proofs.
+- [ ] **Multi-Device / Agent Isolation (`SIP-0003`):** Never run two live eCash wallets concurrently from one raw 24-word mnemonic. Provision a one-way `xslsubA...` sub-seed (`subseed_index >= 1`) from the primary wallet, refuse nested derivation on sub-seed wallets, and never persist master mnemonics on secondary/agent runtimes.
 - [ ] **Zero Classical Elliptic Curves & Zero C/C++ Crypto:** Keep all client crypto 100% post-quantum (BLAKE3, Winterfell FRI STARK, SQIsign Round-3 Level 1, NIST FIPS-204 ML-DSA-65, ChaCha20-Poly1305).

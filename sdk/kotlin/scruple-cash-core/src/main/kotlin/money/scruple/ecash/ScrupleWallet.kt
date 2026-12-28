@@ -17,9 +17,12 @@ import kotlin.time.Duration.Companion.seconds
 import money.scruple.ecash.ffi.FfiWallet
 import money.scruple.ecash.ffi.createWallet
 import money.scruple.ecash.ffi.openWallet
+import money.scruple.ecash.ffi.restoreSubSeedWalletFromMnemonic
 import money.scruple.ecash.ffi.restoreWallet
+import money.scruple.ecash.ffi.restoreWalletFromSubSeed
 import money.scruple.ecash.ffi.walletExists
 import money.scruple.ecash.ffi.walletFromMnemonic
+import money.scruple.ecash.ffi.walletFromSubSeed
 
 /**
  * High-level, coroutine-native, reactive Kotlin SDK for SIP-0002 Post-Quantum Scruple eCash wallets.
@@ -50,6 +53,12 @@ class ScrupleWallet private constructor(
 
     /** This wallet's 83-byte SQIsign Round-3 Level 1 public key (166 lowercase hex chars). */
     val sqisignPubkeyHex: String = ffi.sqisignPubkeyHex()
+
+    /** `true` if this wallet is backed by a SIP-0003 sub-seed instead of a 24-word mnemonic. */
+    val isSubSeed: Boolean = ffi.isSubSeed()
+
+    /** SIP-0003 child slot index (`>= 1`) for sub-seed wallets, or `null` for primary wallets. */
+    val subseedIndex: Long? = ffi.subseedIndex()?.toLong()
 
     /** Refresh [state] from the underlying wallet store and return the latest [WalletSnapshot]. */
     suspend fun refresh(): WalletSnapshot {
@@ -90,8 +99,81 @@ class ScrupleWallet private constructor(
         }
     }
 
-    /** Retrieve the 24-word BIP-39 recovery mnemonic for secure offline backup. */
-    suspend fun mnemonic(): String = ffi.mnemonic()
+    /**
+     * Retrieve the 24-word BIP-39 recovery mnemonic for secure offline backup.
+     * Throws [ScrupleError.InvalidArgument] on SIP-0003 sub-seed wallets (use [mnemonicOrNull]).
+     */
+    suspend fun mnemonic(): String = mapFfiErrors { ffi.mnemonic() }
+
+    /** Return the 24-word BIP-39 mnemonic on primary wallets, or `null` on SIP-0003 sub-seed wallets. */
+    suspend fun mnemonicOrNull(): String? = ffi.mnemonicOpt()
+
+    /**
+     * Return `true` if this primary wallet has confirmed its starting SIP-0003 slot index for
+     * sequential provisioning ([provisionNextSubSeed]).
+     *
+     * Returns `true` on newly created primary wallets ([create]) and legacy pre-SIP-0003 wallet
+     * files, `false` on primary wallets imported via [fromMnemonic] or restored via [restore]
+     * until [confirmNextSubSeedIndex] is called, and `false` on sub-seed wallets.
+     */
+    suspend fun isSubSeedAllocationConfirmed(): Boolean = ffi.isSubseedAllocationConfirmed()
+
+    /**
+     * Confirm the starting SIP-0003 child slot index (`1..=4294967295`) for sequential
+     * provisioning on a primary wallet, advancing `next_subseed_index` monotonically to at least
+     * [minNextIndex] and persisting the confirmation.
+     *
+     * Returns the effective next sequential slot index (`>= minNextIndex`). Refuses `0`, negative,
+     * and out-of-range indices, and refuses if this wallet is itself a sub-seed wallet.
+     */
+    suspend fun confirmNextSubSeedIndex(minNextIndex: Long): Long = mapFfiErrors {
+        val index = requireValidSubSeedIndex(minNextIndex)
+        ffi.confirmNextSubseedIndex(index).toLong()
+    }
+
+    /**
+     * Deterministically derive a SIP-0003 `xslsubA...` provisioning token for child slot
+     * [subseedIndex] (`1..=4294967295`), persisting active slot metadata and advancing
+     * `next_subseed_index` so sequential provisioning never hands out the same slot twice.
+     *
+     * Re-exporting an already-`ACTIVE` slot is allowed. Refuses `0`, negative, and out-of-range
+     * indices, refuses `RETIRED` or `COMPROMISED` slots, and refuses if this wallet is itself a
+     * sub-seed wallet (enforcing SIP-0003 §3.2/§3.5 primary-only allocation).
+     */
+    suspend fun deriveSubSeedToken(subseedIndex: Long): String = mapFfiErrors {
+        val index = requireValidSubSeedIndex(subseedIndex)
+        ffi.deriveSubSeedToken(index)
+    }
+
+    /**
+     * Allocate the next sequential SIP-0003 child slot (`1, 2, 3, ...`) from this primary wallet,
+     * persist non-secret slot metadata, and return the [ProvisionedSubSeed].
+     *
+     * Refuses if this wallet is itself a sub-seed wallet, or if this primary wallet was imported or
+     * restored from an existing 24-word mnemonic and [confirmNextSubSeedIndex] has not yet been
+     * called.
+     */
+    suspend fun provisionNextSubSeed(label: String? = null): ProvisionedSubSeed = mapFfiErrors {
+        ffi.provisionNextSubSeed(label).toDomain()
+    }
+
+    /** Return non-secret metadata for all SIP-0003 child slots provisioned from this primary wallet. */
+    suspend fun provisionedSubSeeds(): List<ProvisionedSubSeedRecord> =
+        ffi.provisionedSubseeds().map { it.toDomain() }
+
+    /**
+     * Record or update the status (`ACTIVE`, `RETIRED`, `COMPROMISED`) of a SIP-0003 child slot
+     * on this primary wallet (SIP-0003 §3.5). Status transitions are strictly monotonic:
+     * `RETIRED` and `COMPROMISED` slots cannot be reactivated, and `COMPROMISED` is permanent.
+     */
+    suspend fun setSubSeedStatus(
+        subseedIndex: Long,
+        status: SubSeedSlotStatus,
+        label: String? = null,
+    ): ProvisionedSubSeedRecord = mapFfiErrors {
+        val index = requireValidSubSeedIndex(subseedIndex)
+        ffi.setSubSeedStatus(index, status.toFfi(), label).toDomain()
+    }
 
     /** Return current per-federation balances. */
     suspend fun balances(): List<FederationBalance> = ffi.balances().map { it.toDomain() }
@@ -645,6 +727,31 @@ class ScrupleWallet private constructor(
         }
 
         /**
+         * Initialize a new isolated SIP-0003 sub-seed wallet from an `xslsubA...` envelope without
+         * scanning federations yet.
+         *
+         * Strictly validates [subSeedToken] per SIP-0003 §3.4 (whitespace is rejected; trim pasted
+         * UI text explicitly first). Fails if [walletDir] already has a wallet. Never persists a
+         * master 24-word mnemonic.
+         */
+        suspend fun fromSubSeed(
+            walletDir: File,
+            network: ScrupleNetwork,
+            subSeedToken: String,
+            passphrase: String? = null,
+            defaultSoftCap: Grains? = null,
+        ): ScrupleWallet = mapFfiErrors {
+            val ffi = walletFromSubSeed(
+                walletDir.absolutePath,
+                network.toFfi(),
+                subSeedToken,
+                passphrase,
+                defaultSoftCap?.toULong(),
+            )
+            wrap(ffi)
+        }
+
+        /**
          * Open an existing persisted wallet and enforce [network] match.
          * Set [autoRecover] to `true` to automatically resume any interrupted sends/receives/melts on startup.
          */
@@ -701,6 +808,62 @@ class ScrupleWallet private constructor(
                 walletDir.absolutePath,
                 network.toFfi(),
                 mnemonic.trim(),
+                passphrase,
+                federationUrls,
+                gapLimit?.toUInt(),
+            )
+            RestoredWallet(
+                wallet = wrap(restored.wallet),
+                summaries = restored.summaries.map { it.toDomain() },
+            )
+        }
+
+        /**
+         * Restore an isolated SIP-0003 sub-seed wallet from an `xslsubA...` envelope across one or
+         * more federation URLs using privacy-padded `/v1/restore` + `/v1/checkstate`.
+         */
+        suspend fun restoreFromSubSeed(
+            walletDir: File,
+            network: ScrupleNetwork,
+            subSeedToken: String,
+            federationUrls: List<String>,
+            passphrase: String? = null,
+            gapLimit: Int? = null,
+        ): RestoredWallet = mapFfiErrors {
+            val restored = restoreWalletFromSubSeed(
+                walletDir.absolutePath,
+                network.toFfi(),
+                subSeedToken,
+                passphrase,
+                federationUrls,
+                gapLimit?.toUInt(),
+            )
+            RestoredWallet(
+                wallet = wrap(restored.wallet),
+                summaries = restored.summaries.map { it.toDomain() },
+            )
+        }
+
+        /**
+         * Targeted SIP-0003 §3.5 recovery of child slot [subseedIndex] (`1..=4294967295`) directly
+         * from a master 24-word BIP-39 [mnemonic]. Persists ONLY the isolated sub-seed on disk —
+         * never stores the master mnemonic.
+         */
+        suspend fun restoreSubSeedFromMnemonic(
+            walletDir: File,
+            network: ScrupleNetwork,
+            mnemonic: String,
+            subseedIndex: Long,
+            federationUrls: List<String>,
+            passphrase: String? = null,
+            gapLimit: Int? = null,
+        ): RestoredWallet = mapFfiErrors {
+            val index = requireValidSubSeedIndex(subseedIndex)
+            val restored = restoreSubSeedWalletFromMnemonic(
+                walletDir.absolutePath,
+                network.toFfi(),
+                mnemonic.trim(),
+                index,
                 passphrase,
                 federationUrls,
                 gapLimit?.toUInt(),

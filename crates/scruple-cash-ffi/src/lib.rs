@@ -200,4 +200,193 @@ mod tests {
             .expect("open after failed restore");
         assert_eq!(reopened.network(), FfiNetwork::Devnet);
     }
+
+    #[tokio::test]
+    async fn sip_0003_sub_seed_ffi_helpers_lifecycle_and_guards() {
+        let phrase = format!("{}art", "abandon ".repeat(23));
+        const VECTOR_B_SLOT_1: &str = "xslsubAAQEAAADdpX_NsIenK_CIWQ_HLRGyCgtodNE-VFvfCY84YGHNXLWcRfBX9mbMQwZggJTZOcRZyI6kpfeihbg7KWuUha0QA87XVQ";
+
+        // 1. Offline derivation matches SIP-0003 Vector B and rejects index 0.
+        assert!(derive_sub_seed_token_from_mnemonic(phrase.clone(), 0).is_err());
+        let token1 = derive_sub_seed_token_from_mnemonic(phrase.clone(), 1).expect("derive slot 1");
+        assert_eq!(token1, VECTOR_B_SLOT_1);
+        assert!(validate_sub_seed_token(token1.clone()));
+        assert!(!validate_sub_seed_token(format!(" {token1}")));
+        assert!(!validate_sub_seed_token(format!("{token1}\n")));
+        assert!(!validate_sub_seed_token(phrase.clone()));
+
+        let info = inspect_sub_seed_token(token1.clone()).expect("inspect slot 1");
+        assert_eq!(info.version, 1);
+        assert_eq!(info.subseed_index, 1);
+        let inspect_err = inspect_sub_seed_token(format!("{token1}x")).unwrap_err();
+        assert!(!inspect_err.to_string().contains(&token1));
+
+        // 2. Primary wallet provisioning, confirmation guard, & metadata tracking.
+        let dir = tempfile::tempdir().expect("tempdir");
+        // Newly created wallet starts confirmed and can provision immediately.
+        let fresh_dir = dir.path().join("fresh").to_string_lossy().to_string();
+        let fresh = create_wallet(fresh_dir, FfiNetwork::Devnet, None, None)
+            .await
+            .expect("fresh primary");
+        assert!(fresh.wallet.is_subseed_allocation_confirmed().await);
+        let fresh_prov = fresh
+            .wallet
+            .provision_next_sub_seed(Some("fresh-slot".into()))
+            .await
+            .expect("fresh provision");
+        assert_eq!(fresh_prov.subseed_index, 1);
+        drop(fresh);
+
+        // Wallet imported from existing words starts unconfirmed and blocks sequential provisioning.
+        let primary_dir = dir.path().join("primary").to_string_lossy().to_string();
+        let primary = wallet_from_mnemonic(
+            primary_dir.clone(),
+            FfiNetwork::Devnet,
+            phrase.clone(),
+            Some("pass".into()),
+            None,
+        )
+        .await
+        .expect("primary wallet");
+        assert!(!primary.is_sub_seed());
+        assert_eq!(primary.subseed_index(), None);
+        assert_eq!(primary.mnemonic().await.expect("primary mnemonic"), phrase);
+        assert_eq!(primary.mnemonic_opt().await, Some(phrase.clone()));
+        assert!(!primary.is_subseed_allocation_confirmed().await);
+        assert!(matches!(
+            primary
+                .provision_next_sub_seed(Some("blocked".into()))
+                .await,
+            Err(FfiWalletError::InvalidArgument { .. })
+        ));
+        assert!(primary.confirm_next_subseed_index(0).await.is_err());
+
+        assert!(primary.derive_sub_seed_token(0).await.is_err());
+        // Explicit derivation of slot 1 persists slot 1 and advances next_subseed_index to 2.
+        assert_eq!(
+            primary.derive_sub_seed_token(1).await.expect("derive 1"),
+            VECTOR_B_SLOT_1
+        );
+        // Confirming with min_next_index=1 keeps next_subseed_index monotonic at 2.
+        assert_eq!(
+            primary
+                .confirm_next_subseed_index(1)
+                .await
+                .expect("confirm next index"),
+            2
+        );
+        assert!(primary.is_subseed_allocation_confirmed().await);
+
+        let prov2 = primary
+            .provision_next_sub_seed(Some("agent-2".into()))
+            .await
+            .expect("provision 2");
+        assert_eq!(prov2.subseed_index, 2);
+        assert_ne!(token1, prov2.token);
+        assert_eq!(prov2.label, "agent-2");
+        assert!(!format!("{prov2:?}").contains(&prov2.token));
+        assert_eq!(primary.provisioned_subseeds().await.len(), 2);
+
+        // Monotonic transitions: Active -> Retired -> Compromised; reactivations & downgrades fail.
+        let retired = primary
+            .set_sub_seed_status(2, FfiSubSeedSlotStatus::Retired, None)
+            .await
+            .expect("retire slot 2");
+        assert_eq!(retired.status, FfiSubSeedSlotStatus::Retired);
+        assert!(matches!(
+            primary
+                .set_sub_seed_status(2, FfiSubSeedSlotStatus::Active, None)
+                .await,
+            Err(FfiWalletError::InvalidArgument { .. })
+        ));
+        assert!(matches!(
+            primary.derive_sub_seed_token(2).await,
+            Err(FfiWalletError::InvalidArgument { .. })
+        ));
+        let comp = primary
+            .set_sub_seed_status(2, FfiSubSeedSlotStatus::Compromised, Some("lost".into()))
+            .await
+            .expect("compromise slot 2");
+        assert_eq!(comp.status, FfiSubSeedSlotStatus::Compromised);
+        assert!(matches!(
+            primary
+                .set_sub_seed_status(2, FfiSubSeedSlotStatus::Retired, None)
+                .await,
+            Err(FfiWalletError::InvalidArgument { .. })
+        ));
+        assert!(matches!(
+            primary
+                .set_sub_seed_status(2, FfiSubSeedSlotStatus::Active, None)
+                .await,
+            Err(FfiWalletError::InvalidArgument { .. })
+        ));
+        assert!(matches!(
+            primary.derive_sub_seed_token(2).await,
+            Err(FfiWalletError::InvalidArgument { .. })
+        ));
+
+        let primary_pk = primary.sqisign_pubkey_hex();
+        let primary_snap = primary.snapshot().await;
+        assert!(!primary_snap.is_sub_seed);
+        assert_eq!(primary_snap.subseed_index, None);
+
+        // 3. Invalid sub-seed token leaves no directory behind.
+        let invalid_dir = dir.path().join("invalid").to_string_lossy().to_string();
+        assert!(wallet_from_sub_seed(
+            invalid_dir.clone(),
+            FfiNetwork::Devnet,
+            phrase.clone(),
+            None,
+            None
+        )
+        .await
+        .is_err());
+        assert!(!std::path::Path::new(&invalid_dir).exists());
+
+        // 4. Sub-seed wallet lifecycle: isolated pubkey, no mnemonic, refuses nested derivation.
+        let sub_dir = dir.path().join("sub1").to_string_lossy().to_string();
+        let sub = wallet_from_sub_seed(
+            sub_dir.clone(),
+            FfiNetwork::Devnet,
+            token1.clone(),
+            Some("sub-pass".into()),
+            Some(500_000),
+        )
+        .await
+        .expect("sub wallet");
+        assert!(sub.is_sub_seed());
+        assert_eq!(sub.subseed_index(), Some(1));
+        assert!(!sub.is_subseed_allocation_confirmed().await);
+        assert!(matches!(
+            sub.confirm_next_subseed_index(1).await,
+            Err(FfiWalletError::InvalidArgument { .. })
+        ));
+        assert_ne!(sub.sqisign_pubkey_hex(), primary_pk);
+        assert_eq!(sub.mnemonic_opt().await, None);
+        assert!(matches!(
+            sub.mnemonic().await,
+            Err(FfiWalletError::InvalidArgument { .. })
+        ));
+        assert!(matches!(
+            sub.derive_sub_seed_token(1).await,
+            Err(FfiWalletError::InvalidArgument { .. })
+        ));
+        assert!(matches!(
+            sub.provision_next_sub_seed(None).await,
+            Err(FfiWalletError::InvalidArgument { .. })
+        ));
+        let sub_snap = sub.snapshot().await;
+        assert!(sub_snap.is_sub_seed);
+        assert_eq!(sub_snap.subseed_index, Some(1));
+
+        // Reopen preserves identity.
+        let sub_pk = sub.sqisign_pubkey_hex();
+        drop(sub);
+        let reopened = open_wallet(sub_dir, FfiNetwork::Devnet, Some("sub-pass".into()))
+            .await
+            .expect("reopen sub wallet");
+        assert!(reopened.is_sub_seed());
+        assert_eq!(reopened.subseed_index(), Some(1));
+        assert_eq!(reopened.sqisign_pubkey_hex(), sub_pk);
+    }
 }
