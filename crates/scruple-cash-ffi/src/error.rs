@@ -1,7 +1,24 @@
 //! UniFFI-exported structured error type mapping `scruple-cash-wallet` errors.
 
 use scruple_cash_core::CoreError;
-use scruple_cash_wallet::WalletError;
+use scruple_cash_wallet::{UnlockRequiredReason, WalletError};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum FfiUnlockRequiredReason {
+    LockedToken,
+    TreeRotated,
+    PoolExhausted,
+}
+
+impl From<UnlockRequiredReason> for FfiUnlockRequiredReason {
+    fn from(value: UnlockRequiredReason) -> Self {
+        match value {
+            UnlockRequiredReason::LockedToken => Self::LockedToken,
+            UnlockRequiredReason::TreeRotated => Self::TreeRotated,
+            UnlockRequiredReason::PoolExhausted => Self::PoolExhausted,
+        }
+    }
+}
 
 #[derive(Debug, thiserror::Error, uniffi::Error)]
 pub enum FfiWalletError {
@@ -70,6 +87,12 @@ pub enum FfiWalletError {
     // Last, so the error codes Kotlin already knows keep their values.
     #[error("wallet is already open: {wallet_dir}")]
     WalletInUse { wallet_dir: String },
+
+    #[error("wallet unlock required ({reason:?}): {detail}")]
+    UnlockRequired {
+        reason: FfiUnlockRequiredReason,
+        detail: String,
+    },
 }
 
 impl From<WalletError> for FfiWalletError {
@@ -83,6 +106,10 @@ impl From<WalletError> for FfiWalletError {
             },
             WalletError::Storage(detail) => Self::Storage { detail },
             WalletError::WalletInUse(wallet_dir) => Self::WalletInUse { wallet_dir },
+            WalletError::UnlockRequired { reason, detail } => Self::UnlockRequired {
+                reason: reason.into(),
+                detail,
+            },
             WalletError::Crypto(detail) => Self::Crypto { detail },
             WalletError::NetworkMismatch { expected, actual } => {
                 Self::NetworkMismatch { expected, actual }

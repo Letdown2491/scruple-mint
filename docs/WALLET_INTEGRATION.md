@@ -512,6 +512,59 @@ println!("Swapped & secured {} grains at leaf {}", received_note.amount, receive
 4. Allocate and durably persist `(out_tree_id, rx_counter, request_id)` **before** calling `POST /v1/swap` so any retry after a dropped HTTP response submits identical parameters and receives the cached `200 OK` receipt.
 5. Prove STARK for `out_amount = sum(incoming.amount) - info.fees.swap_fee_grains` with `recovery_hints = [encrypt_recovery_hint(&rx_secret, out_amount, &BEARER_LOCK_HASH)]`, call `POST /v1/swap`, verify ML-DSA-65 sigs, and cache the new subtree path.
 
+#### Seedless Bearer Receive via Prepared Receive Secrets (SIP-0002 §3.6 / §8.6)
+
+Wallets that keep their BIP-39 mnemonic or SIP-0003 sub-seed behind biometrics can prepare a bounded, refillable pool (`1..=32`, well below `DEFAULT_RESTORE_GAP_LIMIT = 200`) of one-way deterministic receive secrets while unlocked, allowing a separate directory-locked `PreparedReceiveStore` (zero seed/mnemonic) to execute mandatory STARK swap-on-receipt immediately for incoming **plain bearer** `scashA...` tokens while the wallet stays locked:
+
+```rust
+use scruple_cash_core::Network;
+use scruple_cash_wallet::{PreparedReceiveStore, Wallet};
+
+// 1. While unlocked (works identically for primary mnemonic and SIP-0003 sub-seed wallets):
+//    Prepare/refill up to 8 unused secrets on `active_tree_id` without creating restore gaps.
+let bundle = wallet.prepare_receive_secrets(&fed_id, 8)?;
+
+// 2. Store in a SEPARATE directory (e.g. encrypted under a non-biometric Keystore key):
+let mut receiver = PreparedReceiveStore::open_or_create(
+    "./prepared-receive-store",
+    Network::Testnet,
+    Some("non-biometric-passphrase".into()),
+)?;
+receiver.store_bundle(bundle)?;
+
+// 3. While main wallet is locked: claim incoming plain bearer `scashA...` immediately!
+//    - Rejects P2PK/HTLC locks (`UnlockRequired::LockedToken`), tree rotations
+//      (`UnlockRequired::TreeRotated`), and empty pools (`UnlockRequired::PoolExhausted`).
+//    - Rejects unknown federations (C8: never auto-joins untrusted `token.gateway_url`).
+//    - Persists pre-swap WAL before proving/`POST /v1/swap` for crash-safe idempotency.
+let receipt = receiver.receive(&incoming_scasha_token).await?;
+
+// 3b. On app restart, recover any interrupted pre-swap WAL entries:
+//     - Retries idempotently without consuming additional secrets.
+//     - On `409`/`410`, checks padded `/v1/restore` first to recover our output note if it
+//       committed (e.g., server idempotency cache evicted), and otherwise cleans up dead WAL
+//       entries once quorum `/v1/checkstate` confirms `Spent | Pruned` (always keeping the
+//       counter permanently in `consumed_counters`, reported in `summary.abandoned_keys`).
+//     - For manual cleanup, inspect `receiver.pending_receive_keys()` and call
+//       `receiver.abandon_pending(&key, false).await?` (refuses committed, `Pending`, or still
+//       `Unspent` entries unless `force = true`; never reuses the consumed counter).
+let recovery = receiver.recover_pending().await?;
+
+// 4. On next full-wallet unlock: cryptographically verify & import pending receipts
+//    (re-deriving `secret` and `request_id`, verifying ML-DSA-65 + Merkle inclusion, and
+//    confirming any matching `Unclaimed` outbox entry via quorum `/v1/checkstate`),
+//    acknowledge imported IDs, and refill the pool:
+let pending = receiver.pending_receipts();
+let imported = wallet.import_prepared_receives(&pending).await?;
+let ack_ids: Vec<String> = pending.iter().map(|r| r.id.clone()).collect();
+receiver.acknowledge_imported(&ack_ids)?;
+let refilled = wallet.prepare_receive_secrets(&fed_id, 8)?;
+receiver.store_bundle(refilled)?;
+```
+
+> [!WARNING]
+> **Post-Import Bearer Secret Exposure (SIP-0002 §3.6 / §8.6):** Compromising `PreparedReceiveStore` never exposes `master_seed_64`, other HD counters, P2PK/HTLC SQIsign keys, or L1 mint-claim keys. However, a prepared `secret_i` **remains the permanent bearer spend secret of the note received into it even after verified import into the full wallet**, until that note is later spent or rotated to a fresh unlocked counter. Keep `PreparedReceiveStore` in a separate, access-controlled/encrypted directory, and self-swap imported notes on unlock if your threat model requires strict post-import separation.
+
 ---
 
 ### 2.6 Withdraw / Melt (eCash -> Scruple L1 `xsl1p...` / `xsl1z...`)
@@ -740,4 +793,5 @@ Before shipping any wallet integration, verify every item below:
 - [ ] **Per-Federation Pocket-Change Caps & Failover:** Enforce configurable per-federation soft balance caps (`soft_balance_cap_grains`), store all $N$ guardian URLs for automatic failover, and monitor `status == "MIGRATING"` and `retired_trees[].sunset_unix` for timely user exit/migration.
 - [ ] **Strict L1 Address & Dust Validation:** Validate Bech32m checksums and network-scoped HRPs (`dxsl` / `txsl` / `xsl`) plus `amount_grains >= 5,000` (`DUST_FLOOR`) client-side before requesting melt quotes or generating STARK proofs.
 - [ ] **Multi-Device / Agent Isolation (`SIP-0003`):** Never run two live eCash wallets concurrently from one raw 24-word mnemonic. Provision a one-way `xslsubA...` sub-seed (`subseed_index >= 1`) from the primary wallet, refuse nested derivation on sub-seed wallets, and never persist master mnemonics on secondary/agent runtimes.
+- [ ] **Prepared Receive Secrets Boundary (`SIP-0002` §3.6 / §8.6):** If supporting seedless bearer receive while locked, keep `PreparedReceiveStore` in a separate directory, bound unused reservations to `<= 32` (`MAX_PREPARED_RECEIVE_SECRETS`), enforce plain-bearer-only / pinned-federation / single-use WAL / verified-import invariants, and disclose that a prepared `secret_i` remains the received note's bearer spend secret even after verified import until spent or rotated.
 - [ ] **Zero Classical Elliptic Curves & Zero C/C++ Crypto:** Keep all client crypto 100% post-quantum (BLAKE3, Winterfell FRI STARK, SQIsign Round-3 Level 1, NIST FIPS-204 ML-DSA-65, ChaCha20-Poly1305).

@@ -1,6 +1,6 @@
 //! `scruple-cash` — Multi-Federation Post-Quantum Scruple eCash Wallet CLI (SIP-0002).
 
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Duration;
@@ -9,7 +9,10 @@ use clap::{Parser, Subcommand, ValueEnum};
 use zeroize::Zeroizing;
 
 use scruple_cash_core::{Hash32, MeltSpeed, Network, PK_LEN};
-use scruple_cash_wallet::{SubSeedSlotStatus, Wallet, WalletStore};
+use scruple_cash_wallet::{
+    PreparedReceiveBundle, PreparedReceiveReceipt, PreparedReceiveStore, SubSeedSlotStatus, Wallet,
+    WalletStore,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 enum CliNetwork {
@@ -222,6 +225,51 @@ enum Commands {
         /// Portable scashA... token string.
         token: String,
     },
+    /// Prepare a bounded pool (1..=32) of SIP-0002 prepared receive secrets for seedless bearer receive.
+    PrepareReceive {
+        /// 64-hex federation_id.
+        #[arg(long)]
+        fed_id: String,
+        /// Target number of prepared receive secrets (1..=32, default 8).
+        #[arg(long, default_value_t = 8)]
+        count: u32,
+        /// Optional path to write the bundle JSON (0600 on Unix) instead of stdout.
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
+    /// Seedlessly receive a plain bearer `scashA...` token using a prepared-receive store
+    /// (does NOT open or unlock `--wallet-dir`).
+    ReceivePrepared {
+        /// Directory for the separate prepared-receive store (NEVER share with `--wallet-dir`).
+        #[arg(long)]
+        prepared_dir: PathBuf,
+        /// Optional passphrase encrypting the prepared-receive store.
+        #[arg(long)]
+        prepared_passphrase: Option<String>,
+        /// Optional prepared-receive bundle JSON file to ingest before receiving.
+        #[arg(long)]
+        bundle_file: Option<PathBuf>,
+        /// Optional portable plain-bearer `scashA...` token string to swap-on-receipt.
+        token: Option<String>,
+        /// Resume any interrupted pre-swap WAL entries in `--prepared-dir`.
+        #[arg(long, default_value_t = false)]
+        recover_pending: bool,
+        /// Optional path to write the resulting receipt JSON (0600 on Unix).
+        #[arg(long)]
+        out_receipt: Option<PathBuf>,
+    },
+    /// Cryptographically verify and import prepared-receive receipt(s) into the unlocked wallet.
+    ImportPrepared {
+        /// Prepared-receive store directory to import pending receipts from (acknowledging on success).
+        #[arg(long)]
+        prepared_dir: Option<PathBuf>,
+        /// Optional passphrase for `--prepared-dir`.
+        #[arg(long)]
+        prepared_passphrase: Option<String>,
+        /// Alternative: path to a single `PreparedReceiveReceipt` JSON file.
+        #[arg(long)]
+        receipt_file: Option<PathBuf>,
+    },
     /// Melt eCash directly to a Scruple L1 Bech32m address (xsl1p.../xsl1z...) via STARK /v1/melt/xsl.
     Melt {
         /// 64-hex federation_id.
@@ -342,6 +390,34 @@ fn read_subseed_arg(
     }
 }
 
+fn write_private_file(path: &std::path::Path, content: &[u8]) -> Result<(), String> {
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("create dir {}: {e}", parent.display()))?;
+    }
+    let mut opts = std::fs::OpenOptions::new();
+    opts.create(true).write(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = opts
+        .open(path)
+        .map_err(|e| format!("open {}: {e}", path.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))
+            .map_err(|e| format!("chmod {}: {e}", path.display()))?;
+    }
+    file.write_all(content)
+        .map_err(|e| format!("write {}: {e}", path.display()))?;
+    file.sync_all()
+        .map_err(|e| format!("fsync {}: {e}", path.display()))?;
+    Ok(())
+}
+
 fn print_json<T: serde::Serialize>(val: &T) -> Result<(), String> {
     println!(
         "{}",
@@ -362,6 +438,62 @@ async fn main() -> ExitCode {
 
 async fn run(cli: Cli) -> Result<(), String> {
     let network: Network = cli.network.into();
+
+    // `receive-prepared` operates strictly without opening or locking `--wallet-dir`!
+    if let Commands::ReceivePrepared {
+        prepared_dir,
+        prepared_passphrase,
+        bundle_file,
+        token,
+        recover_pending,
+        out_receipt,
+    } = cli.command
+    {
+        let mut store =
+            PreparedReceiveStore::open_or_create(&prepared_dir, network, prepared_passphrase)
+                .map_err(|e| e.to_string())?;
+        let mut added_secrets = 0usize;
+        if let Some(ref bpath) = bundle_file {
+            let raw = Zeroizing::new(
+                std::fs::read_to_string(bpath)
+                    .map_err(|e| format!("failed to read bundle {}: {e}", bpath.display()))?,
+            );
+            let bundle = PreparedReceiveBundle::from_json(&raw).map_err(|e| e.to_string())?;
+            added_secrets = store.store_bundle(bundle).map_err(|e| e.to_string())?;
+        }
+        if recover_pending {
+            let summary = store.recover_pending().await.map_err(|e| e.to_string())?;
+            return print_json(&serde_json::json!({
+                "added_secrets": added_secrets,
+                "recovered_count": summary.recovered_receipts.len(),
+                "recovered_receipt_ids": summary.recovered_receipts.iter().map(|r| &r.id).collect::<Vec<_>>(),
+                "errors": summary.errors,
+            }));
+        }
+        if let Some(ref tok) = token {
+            let receipt = store.receive(tok.trim()).await.map_err(|e| e.to_string())?;
+            if let Some(ref rpath) = out_receipt {
+                let json = receipt.to_json_zeroizing().map_err(|e| e.to_string())?;
+                write_private_file(rpath, json.as_bytes())?;
+            }
+            return print_json(&serde_json::json!({
+                "added_secrets": added_secrets,
+                "receipt_id": receipt.id,
+                "federation_id": hex::encode(receipt.note.fed_id),
+                "tree_id": receipt.note.tree_id,
+                "leaf_index": receipt.note.leaf_index,
+                "amount_grains": receipt.note.amount,
+                "counter": receipt.counter,
+                "available_secrets_remaining": store.available_secret_count(&receipt.note.fed_id, Some(receipt.note.tree_id)),
+                "receipt_file": out_receipt,
+            }));
+        }
+        return print_json(&serde_json::json!({
+            "added_secrets": added_secrets,
+            "pending_receipt_count": store.pending_receipts().len(),
+        }));
+    }
+
     // Only one process may use a `--wallet-dir` at a time, including apps built on the FFI (#5),
     // so the lock is held until `run` returns.
     let wallet_lock = match WalletStore::try_lock_wallet_dir(&cli.wallet_dir, true) {
@@ -540,7 +672,8 @@ async fn run(cli: Cli) -> Result<(), String> {
         Commands::Init { .. }
         | Commands::InitSubseed { .. }
         | Commands::Restore { .. }
-        | Commands::RestoreSubseed { .. } => unreachable!(),
+        | Commands::RestoreSubseed { .. }
+        | Commands::ReceivePrepared { .. } => unreachable!(),
         Commands::DeriveSubseed { index, label, raw } => {
             let (slot, token, recorded_label) = match index {
                 Some(idx) => {
@@ -733,6 +866,81 @@ async fn run(cli: Cli) -> Result<(), String> {
                 "swap_response": swap,
             }))
         }
+        Commands::PrepareReceive { fed_id, count, out } => {
+            let fid = parse_hex_array::<32>(&fed_id, "fed_id")?;
+            let bundle = wallet
+                .prepare_receive_secrets(&fid, count)
+                .map_err(|e| e.to_string())?;
+            let json = bundle.to_json_zeroizing().map_err(|e| e.to_string())?;
+            if let Some(ref path) = out {
+                write_private_file(path, json.as_bytes())?;
+                print_json(&serde_json::json!({
+                    "federation_id": hex::encode(bundle.federation.info.federation_id),
+                    "tree_id": bundle.federation.info.trees.active_tree_id,
+                    "secret_count": bundle.secrets.len(),
+                    "out": path,
+                }))
+            } else {
+                println!("{}", json.as_str());
+                Ok(())
+            }
+        }
+        Commands::ImportPrepared {
+            prepared_dir,
+            prepared_passphrase,
+            receipt_file,
+        } => match (prepared_dir, receipt_file) {
+            (Some(pdir), None) => {
+                let mut store =
+                    PreparedReceiveStore::open_or_create(&pdir, network, prepared_passphrase)
+                        .map_err(|e| e.to_string())?;
+                let receipts = store.pending_receipts();
+                let mut imported = Vec::with_capacity(receipts.len());
+                let mut ack_ids = Vec::with_capacity(receipts.len());
+                for receipt in &receipts {
+                    let (note, inserted) = wallet
+                        .import_prepared_receive(receipt)
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    ack_ids.push(receipt.id.clone());
+                    imported.push(serde_json::json!({
+                        "receipt_id": receipt.id,
+                        "note_id": note.id,
+                        "amount_grains": note.amount,
+                        "tree_id": note.tree_id,
+                        "leaf_index": note.leaf_index,
+                        "inserted": inserted,
+                    }));
+                }
+                store
+                    .acknowledge_imported(&ack_ids)
+                    .map_err(|e| e.to_string())?;
+                print_json(&serde_json::json!({
+                    "imported_count": imported.len(),
+                    "notes": imported,
+                }))
+            }
+            (None, Some(rpath)) => {
+                let raw = Zeroizing::new(
+                    std::fs::read_to_string(&rpath)
+                        .map_err(|e| format!("failed to read receipt {}: {e}", rpath.display()))?,
+                );
+                let receipt = PreparedReceiveReceipt::from_json(&raw).map_err(|e| e.to_string())?;
+                let (note, inserted) = wallet
+                    .import_prepared_receive(&receipt)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                print_json(&serde_json::json!({
+                    "receipt_id": receipt.id,
+                    "note_id": note.id,
+                    "amount_grains": note.amount,
+                    "tree_id": note.tree_id,
+                    "leaf_index": note.leaf_index,
+                    "inserted": inserted,
+                }))
+            }
+            _ => Err("provide either --prepared-dir OR --receipt-file (not both)".into()),
+        },
         Commands::Melt {
             fed_id,
             address,

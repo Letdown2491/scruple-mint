@@ -1,6 +1,25 @@
 package money.scruple.ecash
 
+import money.scruple.ecash.ffi.FfiUnlockRequiredReason
 import money.scruple.ecash.ffi.FfiWalletException
+
+/** Why a seedless prepared-receive operation requires unlocking the full wallet. */
+enum class UnlockRequiredReason {
+    /** Incoming token carries a P2PK (`0x01`) or HTLC (`0x02`/`0x03`) lock requiring seed keys. */
+    LOCKED_TOKEN,
+    /** Federation rotated `active_tree_id` since secrets were prepared; unlock to prepare for the new tree. */
+    TREE_ROTATED,
+    /** No unused prepared receive secrets remain for `(federationId, activeTreeId)`. */
+    POOL_EXHAUSTED;
+
+    companion object {
+        internal fun fromFfi(value: FfiUnlockRequiredReason): UnlockRequiredReason = when (value) {
+            FfiUnlockRequiredReason.LOCKED_TOKEN -> LOCKED_TOKEN
+            FfiUnlockRequiredReason.TREE_ROTATED -> TREE_ROTATED
+            FfiUnlockRequiredReason.POOL_EXHAUSTED -> POOL_EXHAUSTED
+        }
+    }
+}
 
 /**
  * Typed error hierarchy for all Scruple eCash SDK operations.
@@ -100,6 +119,13 @@ sealed class ScrupleError(
     class WalletInUse(val walletDir: String, cause: Throwable? = null) :
         ScrupleError("Wallet is already open: $walletDir", cause)
 
+    /** Seedless prepared receive cannot proceed without unlocking the full wallet seed. */
+    class UnlockRequired(
+        val reason: UnlockRequiredReason,
+        val detail: String,
+        cause: Throwable? = null,
+    ) : ScrupleError("Wallet unlock required ($reason): $detail", cause)
+
     /** Winterfell FRI STARK proving/verification error. */
     class ZkError(detail: String, cause: Throwable? = null) :
         ScrupleError("ZK STARK error: $detail", cause)
@@ -151,6 +177,11 @@ internal fun FfiWalletException.toScrupleError(): ScrupleError = when (this) {
     is FfiWalletException.Htlc -> ScrupleError.HtlcError(detail, this)
     is FfiWalletException.Storage -> ScrupleError.StorageError(detail, this)
     is FfiWalletException.WalletInUse -> ScrupleError.WalletInUse(walletDir, this)
+    is FfiWalletException.UnlockRequired -> ScrupleError.UnlockRequired(
+        reason = UnlockRequiredReason.fromFfi(reason),
+        detail = detail,
+        cause = this,
+    )
     is FfiWalletException.Zk -> ScrupleError.ZkError(detail, this)
     is FfiWalletException.Core -> ScrupleError.ProtocolError(detail, this)
     is FfiWalletException.InvalidResponse -> ScrupleError.ProtocolError(detail, this)

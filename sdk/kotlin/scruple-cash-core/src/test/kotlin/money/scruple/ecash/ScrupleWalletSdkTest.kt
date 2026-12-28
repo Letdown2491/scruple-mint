@@ -782,4 +782,302 @@ class ScrupleWalletSdkTest {
             rootDir.deleteRecursively()
         }
     }
+
+    @Test
+    fun sip0002PreparedReceiveSecretsLifecycleGuardsAndRedaction() = runTest {
+        assertEquals(32, ScruplePreparedReceiver.MAX_SECRETS)
+
+        val rootDir = Files.createTempDirectory("scruple-kotlin-prepared-receive").toFile()
+        try {
+            val walletDir = File(rootDir, "wallet")
+            val prepDir = File(rootDir, "prepared")
+            val created = ScrupleWallet.create(walletDir, ScrupleNetwork.DEVNET)
+            val wallet = created.wallet
+            try {
+                // Target count bounds enforced cleanly in Kotlin before UInt cast.
+                val fakeFed = "11".repeat(32)
+                for (bad in listOf(0, -1, -100, 33)) {
+                    assertFailsWith<ScrupleError.InvalidArgument> {
+                        wallet.prepareReceiveSecrets(targetCount = bad, federationId = fakeFed)
+                    }
+                }
+                assertFailsWith<ScrupleError.UnknownFederation> {
+                    wallet.prepareReceiveSecrets(targetCount = 4, federationId = fakeFed)
+                }
+                assertFailsWith<ScrupleError.InvalidArgument> {
+                    wallet.importPreparedReceiveJson("{not-valid-json")
+                }
+
+                // Redacted toString() on PreparedReceiveBundle and PreparedReceiveReceipt.
+                val bundleRedactionCheck = PreparedReceiveBundle(
+                    federationId = fakeFed,
+                    treeId = 0,
+                    secretCount = 1,
+                    bundleJson = """{"secret":"deadbeef-secret-material"}""",
+                )
+                assertFalse(bundleRedactionCheck.toString().contains("deadbeef-secret-material"))
+                assertTrue(bundleRedactionCheck.toString().contains("<redacted>"))
+
+                val receiptRedactionCheck = PreparedReceiveReceipt(
+                    id = "prx_1",
+                    note = WalletNote(
+                        id = "pnote_1",
+                        federationId = fakeFed,
+                        treeId = 0,
+                        leafIndex = 0L,
+                        amount = 10_000.grains,
+                        isHdDerived = true,
+                        state = NoteState.Unspent,
+                    ),
+                    swap = SwapReceipt(
+                        requestId = "rx_1",
+                        outTreeId = 0,
+                        leafIndices = listOf(0L),
+                        newRootHex = "aa".repeat(32),
+                        epochId = 1L,
+                        epochTimestamp = 1_700_000_000L,
+                    ),
+                    counter = 0L,
+                    inTreeId = 0,
+                    receiptJson = """{"secret":"cafebabe-receipt-secret"}""",
+                )
+                assertFalse(receiptRedactionCheck.toString().contains("cafebabe-receipt-secret"))
+                assertTrue(receiptRedactionCheck.toString().contains("<redacted>"))
+            } finally {
+                wallet.close()
+            }
+
+            // Build a cryptographically valid single-node FederationInfo using a real SQIsign pubkey
+            // so we exercise full Kotlin prepareReceiveSecrets -> storeBundle -> refill -> guards!
+            val joinedDir = File(rootDir, "joined-wallet")
+            val seedWallet = ScrupleWallet.create(joinedDir, ScrupleNetwork.DEVNET)
+            val realSqisignPkHex = seedWallet.wallet.sqisignPubkeyHex
+            val joinedMnemonic = seedWallet.mnemonic
+            seedWallet.wallet.close()
+            val mldsaPkBytes = ByteArray(1952) { 0x11 }
+            val mldsaPkHex = mldsaPkBytes.joinToString("") { "%02x".format(it) }
+            val sqisignPkBytes = realSqisignPkHex.chunked(2).map { it.toInt(16).toByte() }.toByteArray()
+            val fedPreimage = "scruple-ecash-fed-v1".toByteArray() +
+                byteArrayOf(1, 1, 1) +
+                byteArrayOf(0xA0.toByte(), 0x07, 0x00, 0x00) + // 1952u32 LE
+                mldsaPkBytes +
+                sqisignPkBytes +
+                sqisignPkBytes
+            val validFedId = ScrupleToken.blake3Hex(fedPreimage)
+            File(joinedDir, "wallet.json").writeText(
+                """
+                {
+                  "format": "plain",
+                  "data": {
+                    "version": 1,
+                    "network": "devnet",
+                    "mnemonic": "$joinedMnemonic",
+                    "default_soft_balance_cap_grains": 10000000000,
+                    "counters": { "next_counters": {} },
+                    "send_counters": { "next_counters": {} },
+                    "federations": {
+                      "$validFedId": {
+                        "info": {
+                          "federation_id": "$validFedId",
+                          "network": "devnet",
+                          "suite_id": 1,
+                          "status": "ACTIVE",
+                          "migration_target_fed_id": null,
+                          "migration_deadline_unix": null,
+                          "custody": {
+                            "mode": "single_node_dev",
+                            "threshold": 1,
+                            "guardians_total": 1,
+                            "guardians": [
+                              {
+                                "guardian_id": 0,
+                                "name": "g0",
+                                "url": "http://127.0.0.1:9",
+                                "mldsa65_pk": "$mldsaPkHex",
+                                "cold_master_pk": "$realSqisignPkHex",
+                                "hot_master_pk": "$realSqisignPkHex"
+                              }
+                            ],
+                            "cold_vault_addrs": [],
+                            "hot_pool_addrs": [],
+                            "hot_pool_cap_grains": 0,
+                            "hot_hourly_rate_limit_grains": 0,
+                            "hot_daily_rate_limit_grains": 0,
+                            "hot_refill_threshold_grains": 0
+                          },
+                          "trees": { "active_tree_id": 0, "retired_trees": [] },
+                          "fees": { "swap_fee_grains": 1, "min_melt_fee_reserve_grains": 5000 },
+                          "limits": {
+                            "min_mint_grains": 5000,
+                            "max_mint_grains": 1000000000,
+                            "min_melt_grains": 5000,
+                            "max_melt_grains": 1000000000,
+                            "max_stark_proof_bytes": 65536
+                          },
+                          "l1_policy": {
+                            "standard_confirmations": 6,
+                            "fast_confirmations": null,
+                            "fast_mint_max_grains": 0,
+                            "melt_batch_interval_secs": 300,
+                            "melt_timeout_secs": 3600,
+                            "late_deposit_monitor_secs": 86400
+                          },
+                          "epoch_id": 1,
+                          "epoch_timestamp": 1700000000
+                        },
+                        "guardian_urls": ["http://127.0.0.1:9"],
+                        "soft_balance_cap_grains": 500000000,
+                        "cached_subtrees": {},
+                        "last_attested_epoch_id": 1,
+                        "last_attested_epoch_timestamp": 1700000000
+                      }
+                    },
+                    "notes": []
+                  }
+                }
+                """.trimIndent(),
+            )
+            val joinedWallet = ScrupleWallet.open(joinedDir, ScrupleNetwork.DEVNET)
+            val bundle1: PreparedReceiveBundle
+            try {
+                bundle1 = joinedWallet.prepareReceiveSecrets(targetCount = 3, federationId = validFedId)
+                assertEquals(validFedId, bundle1.federationId)
+                assertEquals(0, bundle1.treeId)
+                assertEquals(3, bundle1.secretCount)
+                assertFalse(bundle1.toString().contains("\"secret\""))
+
+                // Refill idempotency: repeated prepare returns identical counters/secrets (no gap explosion).
+                val bundle2 = joinedWallet.prepareReceiveSecrets(targetCount = 3, federationId = validFedId)
+                assertEquals(bundle1, bundle2)
+            } finally {
+                joinedWallet.close()
+            }
+
+            // Seedless ScruplePreparedReceiver lifecycle, bundle ingestion, dedup, and exclusive lock.
+            val receiver = ScruplePreparedReceiver.openOrCreate(
+                storeDir = prepDir,
+                network = ScrupleNetwork.DEVNET,
+                passphrase = "prep-keystore-pass",
+            )
+            try {
+                assertEquals(ScrupleNetwork.DEVNET, receiver.network)
+                assertEquals(3, receiver.storeBundle(bundle1))
+                assertEquals(0, receiver.storeBundle(bundle1))
+                assertEquals(3, receiver.availableSecretCount(validFedId))
+                assertEquals(3, receiver.availableSecretCount(validFedId, treeId = 0))
+                assertEquals(0, receiver.availableSecretCount(validFedId, treeId = 1))
+                assertTrue(receiver.pendingReceipts().isEmpty())
+
+                // Negative treeId refused cleanly in Kotlin.
+                assertFailsWith<ScrupleError.InvalidArgument> {
+                    receiver.availableSecretCount(validFedId, treeId = -1)
+                }
+
+                // Invalid bundle JSON refused cleanly.
+                assertFailsWith<ScrupleError.InvalidArgument> {
+                    receiver.storeBundleJson("{bad")
+                }
+
+                // Exclusive lock prevents concurrent open of the same prepared store.
+                assertFailsWith<ScrupleError.WalletInUse> {
+                    ScruplePreparedReceiver.openOrCreate(
+                        storeDir = prepDir,
+                        network = ScrupleNetwork.DEVNET,
+                        passphrase = "prep-keystore-pass",
+                    )
+                }
+
+                // Convenience importFromPreparedReceiver works cleanly when empty.
+                val reopenJoined = ScrupleWallet.open(joinedDir, ScrupleNetwork.DEVNET)
+                try {
+                    assertTrue(reopenJoined.importFromPreparedReceiver(receiver).isEmpty())
+                } finally {
+                    reopenJoined.close()
+                }
+            } finally {
+                receiver.close()
+            }
+
+            // Wrong passphrase & wrong network refused on reopen.
+            assertFailsWith<ScrupleError.CryptoError> {
+                ScruplePreparedReceiver.openOrCreate(prepDir, ScrupleNetwork.DEVNET, passphrase = "wrong")
+            }
+            assertFailsWith<ScrupleError.NetworkMismatch> {
+                ScruplePreparedReceiver.openOrCreate(prepDir, ScrupleNetwork.MAINNET, passphrase = "prep-keystore-pass")
+            }
+
+            // Reopening succeeds cleanly after close.
+            val reopened = ScruplePreparedReceiver.openOrCreate(prepDir, ScrupleNetwork.DEVNET, passphrase = "prep-keystore-pass")
+            try {
+                assertEquals(ScrupleNetwork.DEVNET, reopened.network)
+                assertTrue(reopened.pendingReceiveKeys().isEmpty())
+                assertFalse(reopened.abandonPending("nonexistent-key", force = false))
+                assertFalse(reopened.abandonPending("nonexistent-key", force = true))
+                val recovered = reopened.recoverPending()
+                assertTrue(recovered.recoveredReceipts.isEmpty())
+                assertTrue(recovered.abandonedKeys.isEmpty())
+                assertTrue(recovered.errors.isEmpty())
+            } finally {
+                reopened.close()
+            }
+
+            // Explicit pendingReceiveKeys() + abandonPending(key, force = true) wire round-trip
+            // on a synthetic WAL fixture: removes WAL while permanently retaining consumed counter!
+            val walDir = File(rootDir, "prepared-wal-abandon")
+            val walKey = "$validFedId:0:${"aa".repeat(32)}"
+            File(walDir, "prepared_receive.json").apply {
+                parentFile.mkdirs()
+                writeText(
+                    """
+                    {
+                      "format": "plain",
+                      "data": {
+                        "version": 1,
+                        "network": "devnet",
+                        "federations": {},
+                        "available_secrets": [],
+                        "consumed_counters": {
+                          "$validFedId:0": [0]
+                        },
+                        "pending_receives": {
+                          "$walKey": {
+                            "fed_id": "$validFedId",
+                            "in_tree_id": 0,
+                            "out_tree_id": 0,
+                            "counter": 0,
+                            "secret": "${"bb".repeat(32)}",
+                            "request_id": "rx_00112233445566778899aabb",
+                            "token_str": "scashA_synthetic",
+                            "fee_grains": 1,
+                            "out_amount": 9999,
+                            "input_nullifiers": ["${"aa".repeat(32)}"],
+                            "out_commitments": ["${"cc".repeat(32)}"],
+                            "bind_digest": "${"dd".repeat(32)}",
+                            "recovery_hints": []
+                          }
+                        },
+                        "completed_receives": {},
+                        "pending_receipts": {},
+                        "next_local_seq": 1
+                      }
+                    }
+                    """.trimIndent(),
+                )
+            }
+            val walReceiver = ScruplePreparedReceiver.openOrCreate(walDir, ScrupleNetwork.DEVNET)
+            try {
+                assertEquals(listOf(walKey), walReceiver.pendingReceiveKeys())
+                assertTrue(walReceiver.abandonPending(walKey, force = true))
+                assertTrue(walReceiver.pendingReceiveKeys().isEmpty())
+                assertFalse(walReceiver.abandonPending(walKey, force = true))
+                // Re-storing bundle1 (counters 0, 1, 2) MUST NOT re-add consumed counter 0!
+                assertEquals(2, walReceiver.storeBundle(bundle1))
+                assertEquals(2, walReceiver.availableSecretCount(validFedId, treeId = 0))
+            } finally {
+                walReceiver.close()
+            }
+        } finally {
+            rootDir.deleteRecursively()
+        }
+    }
 }

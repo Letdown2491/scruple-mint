@@ -507,6 +507,89 @@ class ProvisionedSubSeed(
         "ProvisionedSubSeed(subseedIndex=$subseedIndex, label=$label, token=<redacted>)"
 }
 
+/**
+ * Transferable SIP-0002 §3.6 prepared-receive bundle exported by [ScrupleWallet.prepareReceiveSecrets]
+ * for ingestion by [ScruplePreparedReceiver.storeBundle]. Redacts [bundleJson] in [toString].
+ *
+ * Security note: A prepared receive secret remains the bearer spend secret of the note received
+ * into it even after verified import into [ScrupleWallet], until that note is spent or rotated.
+ */
+class PreparedReceiveBundle(
+    val federationId: String,
+    val treeId: Int,
+    val secretCount: Int,
+    val bundleJson: String,
+) {
+    override fun equals(other: Any?): Boolean {
+        if (this === other) return true
+        if (other !is PreparedReceiveBundle) return false
+        return federationId == other.federationId &&
+            treeId == other.treeId &&
+            secretCount == other.secretCount &&
+            bundleJson == other.bundleJson
+    }
+
+    override fun hashCode(): Int {
+        var result = federationId.hashCode()
+        result = 31 * result + treeId
+        result = 31 * result + secretCount
+        result = 31 * result + bundleJson.hashCode()
+        return result
+    }
+
+    override fun toString(): String =
+        "PreparedReceiveBundle(federationId=$federationId, treeId=$treeId, secretCount=$secretCount, bundleJson=<redacted>)"
+}
+
+/**
+ * Receipt returned by [ScruplePreparedReceiver.receive] for verified import into [ScrupleWallet]
+ * on unlock via [ScrupleWallet.importPreparedReceive]. Redacts [receiptJson] in [toString].
+ */
+class PreparedReceiveReceipt(
+    val id: String,
+    val note: WalletNote,
+    val swap: SwapReceipt,
+    val counter: Long,
+    val inTreeId: Int,
+    val receiptJson: String,
+) {
+    override fun equals(other: Any?): Boolean {
+        if (this === other) return true
+        if (other !is PreparedReceiveReceipt) return false
+        return id == other.id &&
+            note == other.note &&
+            swap == other.swap &&
+            counter == other.counter &&
+            inTreeId == other.inTreeId &&
+            receiptJson == other.receiptJson
+    }
+
+    override fun hashCode(): Int {
+        var result = id.hashCode()
+        result = 31 * result + note.hashCode()
+        result = 31 * result + swap.hashCode()
+        result = 31 * result + counter.hashCode()
+        result = 31 * result + inTreeId
+        result = 31 * result + receiptJson.hashCode()
+        return result
+    }
+
+    override fun toString(): String =
+        "PreparedReceiveReceipt(id=$id, note=$note, counter=$counter, inTreeId=$inTreeId, receiptJson=<redacted>)"
+}
+
+data class PreparedRecoverySummary(
+    val recoveredReceipts: List<PreparedReceiveReceipt>,
+    val errors: List<String>,
+    val abandonedKeys: List<String> = emptyList(),
+)
+
+data class ImportedPreparedNote(
+    val receiptId: String,
+    val note: WalletNote,
+    val inserted: Boolean,
+)
+
 data class CreatedWallet(
     val wallet: ScrupleWallet,
     val mnemonic: String,
@@ -858,4 +941,32 @@ internal fun FfiProvisionedSubSeed.toDomain() = ProvisionedSubSeed(
     subseedIndex = subseedIndex.toLong(),
     token = token,
     label = label,
+)
+
+internal fun FfiPreparedReceiveBundle.toDomain() = PreparedReceiveBundle(
+    federationId = federationId,
+    treeId = treeId.toInt(),
+    secretCount = secretCount.toInt(),
+    bundleJson = bundleJson,
+)
+
+internal fun FfiPreparedReceiveReceipt.toDomain() = PreparedReceiveReceipt(
+    id = id,
+    note = note.toDomain(),
+    swap = swap.toDomain(),
+    counter = counter.toLong(),
+    inTreeId = inTreeId.toInt(),
+    receiptJson = receiptJson,
+)
+
+internal fun FfiPreparedRecoverySummary.toDomain() = PreparedRecoverySummary(
+    recoveredReceipts = recoveredReceipts.map { it.toDomain() },
+    errors = errors,
+    abandonedKeys = abandonedKeys,
+)
+
+internal fun FfiImportedPreparedNote.toDomain() = ImportedPreparedNote(
+    receiptId = receiptId,
+    note = note.toDomain(),
+    inserted = inserted,
 )

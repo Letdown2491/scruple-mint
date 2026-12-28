@@ -13,16 +13,21 @@ use scruple_cash_core::{
     LockDescriptor, Network, P2pkLock, TokenV1, ADDR_VERSION_MULTISIG_SQISIGN_L1,
     DEFAULT_RESTORE_GAP_LIMIT, DUST_FLOOR, GRAINS_PER_SCRUPLE, PK_LEN, SUBSEED_TOKEN_VERSION_V1,
 };
-use scruple_cash_wallet::{Wallet, WalletDirLock, WalletError, WalletStore};
+use scruple_cash_wallet::{
+    PreparedReceiveBundle, PreparedReceiveReceipt, PreparedReceiveStore, Wallet, WalletDirLock,
+    WalletError, WalletStore, MAX_PREPARED_RECEIVE_SECRETS,
+};
 
 use crate::error::{FfiResult, FfiWalletError};
 use crate::types::{
     FfiAddressInfo, FfiCreatedWallet, FfiFederationBalance, FfiFederationInfo,
-    FfiFederationSummary, FfiHtlcInvoice, FfiHtlcNoteResult, FfiMeltQuote, FfiMeltSpeed,
-    FfiMeltSubmission, FfiMintQuote, FfiMintResult, FfiNetwork, FfiPendingMelt, FfiPendingReceive,
-    FfiPendingSend, FfiProvisionedSubSeed, FfiProvisionedSubSeedRecord, FfiReceiveResult,
-    FfiRecoverySummary, FfiRestoreSummary, FfiRestoredWallet, FfiSendResult, FfiSentToken,
-    FfiSubSeedInfo, FfiSubSeedSlotStatus, FfiTokenInfo, FfiWalletNote, FfiWalletSnapshot,
+    FfiFederationSummary, FfiHtlcInvoice, FfiHtlcNoteResult, FfiImportedPreparedNote, FfiMeltQuote,
+    FfiMeltSpeed, FfiMeltSubmission, FfiMintQuote, FfiMintResult, FfiNetwork, FfiPendingMelt,
+    FfiPendingReceive, FfiPendingSend, FfiPreparedReceiveBundle, FfiPreparedReceiveReceipt,
+    FfiPreparedRecoverySummary, FfiProvisionedSubSeed, FfiProvisionedSubSeedRecord,
+    FfiReceiveResult, FfiRecoverySummary, FfiRestoreSummary, FfiRestoredWallet, FfiSendResult,
+    FfiSentToken, FfiSubSeedInfo, FfiSubSeedSlotStatus, FfiTokenInfo, FfiWalletNote,
+    FfiWalletSnapshot,
 };
 
 fn parse_hash32_hex(label: &str, value: &str) -> FfiResult<Hash32> {
@@ -551,6 +556,60 @@ impl FfiWallet {
         Ok(FfiReceiveResult::new(&note, &swap))
     }
 
+    /// Prepare a bounded, refillable pool (`1..=32`) of SIP-0002 prepared receive secrets for
+    /// `federation_id`'s current `active_tree_id`, allowing a locked [`FfiPreparedReceiver`] to
+    /// execute bearer swap-on-receipt without unlocking the wallet seed.
+    pub async fn prepare_receive_secrets(
+        &self,
+        federation_id: String,
+        target_count: u32,
+    ) -> FfiResult<FfiPreparedReceiveBundle> {
+        let fed_id = parse_hash32_hex("federation_id", &federation_id)?;
+        let mut w = self.inner.lock().await;
+        let bundle = w.prepare_receive_secrets(&fed_id, target_count)?;
+        FfiPreparedReceiveBundle::try_from_bundle(&bundle)
+    }
+
+    /// Cryptographically verify and import a single prepared-receive receipt JSON produced while
+    /// locked. Re-verifies deterministic secret derivation, deterministic `request_id`, ML-DSA-65
+    /// attestations, and Merkle inclusion, and verifies any matching `Unclaimed` outbox entry via
+    /// quorum `/v1/checkstate` before transitioning outbox state.
+    pub async fn import_prepared_receive(
+        &self,
+        receipt_json: String,
+    ) -> FfiResult<FfiImportedPreparedNote> {
+        let receipt = PreparedReceiveReceipt::from_json(&receipt_json)?;
+        let mut w = self.inner.lock().await;
+        let (note, inserted) = w.import_prepared_receive(&receipt).await?;
+        Ok(FfiImportedPreparedNote {
+            receipt_id: receipt.id,
+            note: (&note).into(),
+            inserted,
+        })
+    }
+
+    /// Cryptographically verify and import a batch of prepared-receive receipt JSON payloads.
+    pub async fn import_prepared_receives(
+        &self,
+        receipt_jsons: Vec<String>,
+    ) -> FfiResult<Vec<FfiImportedPreparedNote>> {
+        let mut parsed = Vec::with_capacity(receipt_jsons.len());
+        for raw in &receipt_jsons {
+            parsed.push(PreparedReceiveReceipt::from_json(raw)?);
+        }
+        let mut w = self.inner.lock().await;
+        let mut out = Vec::with_capacity(parsed.len());
+        for receipt in &parsed {
+            let (note, inserted) = w.import_prepared_receive(receipt).await?;
+            out.push(FfiImportedPreparedNote {
+                receipt_id: receipt.id.clone(),
+                note: (&note).into(),
+                inserted,
+            });
+        }
+        Ok(out)
+    }
+
     /// Melt (withdraw) eCash back to a Scruple L1 Bech32m address (`xsl1p...`/`xsl1z...` etc.).
     /// `use_refund_note = false` selects Path A (Clean Un-spend, recommended default);
     /// `true` selects Path B (BFT Refund-Note Mint).
@@ -712,6 +771,142 @@ impl FfiWallet {
         let (note, swap) = w.htlc_refund(token.trim()).await?;
         Ok(FfiReceiveResult::new(&note, &swap))
     }
+}
+
+// ---------------------------------------------------------------------------
+// Seedless Prepared-Receive Store (`FfiPreparedReceiver`, SIP-0002 §3.6 / #24)
+// ---------------------------------------------------------------------------
+
+/// Thread-safe, directory-locked seedless bearer receiver holding ONLY pre-derived one-way
+/// prepared receive secrets and pinned federation snapshots (zero seed/mnemonic).
+#[derive(uniffi::Object)]
+pub struct FfiPreparedReceiver {
+    inner: Mutex<PreparedReceiveStore>,
+    network: FfiNetwork,
+}
+
+#[uniffi::export(async_runtime = "tokio")]
+impl FfiPreparedReceiver {
+    /// Active network (`Mainnet`, `Testnet`, or `Devnet`) bound to this prepared-receive store.
+    pub fn network(&self) -> FfiNetwork {
+        self.network
+    }
+
+    /// Merge a serialized `PreparedReceiveBundle` produced by `FfiWallet::prepare_receive_secrets`.
+    /// Returns the number of newly added unused secrets (never re-adds consumed counters).
+    pub async fn store_bundle(&self, bundle_json: String) -> FfiResult<u32> {
+        let bundle = PreparedReceiveBundle::from_json(&bundle_json)?;
+        let mut store = self.inner.lock().await;
+        let added = store.store_bundle(bundle)?;
+        Ok(added as u32)
+    }
+
+    /// Return the number of unused prepared receive secrets currently available for `federation_id`
+    /// (on `tree_id` if provided, or the pinned snapshot's `active_tree_id` if `None`).
+    pub async fn available_secret_count(
+        &self,
+        federation_id: String,
+        tree_id: Option<u32>,
+    ) -> FfiResult<u32> {
+        let fed_id = parse_hash32_hex("federation_id", &federation_id)?;
+        let store = self.inner.lock().await;
+        Ok(store.available_secret_count(&fed_id, tree_id) as u32)
+    }
+
+    /// Seedlessly receive an incoming plain-bearer `scashA...` token using a single-use prepared
+    /// receive secret. Fails with `UnlockRequired` for locked tokens, tree rotations, or an empty
+    /// pool, and `UnknownFederation` for unpinned federations.
+    pub async fn receive(&self, token: String) -> FfiResult<FfiPreparedReceiveReceipt> {
+        let mut store = self.inner.lock().await;
+        let receipt = store.receive(token.trim()).await?;
+        FfiPreparedReceiveReceipt::try_from_receipt(&receipt)
+    }
+
+    /// Resume any interrupted pre-swap WAL entries persisted on disk without burning extra secrets.
+    /// Automatically recovers committed outputs via `/v1/restore` (e.g., after server idempotency
+    /// cache eviction) and cleans up dead WAL entries whose inputs are confirmed `Spent | Pruned`
+    /// while retaining their counters permanently in `consumed_counters`.
+    pub async fn recover_pending(&self) -> FfiResult<FfiPreparedRecoverySummary> {
+        let mut store = self.inner.lock().await;
+        let summary = store.recover_pending().await?;
+        FfiPreparedRecoverySummary::try_from_summary(&summary)
+    }
+
+    /// Return the sorted WAL keys (`"{fed_id_hex}:{in_tree_id}:{nf0_hex}"`) of all in-flight
+    /// pre-swap receives currently persisted on disk.
+    pub async fn pending_receive_keys(&self) -> Vec<String> {
+        let store = self.inner.lock().await;
+        store.pending_receive_keys()
+    }
+
+    /// Explicitly abandon a persisted pre-swap WAL entry by `pending_key`, retaining its
+    /// `(fed_id, out_tree_id, counter)` permanently in `consumed_counters` (never reused).
+    ///
+    /// When `force` is `false`, refuses if our output note already committed on-chain
+    /// (`/v1/restore`) or if inputs are `Pending`, indeterminate, or still `Unspent`
+    /// (`/v1/checkstate`). Returns `true` if removed, or `false` if not found.
+    pub async fn abandon_pending(&self, pending_key: String, force: bool) -> FfiResult<bool> {
+        let mut store = self.inner.lock().await;
+        Ok(store.abandon_pending(&pending_key, force).await?)
+    }
+
+    /// Return all unacknowledged receipts awaiting verified import into `FfiWallet`.
+    pub async fn pending_receipts(&self) -> FfiResult<Vec<FfiPreparedReceiveReceipt>> {
+        let store = self.inner.lock().await;
+        let mut out = Vec::new();
+        for r in store.pending_receipts() {
+            out.push(FfiPreparedReceiveReceipt::try_from_receipt(&r)?);
+        }
+        Ok(out)
+    }
+
+    /// Acknowledge receipt IDs already imported into `FfiWallet`, removing them from
+    /// `pending_receipts` while preserving consumed-counter and replay history.
+    pub async fn acknowledge_imported(&self, receipt_ids: Vec<String>) -> FfiResult<u32> {
+        let mut store = self.inner.lock().await;
+        Ok(store.acknowledge_imported(&receipt_ids)? as u32)
+    }
+}
+
+/// Open or create a durable, directory-locked seedless prepared-receive store in `store_dir`
+/// (keep in a separate directory from biometric-locked `wallet.json`).
+#[uniffi::export(async_runtime = "tokio")]
+pub async fn open_prepared_receiver(
+    store_dir: String,
+    network: FfiNetwork,
+    passphrase: Option<String>,
+) -> FfiResult<Arc<FfiPreparedReceiver>> {
+    let deadline = Instant::now() + LOCK_WAIT;
+    let net: Network = network.into();
+    loop {
+        let dir = store_dir.clone();
+        let pass = passphrase.clone();
+        let attempt = tokio::task::spawn_blocking(move || {
+            PreparedReceiveStore::open_or_create(dir, net, pass)
+        })
+        .await
+        .map_err(|e| FfiWalletError::Storage {
+            detail: format!("prepared receiver open task panicked: {e}"),
+        })?;
+        match attempt {
+            Ok(store) => {
+                return Ok(Arc::new(FfiPreparedReceiver {
+                    inner: Mutex::new(store),
+                    network,
+                }));
+            }
+            Err(WalletError::WalletInUse(_)) if Instant::now() < deadline => {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            Err(e) => return Err(e.into()),
+        }
+    }
+}
+
+/// Return the maximum number of unused prepared receive secrets per `(federation_id, tree_id)` (`32`).
+#[uniffi::export]
+pub fn max_prepared_receive_secrets() -> u32 {
+    MAX_PREPARED_RECEIVE_SECRETS as u32
 }
 
 // ---------------------------------------------------------------------------

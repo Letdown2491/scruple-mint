@@ -12,7 +12,8 @@ use scruple_cash_core::{
 };
 use scruple_cash_wallet::{
     FederationBalance, FederationRecord, HtlcInvoice, MeltSubmission, PendingMeltRecord,
-    PendingMintQuoteRecord, PendingReceiveRecord, PendingSendRecord, ProvisionedSubSeedRecord,
+    PendingMintQuoteRecord, PendingReceiveRecord, PendingSendRecord, PreparedReceiveBundle,
+    PreparedReceiveReceipt, PreparedReceiveRecoverySummary, ProvisionedSubSeedRecord,
     RecoverySummary, RestoreSummary, SendResult, SentTokenRecord, SentTokenState,
     SubSeedSlotStatus, WalletNote, WalletNoteState,
 };
@@ -1031,4 +1032,103 @@ pub struct FfiAddressInfo {
     pub version: u8,
     pub is_multisig: bool,
     pub hash_hex: String,
+}
+
+// ---------------------------------------------------------------------------
+// SIP-0002 §3.6 Prepared Receive Secrets (Seedless Bearer Receive)
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, uniffi::Record)]
+pub struct FfiPreparedReceiveBundle {
+    pub federation_id: String,
+    pub tree_id: u32,
+    pub secret_count: u32,
+    pub bundle_json: String,
+}
+
+impl fmt::Debug for FfiPreparedReceiveBundle {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("FfiPreparedReceiveBundle")
+            .field("federation_id", &self.federation_id)
+            .field("tree_id", &self.tree_id)
+            .field("secret_count", &self.secret_count)
+            .field("bundle_json", &"<redacted>")
+            .finish()
+    }
+}
+
+impl FfiPreparedReceiveBundle {
+    pub fn try_from_bundle(bundle: &PreparedReceiveBundle) -> FfiResult<Self> {
+        let json = bundle.to_json_zeroizing()?;
+        Ok(Self {
+            federation_id: hex::encode(bundle.federation.info.federation_id),
+            tree_id: bundle.federation.info.trees.active_tree_id,
+            secret_count: bundle.secrets.len() as u32,
+            bundle_json: json.to_string(),
+        })
+    }
+}
+
+#[derive(Clone, uniffi::Record)]
+pub struct FfiPreparedReceiveReceipt {
+    pub id: String,
+    pub note: FfiWalletNote,
+    pub swap: FfiSwapReceipt,
+    pub counter: u32,
+    pub in_tree_id: u32,
+    pub receipt_json: String,
+}
+
+impl fmt::Debug for FfiPreparedReceiveReceipt {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("FfiPreparedReceiveReceipt")
+            .field("id", &self.id)
+            .field("note", &self.note)
+            .field("counter", &self.counter)
+            .field("in_tree_id", &self.in_tree_id)
+            .field("receipt_json", &"<redacted>")
+            .finish()
+    }
+}
+
+impl FfiPreparedReceiveReceipt {
+    pub fn try_from_receipt(receipt: &PreparedReceiveReceipt) -> FfiResult<Self> {
+        let json = receipt.to_json_zeroizing()?;
+        Ok(Self {
+            id: receipt.id.clone(),
+            note: (&receipt.note).into(),
+            swap: (&receipt.swap_response).into(),
+            counter: receipt.counter,
+            in_tree_id: receipt.in_tree_id,
+            receipt_json: json.to_string(),
+        })
+    }
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct FfiPreparedRecoverySummary {
+    pub recovered_receipts: Vec<FfiPreparedReceiveReceipt>,
+    pub errors: Vec<String>,
+    pub abandoned_keys: Vec<String>,
+}
+
+impl FfiPreparedRecoverySummary {
+    pub fn try_from_summary(summary: &PreparedReceiveRecoverySummary) -> FfiResult<Self> {
+        let mut receipts = Vec::with_capacity(summary.recovered_receipts.len());
+        for r in &summary.recovered_receipts {
+            receipts.push(FfiPreparedReceiveReceipt::try_from_receipt(r)?);
+        }
+        Ok(Self {
+            recovered_receipts: receipts,
+            errors: summary.errors.clone(),
+            abandoned_keys: summary.abandoned_keys.clone(),
+        })
+    }
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct FfiImportedPreparedNote {
+    pub receipt_id: String,
+    pub note: FfiWalletNote,
+    pub inserted: bool,
 }
