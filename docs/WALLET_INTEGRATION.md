@@ -539,6 +539,17 @@ receiver.store_bundle(bundle)?;
 //    - Persists pre-swap WAL before proving/`POST /v1/swap` for crash-safe idempotency.
 let receipt = receiver.receive(&incoming_scasha_token).await?;
 
+// 3b. On app restart, recover any interrupted pre-swap WAL entries:
+//     - Retries idempotently without consuming additional secrets.
+//     - On `409`/`410`, checks padded `/v1/restore` first to recover our output note if it
+//       committed (e.g., server idempotency cache evicted), and otherwise cleans up dead WAL
+//       entries once quorum `/v1/checkstate` confirms `Spent | Pruned` (always keeping the
+//       counter permanently in `consumed_counters`, reported in `summary.abandoned_keys`).
+//     - For manual cleanup, inspect `receiver.pending_receive_keys()` and call
+//       `receiver.abandon_pending(&key, false).await?` (refuses committed, `Pending`, or still
+//       `Unspent` entries unless `force = true`; never reuses the consumed counter).
+let recovery = receiver.recover_pending().await?;
+
 // 4. On next full-wallet unlock: cryptographically verify & import pending receipts
 //    (re-deriving `secret` and `request_id`, verifying ML-DSA-65 + Merkle inclusion, and
 //    confirming any matching `Unclaimed` outbox entry via quorum `/v1/checkstate`),

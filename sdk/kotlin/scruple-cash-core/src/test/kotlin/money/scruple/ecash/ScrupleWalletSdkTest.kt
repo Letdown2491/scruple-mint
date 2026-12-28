@@ -1010,11 +1010,71 @@ class ScrupleWalletSdkTest {
             val reopened = ScruplePreparedReceiver.openOrCreate(prepDir, ScrupleNetwork.DEVNET, passphrase = "prep-keystore-pass")
             try {
                 assertEquals(ScrupleNetwork.DEVNET, reopened.network)
+                assertTrue(reopened.pendingReceiveKeys().isEmpty())
+                assertFalse(reopened.abandonPending("nonexistent-key", force = false))
+                assertFalse(reopened.abandonPending("nonexistent-key", force = true))
                 val recovered = reopened.recoverPending()
                 assertTrue(recovered.recoveredReceipts.isEmpty())
+                assertTrue(recovered.abandonedKeys.isEmpty())
                 assertTrue(recovered.errors.isEmpty())
             } finally {
                 reopened.close()
+            }
+
+            // Explicit pendingReceiveKeys() + abandonPending(key, force = true) wire round-trip
+            // on a synthetic WAL fixture: removes WAL while permanently retaining consumed counter!
+            val walDir = File(rootDir, "prepared-wal-abandon")
+            val walKey = "$validFedId:0:${"aa".repeat(32)}"
+            File(walDir, "prepared_receive.json").apply {
+                parentFile.mkdirs()
+                writeText(
+                    """
+                    {
+                      "format": "plain",
+                      "data": {
+                        "version": 1,
+                        "network": "devnet",
+                        "federations": {},
+                        "available_secrets": [],
+                        "consumed_counters": {
+                          "$validFedId:0": [0]
+                        },
+                        "pending_receives": {
+                          "$walKey": {
+                            "fed_id": "$validFedId",
+                            "in_tree_id": 0,
+                            "out_tree_id": 0,
+                            "counter": 0,
+                            "secret": "${"bb".repeat(32)}",
+                            "request_id": "rx_00112233445566778899aabb",
+                            "token_str": "scashA_synthetic",
+                            "fee_grains": 1,
+                            "out_amount": 9999,
+                            "input_nullifiers": ["${"aa".repeat(32)}"],
+                            "out_commitments": ["${"cc".repeat(32)}"],
+                            "bind_digest": "${"dd".repeat(32)}",
+                            "recovery_hints": []
+                          }
+                        },
+                        "completed_receives": {},
+                        "pending_receipts": {},
+                        "next_local_seq": 1
+                      }
+                    }
+                    """.trimIndent(),
+                )
+            }
+            val walReceiver = ScruplePreparedReceiver.openOrCreate(walDir, ScrupleNetwork.DEVNET)
+            try {
+                assertEquals(listOf(walKey), walReceiver.pendingReceiveKeys())
+                assertTrue(walReceiver.abandonPending(walKey, force = true))
+                assertTrue(walReceiver.pendingReceiveKeys().isEmpty())
+                assertFalse(walReceiver.abandonPending(walKey, force = true))
+                // Re-storing bundle1 (counters 0, 1, 2) MUST NOT re-add consumed counter 0!
+                assertEquals(2, walReceiver.storeBundle(bundle1))
+                assertEquals(2, walReceiver.availableSecretCount(validFedId, treeId = 0))
+            } finally {
+                walReceiver.close()
             }
         } finally {
             rootDir.deleteRecursively()

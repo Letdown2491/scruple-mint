@@ -581,6 +581,7 @@ class PreparedReceiveReceipt(
 data class PreparedRecoverySummary(
     val recoveredReceipts: List<PreparedReceiveReceipt>,
     val errors: List<String>,
+    val abandonedKeys: List<String> = emptyList(),
 )
 
 data class ImportedPreparedNote(
@@ -961,6 +962,7 @@ internal fun FfiPreparedReceiveReceipt.toDomain() = PreparedReceiveReceipt(
 internal fun FfiPreparedRecoverySummary.toDomain() = PreparedRecoverySummary(
     recoveredReceipts = recoveredReceipts.map { it.toDomain() },
     errors = errors,
+    abandonedKeys = abandonedKeys,
 )
 
 internal fun FfiImportedPreparedNote.toDomain() = ImportedPreparedNote(

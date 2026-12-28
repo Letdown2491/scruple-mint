@@ -29,9 +29,9 @@ use scruple_cash_core::{
     LockDescriptor, LockWitness, MeltQuote, MeltQuoteRequest, MeltRequest, MeltResponse, MeltSpeed,
     MeltState, MerklePath, MerkleRootResponse, MerkleSubtreeResponse, MintOutputSpec, MintQuote,
     MintQuoteRequest, MintQuoteState, MintRequest, MintResponse, MonotonicCounterTracker, Network,
-    NullifierState, P2pkWitness, RecoveryHintEnvelope, RestoreRequest, SwapRequest, SwapResponse,
-    TokenV1, TreeState, ADDR_VERSION_MULTISIG_SQISIGN_L1, BEARER_LOCK_HASH,
-    DEFAULT_RESTORE_GAP_LIMIT, DUST_FLOOR, LOCK_TAG_HTLC, LOCK_TAG_HTLC_SHA256,
+    NullifierState, P2pkWitness, RecoveryHintEnvelope, RestoreHintEntry, RestoreRequest,
+    SwapRequest, SwapResponse, TokenV1, TreeState, ADDR_VERSION_MULTISIG_SQISIGN_L1,
+    BEARER_LOCK_HASH, DEFAULT_RESTORE_GAP_LIMIT, DUST_FLOOR, LOCK_TAG_HTLC, LOCK_TAG_HTLC_SHA256,
     MAX_CHECKSTATE_BATCH, MAX_MEMO_LEN, MAX_RESTORE_BATCH, MAX_SWAP_INPUTS, MAX_URL_LEN, PK_LEN,
     SIG_LEN, SUITE_PQ_STARK_BLAKE3, TOKEN_VERSION_V1,
 };
@@ -3536,18 +3536,9 @@ impl Wallet {
         }
 
         // Re-derive deterministic request_id from (expected_secret, input_nullifiers[0]) and
-        // verify M-of-N ML-DSA-65 swap response attestation against our trusted federation info.
+        // verify commitment bounds, M-of-N ML-DSA-65 attestation, and Merkle inclusion path.
         let expected_request_id =
             derive_receive_request_id_from_secret(&expected_secret, &receipt.input_nullifiers[0]);
-        verify_swap_response(
-            &info,
-            &receipt.swap_response,
-            receipt.swap_response.leaf_indices.len(),
-            &expected_request_id,
-            tree_id,
-        )?;
-
-        // Verify commitment bounds, ML-DSA-65 attested anchor root, and Merkle inclusion path.
         let cm = receipt.note.commitment()?;
         let path = receipt.note.cached_path.as_ref().ok_or_else(|| {
             WalletError::InvalidSubtree(
@@ -3559,24 +3550,62 @@ impl Wallet {
                 "prepared receive receipt is missing cached_anchor_root".into(),
             )
         })?;
-        let mut verified_epoch_id = receipt.swap_response.epoch_id;
-        let mut verified_epoch_ts = receipt.swap_response.epoch_timestamp;
-        if anchor_root != receipt.swap_response.new_root {
-            let attested = receipt.attested_root.as_ref().ok_or_else(|| {
-                WalletError::InvalidAttestation(
-                    "prepared receive receipt cached_anchor_root differs from swap_response.new_root without an ML-DSA-65 attested_root".into(),
-                )
-            })?;
-            let verified_root = verify_merkle_root_checked(&info, attested.clone(), Some(tree_id))?;
-            if verified_root.anchor_root != anchor_root {
-                return Err(WalletError::InvalidSubtree(
-                    "prepared receive receipt attested_root does not match cached_anchor_root"
-                        .into(),
-                ));
+        let (verified_epoch_id, verified_epoch_ts) = match verify_swap_response(
+            &info,
+            &receipt.swap_response,
+            receipt.swap_response.leaf_indices.len(),
+            &expected_request_id,
+            tree_id,
+        ) {
+            Ok(()) => {
+                let mut eid = receipt.swap_response.epoch_id;
+                let mut ets = receipt.swap_response.epoch_timestamp;
+                if anchor_root != receipt.swap_response.new_root {
+                    let attested = receipt.attested_root.as_ref().ok_or_else(|| {
+                        WalletError::InvalidAttestation(
+                            "prepared receive receipt cached_anchor_root differs from swap_response.new_root without an ML-DSA-65 attested_root".into(),
+                        )
+                    })?;
+                    let verified_root =
+                        verify_merkle_root_checked(&info, attested.clone(), Some(tree_id))?;
+                    if verified_root.anchor_root != anchor_root {
+                        return Err(WalletError::InvalidSubtree(
+                            "prepared receive receipt attested_root does not match cached_anchor_root"
+                                .into(),
+                        ));
+                    }
+                    eid = eid.max(verified_root.epoch_id);
+                    ets = ets.max(verified_root.epoch_timestamp);
+                }
+                (eid, ets)
             }
-            verified_epoch_id = verified_epoch_id.max(verified_root.epoch_id);
-            verified_epoch_ts = verified_epoch_ts.max(verified_root.epoch_timestamp);
-        }
+            Err(WalletError::InvalidAttestation(orig_msg)) => {
+                // Restore-recovered receipt (e.g., server idempotency cache evicted after crash):
+                // `swap_response` carries the later attested root snapshot where
+                // `attested_root.leaf_count > note.leaf_index + 1`, so `verify_swap_response`'s
+                // `leaf_count = leaf_index + 1` assumption does not match the signed epoch digest.
+                // Accept ONLY when `swap_response` matches an ML-DSA-65 quorum-verified
+                // `attested_root` on `tree_id` covering `note.leaf_index` and `anchor_root`.
+                let attested = receipt
+                    .attested_root
+                    .as_ref()
+                    .ok_or_else(|| WalletError::InvalidAttestation(orig_msg.clone()))?;
+                let matches_attested = attested.tree_id == tree_id
+                    && attested.leaf_count > receipt.note.leaf_index
+                    && attested.anchor_root == anchor_root
+                    && attested.anchor_root == receipt.swap_response.new_root
+                    && attested.epoch_id == receipt.swap_response.epoch_id
+                    && attested.epoch_timestamp == receipt.swap_response.epoch_timestamp
+                    && attested.guardian_sigs == receipt.swap_response.guardian_sigs;
+                if !matches_attested {
+                    return Err(WalletError::InvalidAttestation(orig_msg));
+                }
+                let verified_root =
+                    verify_merkle_root_checked(&info, attested.clone(), Some(tree_id))?;
+                (verified_root.epoch_id, verified_root.epoch_timestamp)
+            }
+            Err(other) => return Err(other),
+        };
         let path_arr = path.as_array()?;
         if !verify_merkle_path(&cm, receipt.note.leaf_index, &path_arr, &anchor_root) {
             return Err(WalletError::InvalidSubtree(
@@ -6649,6 +6678,98 @@ fn current_unix_secs(fallback: u64) -> u64 {
         .unwrap_or(fallback)
 }
 
+/// Query `/v1/restore` across `>= (N - M + 1)` distinct guardians (up to `M`) with independent
+/// §8.5 padded/shuffled decoy batches per guardian and return the union of returned hints.
+pub(crate) async fn restore_hints_union_for_client(
+    client: &FederationClient,
+    info: &FederationInfo,
+    real_tags: &[HintTag],
+) -> WalletResult<Vec<RestoreHintEntry>> {
+    let num_guardians = client.urls().len();
+    let threshold = info.custody.threshold as usize;
+    let min_restore_guardians = if num_guardians == 1 {
+        1
+    } else {
+        (info.custody.guardians_total as usize)
+            .saturating_sub(threshold)
+            .saturating_add(1)
+            .max(1)
+    };
+    restore_hints_union_with_quorum(
+        client,
+        num_guardians,
+        threshold,
+        min_restore_guardians,
+        real_tags,
+    )
+    .await
+}
+
+async fn restore_hints_union_with_quorum(
+    client: &FederationClient,
+    num_guardians: usize,
+    threshold: usize,
+    min_restore_guardians: usize,
+    real_tags: &[HintTag],
+) -> WalletResult<Vec<RestoreHintEntry>> {
+    let mut union_hints = Vec::new();
+    if num_guardians == 1 {
+        let padded_tags = build_padded_restore_batch(real_tags);
+        let resp = client
+            .restore_at(
+                &RestoreRequest {
+                    hint_tags: padded_tags,
+                },
+                0,
+            )
+            .await?;
+        union_hints.extend(resp.hints);
+    } else {
+        // Independent freshly-shuffled decoy batch per guardian (§8.5).
+        let mut set = spawn_guardian_fanout(client, |c, idx| {
+            let padded_tags = build_padded_restore_batch(real_tags);
+            async move {
+                c.restore_at(
+                    &RestoreRequest {
+                        hint_tags: padded_tags,
+                    },
+                    idx,
+                )
+                .await
+            }
+        });
+        let mut responded = 0usize;
+        let mut last_err: Option<WalletError> = None;
+        while let Some(joined) = set.join_next().await {
+            match joined {
+                Ok(Ok(resp)) => {
+                    responded += 1;
+                    union_hints.extend(resp.hints);
+                    if responded >= threshold {
+                        break;
+                    }
+                }
+                Ok(Err(e)) => {
+                    last_err = Some(e);
+                }
+                Err(e) => {
+                    last_err = Some(WalletError::Transport(format!(
+                        "restore task join error: {e}"
+                    )));
+                }
+            }
+        }
+        if responded < min_restore_guardians {
+            return Err(last_err.unwrap_or_else(|| {
+                WalletError::Transport(format!(
+                    "insufficient guardians responded to /v1/restore ({responded} < required {min_restore_guardians})"
+                ))
+            }));
+        }
+    }
+    Ok(union_hints)
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn scan_restore_hints_for_tree<F>(
     client: &FederationClient,
@@ -6686,61 +6807,14 @@ where
 
         // H9: Query `/v1/restore` across >= (N - M + 1) distinct guardians (up to M)
         // with independent padded/shuffled decoy batches and union decrypted hints!
-        let mut union_hints = Vec::new();
-        if num_guardians == 1 {
-            let padded_tags = build_padded_restore_batch(&real_tags);
-            let resp = client
-                .restore_at(
-                    &RestoreRequest {
-                        hint_tags: padded_tags,
-                    },
-                    0,
-                )
-                .await?;
-            union_hints.extend(resp.hints);
-        } else {
-            // Independent freshly-shuffled decoy batch per guardian (§8.5).
-            let mut set = spawn_guardian_fanout(client, |c, idx| {
-                let padded_tags = build_padded_restore_batch(&real_tags);
-                async move {
-                    c.restore_at(
-                        &RestoreRequest {
-                            hint_tags: padded_tags,
-                        },
-                        idx,
-                    )
-                    .await
-                }
-            });
-            let mut responded = 0usize;
-            let mut last_err: Option<WalletError> = None;
-            while let Some(joined) = set.join_next().await {
-                match joined {
-                    Ok(Ok(resp)) => {
-                        responded += 1;
-                        union_hints.extend(resp.hints);
-                        if responded >= threshold {
-                            break;
-                        }
-                    }
-                    Ok(Err(e)) => {
-                        last_err = Some(e);
-                    }
-                    Err(e) => {
-                        last_err = Some(WalletError::Transport(format!(
-                            "restore task join error: {e}"
-                        )));
-                    }
-                }
-            }
-            if responded < min_restore_guardians {
-                return Err(last_err.unwrap_or_else(|| {
-                    WalletError::Transport(format!(
-                        "insufficient guardians responded to /v1/restore ({responded} < required {min_restore_guardians})"
-                    ))
-                }));
-            }
-        }
+        let union_hints = restore_hints_union_with_quorum(
+            client,
+            num_guardians,
+            threshold,
+            min_restore_guardians,
+            &real_tags,
+        )
+        .await?;
 
         let mut matched_counters = BTreeSet::new();
         for entry in union_hints {

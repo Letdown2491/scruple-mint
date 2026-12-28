@@ -823,10 +823,31 @@ impl FfiPreparedReceiver {
     }
 
     /// Resume any interrupted pre-swap WAL entries persisted on disk without burning extra secrets.
+    /// Automatically recovers committed outputs via `/v1/restore` (e.g., after server idempotency
+    /// cache eviction) and cleans up dead WAL entries whose inputs are confirmed `Spent | Pruned`
+    /// while retaining their counters permanently in `consumed_counters`.
     pub async fn recover_pending(&self) -> FfiResult<FfiPreparedRecoverySummary> {
         let mut store = self.inner.lock().await;
         let summary = store.recover_pending().await?;
         FfiPreparedRecoverySummary::try_from_summary(&summary)
+    }
+
+    /// Return the sorted WAL keys (`"{fed_id_hex}:{in_tree_id}:{nf0_hex}"`) of all in-flight
+    /// pre-swap receives currently persisted on disk.
+    pub async fn pending_receive_keys(&self) -> Vec<String> {
+        let store = self.inner.lock().await;
+        store.pending_receive_keys()
+    }
+
+    /// Explicitly abandon a persisted pre-swap WAL entry by `pending_key`, retaining its
+    /// `(fed_id, out_tree_id, counter)` permanently in `consumed_counters` (never reused).
+    ///
+    /// When `force` is `false`, refuses if our output note already committed on-chain
+    /// (`/v1/restore`) or if inputs are `Pending`, indeterminate, or still `Unspent`
+    /// (`/v1/checkstate`). Returns `true` if removed, or `false` if not found.
+    pub async fn abandon_pending(&self, pending_key: String, force: bool) -> FfiResult<bool> {
+        let mut store = self.inner.lock().await;
+        Ok(store.abandon_pending(&pending_key, force).await?)
     }
 
     /// Return all unacknowledged receipts awaiting verified import into `FfiWallet`.

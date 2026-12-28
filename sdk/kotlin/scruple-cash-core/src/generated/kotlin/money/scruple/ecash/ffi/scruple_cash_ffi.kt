@@ -879,6 +879,10 @@ internal interface UniffiForeignFutureCompleteVoid : com.sun.jna.Callback {
 
 
 
+
+
+
+
 // For large crates we prevent `MethodTooLargeException` (see #2340)
 // N.B. the name of the extension is very misleading, since it is 
 // rather `InterfaceTooLargeException`, caused by too many methods 
@@ -942,6 +946,8 @@ fun uniffi_scruple_cash_ffi_checksum_func_wallet_from_mnemonic(
 ): Short
 fun uniffi_scruple_cash_ffi_checksum_func_wallet_from_sub_seed(
 ): Short
+fun uniffi_scruple_cash_ffi_checksum_method_ffipreparedreceiver_abandon_pending(
+): Short
 fun uniffi_scruple_cash_ffi_checksum_method_ffipreparedreceiver_acknowledge_imported(
 ): Short
 fun uniffi_scruple_cash_ffi_checksum_method_ffipreparedreceiver_available_secret_count(
@@ -949,6 +955,8 @@ fun uniffi_scruple_cash_ffi_checksum_method_ffipreparedreceiver_available_secret
 fun uniffi_scruple_cash_ffi_checksum_method_ffipreparedreceiver_network(
 ): Short
 fun uniffi_scruple_cash_ffi_checksum_method_ffipreparedreceiver_pending_receipts(
+): Short
+fun uniffi_scruple_cash_ffi_checksum_method_ffipreparedreceiver_pending_receive_keys(
 ): Short
 fun uniffi_scruple_cash_ffi_checksum_method_ffipreparedreceiver_receive(
 ): Short
@@ -1103,6 +1111,8 @@ internal interface UniffiLib : Library {
 ): Pointer
 fun uniffi_scruple_cash_ffi_fn_free_ffipreparedreceiver(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
 ): Unit
+fun uniffi_scruple_cash_ffi_fn_method_ffipreparedreceiver_abandon_pending(`ptr`: Pointer,`pendingKey`: RustBuffer.ByValue,`force`: Byte,
+): Long
 fun uniffi_scruple_cash_ffi_fn_method_ffipreparedreceiver_acknowledge_imported(`ptr`: Pointer,`receiptIds`: RustBuffer.ByValue,
 ): Long
 fun uniffi_scruple_cash_ffi_fn_method_ffipreparedreceiver_available_secret_count(`ptr`: Pointer,`federationId`: RustBuffer.ByValue,`treeId`: RustBuffer.ByValue,
@@ -1110,6 +1120,8 @@ fun uniffi_scruple_cash_ffi_fn_method_ffipreparedreceiver_available_secret_count
 fun uniffi_scruple_cash_ffi_fn_method_ffipreparedreceiver_network(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
 ): RustBuffer.ByValue
 fun uniffi_scruple_cash_ffi_fn_method_ffipreparedreceiver_pending_receipts(`ptr`: Pointer,
+): Long
+fun uniffi_scruple_cash_ffi_fn_method_ffipreparedreceiver_pending_receive_keys(`ptr`: Pointer,
 ): Long
 fun uniffi_scruple_cash_ffi_fn_method_ffipreparedreceiver_receive(`ptr`: Pointer,`token`: RustBuffer.ByValue,
 ): Long
@@ -1461,6 +1473,9 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if (lib.uniffi_scruple_cash_ffi_checksum_func_wallet_from_sub_seed() != 2578.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
+    if (lib.uniffi_scruple_cash_ffi_checksum_method_ffipreparedreceiver_abandon_pending() != 7329.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if (lib.uniffi_scruple_cash_ffi_checksum_method_ffipreparedreceiver_acknowledge_imported() != 62862.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
@@ -1473,10 +1488,13 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if (lib.uniffi_scruple_cash_ffi_checksum_method_ffipreparedreceiver_pending_receipts() != 58073.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
+    if (lib.uniffi_scruple_cash_ffi_checksum_method_ffipreparedreceiver_pending_receive_keys() != 31263.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if (lib.uniffi_scruple_cash_ffi_checksum_method_ffipreparedreceiver_receive() != 63798.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_scruple_cash_ffi_checksum_method_ffipreparedreceiver_recover_pending() != 42997.toShort()) {
+    if (lib.uniffi_scruple_cash_ffi_checksum_method_ffipreparedreceiver_recover_pending() != 33163.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_scruple_cash_ffi_checksum_method_ffipreparedreceiver_store_bundle() != 37110.toShort()) {
@@ -2103,6 +2121,16 @@ public object FfiConverterByteArray: FfiConverterRustBuffer<ByteArray> {
 public interface FfiPreparedReceiverInterface {
     
     /**
+     * Explicitly abandon a persisted pre-swap WAL entry by `pending_key`, retaining its
+     * `(fed_id, out_tree_id, counter)` permanently in `consumed_counters` (never reused).
+     *
+     * When `force` is `false`, refuses if our output note already committed on-chain
+     * (`/v1/restore`) or if inputs are `Pending`, indeterminate, or still `Unspent`
+     * (`/v1/checkstate`). Returns `true` if removed, or `false` if not found.
+     */
+    suspend fun `abandonPending`(`pendingKey`: kotlin.String, `force`: kotlin.Boolean): kotlin.Boolean
+    
+    /**
      * Acknowledge receipt IDs already imported into `FfiWallet`, removing them from
      * `pending_receipts` while preserving consumed-counter and replay history.
      */
@@ -2125,6 +2153,12 @@ public interface FfiPreparedReceiverInterface {
     suspend fun `pendingReceipts`(): List<FfiPreparedReceiveReceipt>
     
     /**
+     * Return the sorted WAL keys (`"{fed_id_hex}:{in_tree_id}:{nf0_hex}"`) of all in-flight
+     * pre-swap receives currently persisted on disk.
+     */
+    suspend fun `pendingReceiveKeys`(): List<kotlin.String>
+    
+    /**
      * Seedlessly receive an incoming plain-bearer `scashA...` token using a single-use prepared
      * receive secret. Fails with `UnlockRequired` for locked tokens, tree rotations, or an empty
      * pool, and `UnknownFederation` for unpinned federations.
@@ -2133,6 +2167,9 @@ public interface FfiPreparedReceiverInterface {
     
     /**
      * Resume any interrupted pre-swap WAL entries persisted on disk without burning extra secrets.
+     * Automatically recovers committed outputs via `/v1/restore` (e.g., after server idempotency
+     * cache eviction) and cleans up dead WAL entries whose inputs are confirmed `Spent | Pruned`
+     * while retaining their counters permanently in `consumed_counters`.
      */
     suspend fun `recoverPending`(): FfiPreparedRecoverySummary
     
@@ -2233,6 +2270,35 @@ open class FfiPreparedReceiver: Disposable, AutoCloseable, FfiPreparedReceiverIn
 
     
     /**
+     * Explicitly abandon a persisted pre-swap WAL entry by `pending_key`, retaining its
+     * `(fed_id, out_tree_id, counter)` permanently in `consumed_counters` (never reused).
+     *
+     * When `force` is `false`, refuses if our output note already committed on-chain
+     * (`/v1/restore`) or if inputs are `Pending`, indeterminate, or still `Unspent`
+     * (`/v1/checkstate`). Returns `true` if removed, or `false` if not found.
+     */
+    @Throws(FfiWalletException::class)
+    @Suppress("ASSIGNED_BUT_NEVER_ACCESSED_VARIABLE")
+    override suspend fun `abandonPending`(`pendingKey`: kotlin.String, `force`: kotlin.Boolean) : kotlin.Boolean {
+        return uniffiRustCallAsync(
+        callWithPointer { thisPtr ->
+            UniffiLib.INSTANCE.uniffi_scruple_cash_ffi_fn_method_ffipreparedreceiver_abandon_pending(
+                thisPtr,
+                FfiConverterString.lower(`pendingKey`),FfiConverterBoolean.lower(`force`),
+            )
+        },
+        { future, callback, continuation -> UniffiLib.INSTANCE.ffi_scruple_cash_ffi_rust_future_poll_i8(future, callback, continuation) },
+        { future, continuation -> UniffiLib.INSTANCE.ffi_scruple_cash_ffi_rust_future_complete_i8(future, continuation) },
+        { future -> UniffiLib.INSTANCE.ffi_scruple_cash_ffi_rust_future_free_i8(future) },
+        // lift function
+        { FfiConverterBoolean.lift(it) },
+        // Error FFI converter
+        FfiWalletException.ErrorHandler,
+    )
+    }
+
+    
+    /**
      * Acknowledge receipt IDs already imported into `FfiWallet`, removing them from
      * `pending_receipts` while preserving consumed-counter and replay history.
      */
@@ -2322,6 +2388,30 @@ open class FfiPreparedReceiver: Disposable, AutoCloseable, FfiPreparedReceiverIn
 
     
     /**
+     * Return the sorted WAL keys (`"{fed_id_hex}:{in_tree_id}:{nf0_hex}"`) of all in-flight
+     * pre-swap receives currently persisted on disk.
+     */
+    @Suppress("ASSIGNED_BUT_NEVER_ACCESSED_VARIABLE")
+    override suspend fun `pendingReceiveKeys`() : List<kotlin.String> {
+        return uniffiRustCallAsync(
+        callWithPointer { thisPtr ->
+            UniffiLib.INSTANCE.uniffi_scruple_cash_ffi_fn_method_ffipreparedreceiver_pending_receive_keys(
+                thisPtr,
+                
+            )
+        },
+        { future, callback, continuation -> UniffiLib.INSTANCE.ffi_scruple_cash_ffi_rust_future_poll_rust_buffer(future, callback, continuation) },
+        { future, continuation -> UniffiLib.INSTANCE.ffi_scruple_cash_ffi_rust_future_complete_rust_buffer(future, continuation) },
+        { future -> UniffiLib.INSTANCE.ffi_scruple_cash_ffi_rust_future_free_rust_buffer(future) },
+        // lift function
+        { FfiConverterSequenceString.lift(it) },
+        // Error FFI converter
+        UniffiNullRustCallStatusErrorHandler,
+    )
+    }
+
+    
+    /**
      * Seedlessly receive an incoming plain-bearer `scashA...` token using a single-use prepared
      * receive secret. Fails with `UnlockRequired` for locked tokens, tree rotations, or an empty
      * pool, and `UnknownFederation` for unpinned federations.
@@ -2349,6 +2439,9 @@ open class FfiPreparedReceiver: Disposable, AutoCloseable, FfiPreparedReceiverIn
     
     /**
      * Resume any interrupted pre-swap WAL entries persisted on disk without burning extra secrets.
+     * Automatically recovers committed outputs via `/v1/restore` (e.g., after server idempotency
+     * cache eviction) and cleans up dead WAL entries whose inputs are confirmed `Spent | Pruned`
+     * while retaining their counters permanently in `consumed_counters`.
      */
     @Throws(FfiWalletException::class)
     @Suppress("ASSIGNED_BUT_NEVER_ACCESSED_VARIABLE")
@@ -5077,7 +5170,8 @@ public object FfiConverterTypeFfiPreparedReceiveReceipt: FfiConverterRustBuffer<
 
 data class FfiPreparedRecoverySummary (
     val `recoveredReceipts`: List<FfiPreparedReceiveReceipt>, 
-    val `errors`: List<kotlin.String>
+    val `errors`: List<kotlin.String>, 
+    val `abandonedKeys`: List<kotlin.String>
 ) {
     
     companion object
@@ -5091,17 +5185,20 @@ public object FfiConverterTypeFfiPreparedRecoverySummary: FfiConverterRustBuffer
         return FfiPreparedRecoverySummary(
             FfiConverterSequenceTypeFfiPreparedReceiveReceipt.read(buf),
             FfiConverterSequenceString.read(buf),
+            FfiConverterSequenceString.read(buf),
         )
     }
 
     override fun allocationSize(value: FfiPreparedRecoverySummary) = (
             FfiConverterSequenceTypeFfiPreparedReceiveReceipt.allocationSize(value.`recoveredReceipts`) +
-            FfiConverterSequenceString.allocationSize(value.`errors`)
+            FfiConverterSequenceString.allocationSize(value.`errors`) +
+            FfiConverterSequenceString.allocationSize(value.`abandonedKeys`)
     )
 
     override fun write(value: FfiPreparedRecoverySummary, buf: ByteBuffer) {
             FfiConverterSequenceTypeFfiPreparedReceiveReceipt.write(value.`recoveredReceipts`, buf)
             FfiConverterSequenceString.write(value.`errors`, buf)
+            FfiConverterSequenceString.write(value.`abandonedKeys`, buf)
     }
 }
 

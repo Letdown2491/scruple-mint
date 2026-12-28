@@ -23,13 +23,13 @@ use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 use scruple_cash_core::serde_hex::{hex32, hex32_vec};
 use scruple_cash_core::{
     compute_commitment, compute_note_id, compute_nullifier, compute_swap_bind_digest,
-    FederationInfo, Hash32, LockDescriptor, MerkleRootResponse, MerkleSubtreeResponse, Network,
-    NullifierState, RecoveryHintEnvelope, SwapResponse, TokenV1, BEARER_LOCK_HASH, MAX_SWAP_INPUTS,
-    SUITE_PQ_STARK_BLAKE3,
+    decrypt_recovery_hint, derive_hint_tag, FederationInfo, Hash32, LockDescriptor, MerklePath,
+    MerkleRootResponse, MerkleSubtreeResponse, Network, NullifierState, RecoveryHintEnvelope,
+    SwapResponse, TokenV1, BEARER_LOCK_HASH, MAX_SWAP_INPUTS, SUITE_PQ_STARK_BLAKE3,
 };
 use scruple_cash_zk::OutputNoteWitness;
 
-use crate::attest::{verify_federation_info, verify_swap_response_and_root};
+use crate::attest::{verify_federation_info, verify_swap_response_and_root, VerifiedMerkleRoot};
 use crate::client::{build_http_client, build_privacy_http_client, FederationClient};
 use crate::error::{UnlockRequiredReason, WalletError, WalletResult};
 use crate::storage::{WalletData, WalletDirLock, WalletNote, WalletNoteState, WalletStore};
@@ -38,8 +38,8 @@ use crate::wallet::{
     derive_receive_request_id_from_secret, evict_oldest_if_over,
     fetch_attested_latest_root_with_client, fetch_quorum_verified_info_for_network,
     fetch_verified_subtree_path_for_fed, is_tree_rotation_rejection,
-    prepare_input_witnesses_for_fed, prove_and_build_swap, reverify_root_if_guardians_changed,
-    validate_swap_fee, InputNoteSpec, SUBTREE_BUCKET_SIZE,
+    prepare_input_witnesses_for_fed, prove_and_build_swap, restore_hints_union_for_client,
+    reverify_root_if_guardians_changed, validate_swap_fee, InputNoteSpec, SUBTREE_BUCKET_SIZE,
 };
 
 /// Maximum number of unused prepared receive secrets per `(federation_id, tree_id)`.
@@ -263,6 +263,10 @@ impl PreparedReceiveReceipt {
 pub struct PreparedReceiveRecoverySummary {
     pub recovered_receipts: Vec<PreparedReceiveReceipt>,
     pub errors: Vec<String>,
+    /// WAL keys confirmed dead (prepared output never committed via `/v1/restore` AND an input
+    /// nullifier was quorum-confirmed `Spent | Pruned` via `/v1/checkstate`) and cleaned up while
+    /// preserving their `(fed_id, out_tree_id, counter)` slots permanently in `consumed_counters`.
+    pub abandoned_keys: Vec<String>,
 }
 
 /// Pre-swap WAL record persisted & `fsync`ed BEFORE proving or calling `POST /v1/swap`.
@@ -369,6 +373,15 @@ impl PreparedReceiveData {
         let seq = self.next_local_seq;
         self.next_local_seq = self.next_local_seq.saturating_add(1);
         format!("{prefix}_{seq:08x}")
+    }
+
+    fn record_consumed_counter(&mut self, fed_id: &Hash32, tree_id: u32, counter: u32) {
+        let rkey = WalletData::reserved_receive_key(fed_id, tree_id);
+        let consumed = self.consumed_counters.entry(rkey).or_default();
+        if !consumed.contains(&counter) {
+            consumed.push(counter);
+            consumed.sort_unstable();
+        }
     }
 }
 
@@ -594,6 +607,12 @@ impl PreparedReceiveStore {
         self.data.pending_receipts.values().cloned().collect()
     }
 
+    /// Return the sorted WAL keys (`"{fed_id_hex}:{in_tree_id}:{nf0_hex}"`) of all in-flight
+    /// pre-swap receives currently persisted in `pending_receives`.
+    pub fn pending_receive_keys(&self) -> Vec<String> {
+        self.data.pending_receives.keys().cloned().collect()
+    }
+
     /// Acknowledge that the listed receipt IDs have been verified and imported into the full
     /// wallet, removing them from [`Self::pending_receipts`] while preserving consumed-counter
     /// and replay-idempotency history.
@@ -608,6 +627,87 @@ impl PreparedReceiveStore {
             self.save()?;
         }
         Ok(removed)
+    }
+
+    /// Explicitly abandon a persisted pre-swap WAL entry (`pending_receives[pending_key]`),
+    /// removing it while keeping `(fed_id, out_tree_id, counter)` permanently in
+    /// `consumed_counters` (NEVER returning the counter to `available_secrets`).
+    ///
+    /// - Returns `Ok(false)` if `pending_key` is not present in `pending_receives`.
+    /// - When `force == false`, verifies via padded §8.5 `/v1/restore` (across `>= N - M + 1`
+    ///   guardians, unioned) that our prepared output note did NOT commit on-chain, AND via
+    ///   quorum padded `/v1/checkstate` that no input nullifier is `Pending` and at least one
+    ///   input nullifier is quorum-confirmed `Spent | Pruned` (refusing if our output committed,
+    ///   any input is `Pending`/indeterminate, or all inputs are still `Unspent`).
+    /// - When `force == true`, removes the WAL entry immediately while still retaining
+    ///   `(fed_id, out_tree_id, counter)` in `consumed_counters`.
+    pub async fn abandon_pending(&mut self, pending_key: &str, force: bool) -> WalletResult<bool> {
+        let Some(wal) = self.data.pending_receives.get(pending_key).cloned() else {
+            return Ok(false);
+        };
+
+        if !force {
+            if wal.input_nullifiers.is_empty() {
+                return Err(WalletError::InvalidArgument(format!(
+                    "cannot safely verify pending receive {pending_key}: empty input_nullifiers (pass force = true to override)"
+                )));
+            }
+            let fed_key = hex::encode(wal.fed_id);
+            let info = self
+                .data
+                .federations
+                .get(&fed_key)
+                .ok_or_else(|| WalletError::UnknownFederation(fed_key.clone()))?
+                .info
+                .clone();
+            let client = self.client_for(&wal.fed_id)?;
+
+            // 1. Verify via padded §8.5 `/v1/restore` that our output note did NOT commit.
+            let matching_leaves =
+                find_committed_output_leaves_via_restore(&client, &info, &wal).await?;
+            if !matching_leaves.is_empty() {
+                return Err(WalletError::InvalidArgument(format!(
+                    "cannot abandon pending prepared receive {pending_key}: prepared output note already committed on-chain; run recover_pending() instead (or pass force = true to override)"
+                )));
+            }
+
+            // 2. Verify via quorum padded §8.5 `/v1/checkstate` that no input is Pending and
+            //    at least one input is quorum-confirmed Spent | Pruned (not still Unspent).
+            let states = checkstate_quorum_agreed_for_client(
+                &client,
+                info.custody.threshold as usize,
+                wal.in_tree_id,
+                &wal.input_nullifiers,
+            )
+            .await?;
+            if states
+                .iter()
+                .any(|st| matches!(st, Some(NullifierState::Pending)))
+            {
+                return Err(WalletError::InvalidArgument(format!(
+                    "cannot abandon pending prepared receive {pending_key}: input nullifier is still PENDING on-chain (pass force = true to override)"
+                )));
+            }
+            let any_spent_or_pruned = states
+                .iter()
+                .any(|st| matches!(st, Some(NullifierState::Spent | NullifierState::Pruned)));
+            if !any_spent_or_pruned {
+                if states.iter().any(|st| st.is_none()) {
+                    return Err(WalletError::InvalidResponse(format!(
+                        "cannot abandon pending prepared receive {pending_key}: /v1/checkstate failed to reach >= M distinct guardian quorum agreement (pass force = true to override)"
+                    )));
+                }
+                return Err(WalletError::InvalidArgument(format!(
+                    "cannot abandon pending prepared receive {pending_key}: incoming token inputs are still UNSPENT on-chain; run recover_pending() to claim (or pass force = true to override)"
+                )));
+            }
+        }
+
+        self.data.pending_receives.remove(pending_key);
+        self.data
+            .record_consumed_counter(&wal.fed_id, wal.out_tree_id, wal.counter);
+        self.save()?;
+        Ok(true)
     }
 
     /// Execute seedless mandatory swap-on-receipt for an incoming **plain bearer** `scashA...`
@@ -924,12 +1024,8 @@ impl PreparedReceiveStore {
                     ),
                 })?;
             let chosen = self.data.available_secrets.remove(pos);
-            let rkey = WalletData::reserved_receive_key(&fed_id, active_tree_id);
-            let consumed = self.data.consumed_counters.entry(rkey).or_default();
-            if !consumed.contains(&chosen.counter) {
-                consumed.push(chosen.counter);
-                consumed.sort_unstable();
-            }
+            self.data
+                .record_consumed_counter(&fed_id, active_tree_id, chosen.counter);
 
             let request_id = derive_receive_request_id_from_secret(&chosen.secret, &nullifiers[0]);
             let derived = derive_output_from_secret(
@@ -1024,6 +1120,34 @@ impl PreparedReceiveStore {
             .await?
         };
 
+        self.finalize_received_note(
+            &pending_rx_key,
+            wal,
+            new_leaf_index,
+            swap_resp,
+            rx_path,
+            rx_root,
+            rx_root_resp,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn finalize_received_note(
+        &mut self,
+        pending_rx_key: &str,
+        wal: PendingPreparedReceiveRecord,
+        new_leaf_index: u32,
+        swap_resp: SwapResponse,
+        rx_path: MerklePath,
+        rx_root: Hash32,
+        rx_root_resp: VerifiedMerkleRoot,
+    ) -> WalletResult<PreparedReceiveReceipt> {
+        let fed_id = wal.fed_id;
+        let fed_key = hex::encode(fed_id);
+        let in_tree_id = wal.in_tree_id;
+        let completed_rx_key =
+            compute_completed_receive_key(&fed_id, in_tree_id, &wal.input_nullifiers);
+
         let (updated_epoch_id, updated_epoch_ts) = {
             let snap = self.data.federations.get_mut(&fed_key).expect("checked");
             snap.last_attested_epoch_id = snap
@@ -1068,7 +1192,9 @@ impl PreparedReceiveStore {
             attested_root: Some(rx_root_resp.into_inner()),
         };
 
-        self.data.pending_receives.remove(&pending_rx_key);
+        self.data.pending_receives.remove(pending_rx_key);
+        self.data
+            .record_consumed_counter(&fed_id, wal.out_tree_id, wal.counter);
         self.data
             .pending_receipts
             .insert(receipt_id, receipt.clone());
@@ -1090,8 +1216,133 @@ impl PreparedReceiveStore {
         Ok(receipt)
     }
 
+    /// Reconcile a `409 Conflict` / `410 Gone` rejection while retrying a pre-swap WAL entry:
+    /// 1. Query padded §8.5 `/v1/restore` (across `>= N - M + 1` guardians, unioned) for
+    ///    `derive_hint_tag(&wal.secret)` and verify any decrypted hint matches
+    ///    `(wal.out_amount, BEARER_LOCK_HASH)`. If found, reconstruct and verify its Merkle path
+    ///    via 1,024-leaf subtree sync and complete the [`PreparedReceiveReceipt`] cleanly.
+    /// 2. If our output note did NOT commit AND quorum padded `/v1/checkstate` confirms no input
+    ///    is `Pending` and at least one input is `Spent | Pruned`, remove the dead WAL entry
+    ///    while retaining `(fed_id, out_tree_id, counter)` permanently in `consumed_counters`.
+    /// 3. On any network/attestation error or non-terminal state, preserve the WAL unchanged.
+    async fn reconcile_conflicted_pending_receive(
+        &mut self,
+        pending_key: &str,
+        wal: PendingPreparedReceiveRecord,
+        original_err: WalletError,
+    ) -> WalletResult<Option<PreparedReceiveReceipt>> {
+        let fed_id = wal.fed_id;
+        let fed_key = hex::encode(fed_id);
+        let info = self
+            .data
+            .federations
+            .get(&fed_key)
+            .ok_or_else(|| WalletError::UnknownFederation(fed_key.clone()))?
+            .info
+            .clone();
+        let client = self.client_for(&fed_id)?;
+
+        // 1. Check whether OUR prepared output note committed on-chain via padded `/v1/restore`.
+        let matching_leaves =
+            find_committed_output_leaves_via_restore(&client, &info, &wal).await?;
+        if !matching_leaves.is_empty() {
+            let rx_note_id = compute_note_id(&wal.secret);
+            let rx_cm = compute_commitment(
+                &fed_id,
+                wal.out_tree_id,
+                wal.out_amount,
+                &BEARER_LOCK_HASH,
+                &rx_note_id,
+            )?;
+            let mut last_subtree_err: Option<WalletError> = None;
+            for leaf_index in matching_leaves {
+                let res = {
+                    let snap = self.data.federations.get_mut(&fed_key).expect("checked");
+                    fetch_verified_subtree_path_for_fed(
+                        &client,
+                        &info,
+                        &mut snap.cached_subtrees,
+                        wal.out_tree_id,
+                        leaf_index,
+                        &rx_cm,
+                        None,
+                        None,
+                    )
+                    .await
+                };
+                match res {
+                    Ok((rx_path, rx_root, _, rx_root_resp)) => {
+                        let swap_resp = SwapResponse {
+                            request_id: wal.request_id.clone(),
+                            out_tree_id: wal.out_tree_id,
+                            leaf_indices: vec![leaf_index],
+                            new_root: rx_root_resp.anchor_root,
+                            epoch_id: rx_root_resp.epoch_id,
+                            epoch_timestamp: rx_root_resp.epoch_timestamp,
+                            guardian_sigs: rx_root_resp.guardian_sigs.clone(),
+                        };
+                        let receipt = self.finalize_received_note(
+                            pending_key,
+                            wal,
+                            leaf_index,
+                            swap_resp,
+                            rx_path,
+                            rx_root,
+                            rx_root_resp,
+                        )?;
+                        return Ok(Some(receipt));
+                    }
+                    Err(err @ WalletError::InvalidSubtree(_)) => {
+                        last_subtree_err = Some(err);
+                    }
+                    Err(err) => return Err(err),
+                }
+            }
+            return Err(last_subtree_err.unwrap_or_else(|| {
+                WalletError::InvalidSubtree(
+                    "restored prepared output hint could not be verified in Merkle subtree".into(),
+                )
+            }));
+        }
+
+        // 2. Our output note did NOT commit. Confirm via quorum padded `/v1/checkstate` that no
+        //    input is Pending and at least one input nullifier is Spent | Pruned.
+        if wal.input_nullifiers.is_empty() {
+            return Err(original_err);
+        }
+        let states = checkstate_quorum_agreed_for_client(
+            &client,
+            info.custody.threshold as usize,
+            wal.in_tree_id,
+            &wal.input_nullifiers,
+        )
+        .await?;
+        let any_pending = states
+            .iter()
+            .any(|st| matches!(st, Some(NullifierState::Pending)));
+        let any_spent_or_pruned = states
+            .iter()
+            .any(|st| matches!(st, Some(NullifierState::Spent | NullifierState::Pruned)));
+
+        if !any_pending && any_spent_or_pruned {
+            self.data.pending_receives.remove(pending_key);
+            self.data
+                .record_consumed_counter(&fed_id, wal.out_tree_id, wal.counter);
+            self.save()?;
+            return Ok(None);
+        }
+
+        Err(original_err)
+    }
+
     /// Resume all interrupted pre-swap WAL entries persisted on disk, retrying bit-for-bit
     /// idempotently without consuming any additional prepared receive secrets.
+    ///
+    /// On an already-spent/pruned (`409` / `410`) rejection, checks padded §8.5 `/v1/restore`
+    /// first to recover our prepared output note if it committed (e.g., after server idempotency
+    /// cache eviction), and otherwise removes the dead WAL entry once quorum `/v1/checkstate`
+    /// confirms an input nullifier is `Spent | Pruned` (always keeping its counter permanently in
+    /// `consumed_counters`).
     pub async fn recover_pending(&mut self) -> WalletResult<PreparedReceiveRecoverySummary> {
         let pending_tokens: Vec<(String, String)> = self
             .data
@@ -1103,11 +1354,50 @@ impl PreparedReceiveStore {
         for (key, token_str) in pending_tokens {
             match self.receive(&token_str).await {
                 Ok(receipt) => summary.recovered_receipts.push(receipt),
+                Err(
+                    err @ WalletError::Api {
+                        status: 409 | 410, ..
+                    },
+                ) => {
+                    let Some(wal) = self.data.pending_receives.get(&key).cloned() else {
+                        summary.errors.push(format!("{key}: {err}"));
+                        continue;
+                    };
+                    match self
+                        .reconcile_conflicted_pending_receive(&key, wal, err)
+                        .await
+                    {
+                        Ok(Some(receipt)) => summary.recovered_receipts.push(receipt),
+                        Ok(None) => summary.abandoned_keys.push(key),
+                        Err(e2) => summary.errors.push(format!("{key}: {e2}")),
+                    }
+                }
                 Err(e) => summary.errors.push(format!("{key}: {e}")),
             }
         }
         Ok(summary)
     }
+}
+
+async fn find_committed_output_leaves_via_restore(
+    client: &FederationClient,
+    info: &FederationInfo,
+    wal: &PendingPreparedReceiveRecord,
+) -> WalletResult<Vec<u32>> {
+    let expected_tag = derive_hint_tag(&wal.secret);
+    let union_hints = restore_hints_union_for_client(client, info, &[expected_tag]).await?;
+    let mut leaves = BTreeSet::new();
+    for entry in union_hints {
+        if entry.tree_id != wal.out_tree_id || entry.tag != expected_tag {
+            continue;
+        }
+        if let Ok(pt) = decrypt_recovery_hint(&wal.secret, &entry.ciphertext) {
+            if pt.amount == wal.out_amount && pt.lock_hash == BEARER_LOCK_HASH {
+                leaves.insert(entry.leaf_index);
+            }
+        }
+    }
+    Ok(leaves.into_iter().collect())
 }
 
 #[cfg(test)]
@@ -1314,6 +1604,9 @@ mod tests {
 
         // Zero secrets were burned by rejected receives.
         assert_eq!(store.available_secret_count(&fed_id, None), 1);
+        assert!(store.pending_receive_keys().is_empty());
+        assert!(!store.abandon_pending("nonexistent", false).await.unwrap());
+        assert!(!store.abandon_pending("nonexistent", true).await.unwrap());
 
         // Encrypted on disk: raw secret hex must not appear in `prepared_receive.json`.
         let raw_disk =

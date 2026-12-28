@@ -1109,6 +1109,7 @@ impl FfiPreparedReceiveReceipt {
 pub struct FfiPreparedRecoverySummary {
     pub recovered_receipts: Vec<FfiPreparedReceiveReceipt>,
     pub errors: Vec<String>,
+    pub abandoned_keys: Vec<String>,
 }
 
 impl FfiPreparedRecoverySummary {
@@ -1120,6 +1121,7 @@ impl FfiPreparedRecoverySummary {
         Ok(Self {
             recovered_receipts: receipts,
             errors: summary.errors.clone(),
+            abandoned_keys: summary.abandoned_keys.clone(),
         })
     }
 }

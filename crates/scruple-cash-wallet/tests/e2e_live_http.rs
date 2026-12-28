@@ -4,25 +4,25 @@ use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 
 use scruple_cash_core::{
-    compute_htlc_sha256_digest, compute_note_id, format_address_bech32m, CustodyConfig,
-    CustodyMode, FederationInfo, FederationStatus, FeePolicy, GuardianDescriptor, HtlcSha256Lock,
-    L1Policy, LockDescriptor, MeltSpeed, MeltState, MintLimits, MintQuoteState, MintResponse,
-    MonotonicCounterTracker, Network, SwapResponse, TokenV1, TreesInfo, ADDR_VERSION_SQISIGN_L1,
-    DUST_FLOOR, LOCK_TAG_HTLC, LOCK_TAG_HTLC_SHA256, LOCK_TAG_P2PK, MAX_STARK_PROOF_BYTES,
-    SUITE_PQ_STARK_BLAKE3,
+    compute_htlc_sha256_digest, compute_note_id, format_address_bech32m, CompactNote,
+    CustodyConfig, CustodyMode, FederationInfo, FederationStatus, FeePolicy, GuardianDescriptor,
+    HtlcSha256Lock, L1Policy, LockDescriptor, MeltSpeed, MeltState, MintLimits, MintQuoteState,
+    MintResponse, MonotonicCounterTracker, Network, SwapResponse, TokenV1, TreesInfo,
+    ADDR_VERSION_SQISIGN_L1, DUST_FLOOR, LOCK_TAG_HTLC, LOCK_TAG_HTLC_SHA256, LOCK_TAG_P2PK,
+    MAX_STARK_PROOF_BYTES, SUITE_PQ_STARK_BLAKE3, TOKEN_VERSION_V1,
 };
 use scruple_cash_wallet::{
     cross_fed_htlc_swap, epoch_attestation_digest, verify_htlc_locktime_margin,
     verify_merkle_root_response, verify_mint_response, verify_quorum_epoch_attestation,
     verify_swap_response, HtlcPreimageStatus, PendingMintQuoteRecord, PreparedReceiveStore,
     SentTokenState, UnlockRequiredReason, Wallet, WalletError, MAX_PREPARED_RECEIVE_SECRETS,
-    MIN_HTLC_LOCKTIME_MARGIN_SECS,
+    MIN_HTLC_LOCKTIME_MARGIN_SECS, PREPARED_RECEIVE_STATE_FILE,
 };
 use scruple_mint_fed::{GuardianBftKeypair, ScrupleCashZkVerifier, ScrupleL1Rpc};
 
 use common::{
-    confirm_deposit, fault_interceptor, fund_wallet, spawn_live_federation,
-    spawn_live_federation_with_cfg, spawn_single_proxy_fed, ProxyFault,
+    confirm_deposit, fault_interceptor, fund_wallet, respond_json, spawn_live_federation,
+    spawn_live_federation_with_cfg, spawn_single_proxy_fed, ProxyFault, ProxyOverride,
 };
 
 #[tokio::test]
@@ -1426,4 +1426,307 @@ async fn sip0002_prepared_receive_forged_nullifiers_and_spent_token_precheck_reg
         .find(|s| s.id == unrelated_outbox.id)
         .unwrap();
     assert_eq!(outbox_final.state, SentTokenState::ReclaimedBySelf);
+}
+
+#[tokio::test]
+async fn sip0002_prepared_receive_dead_wal_recovery_and_abandon_pending_e2e() {
+    #[derive(Clone, Debug)]
+    enum SwapFault {
+        DropBeforeUpstream,
+        DropAfterCommit,
+        EvictedCache409,
+    }
+
+    let swap_fault: Arc<Mutex<Option<SwapFault>>> = Arc::new(Mutex::new(None));
+    let ic_fault = Arc::clone(&swap_fault);
+    let interceptor: common::InterceptFn = Arc::new(move |method, path, _req_body, _resp_body| {
+        if path != "/v1/swap" {
+            return None;
+        }
+        let mut g = ic_fault.lock().unwrap();
+        match (method, g.as_ref()) {
+            ("PRE:POST", Some(SwapFault::DropBeforeUpstream)) => {
+                g.take();
+                Some(ProxyOverride::DropConnection)
+            }
+            ("PRE:POST", Some(SwapFault::EvictedCache409)) => {
+                g.take();
+                respond_json(409, r#"{"code":4002,"detail":"nullifier already spent"}"#)
+            }
+            ("POST", Some(SwapFault::DropAfterCommit)) => {
+                g.take();
+                Some(ProxyOverride::DropConnection)
+            }
+            _ => None,
+        }
+    });
+
+    let fed =
+        spawn_single_proxy_fed(Network::Devnet, 107, ScrupleCashZkVerifier, interceptor).await;
+    let fed_id = fed.fed_id;
+    let fed_hex = hex::encode(fed_id);
+
+    let alice_dir = tempfile::tempdir().unwrap();
+    let bob_dir = tempfile::tempdir().unwrap();
+    let bob_prep_dir = tempfile::tempdir().unwrap();
+    let charlie_dir = tempfile::tempdir().unwrap();
+
+    let (mut alice, _) =
+        Wallet::init(alice_dir.path(), Network::Devnet, None, Some(2_000_000)).unwrap();
+    alice
+        .join_federation(std::slice::from_ref(&fed.base_url), None)
+        .await
+        .unwrap();
+    fund_wallet(&fed, &mut alice, 400_000).await;
+
+    let (mut bob, _) =
+        Wallet::init(bob_dir.path(), Network::Devnet, None, Some(2_000_000)).unwrap();
+    bob.join_federation(std::slice::from_ref(&fed.base_url), None)
+        .await
+        .unwrap();
+
+    let (mut charlie, _) =
+        Wallet::init(charlie_dir.path(), Network::Devnet, None, Some(2_000_000)).unwrap();
+    charlie
+        .join_federation(std::slice::from_ref(&fed.base_url), None)
+        .await
+        .unwrap();
+    fund_wallet(&fed, &mut charlie, 60_000).await;
+
+    // Prepare 6 secrets (counters 0..6) for Bob's seedless store (plaintext for JSON assertions).
+    let bundle = bob.prepare_receive_secrets(&fed_id, 6).unwrap();
+    let mut bob_store =
+        PreparedReceiveStore::open_or_create(bob_prep_dir.path(), Network::Devnet, None).unwrap();
+    assert_eq!(bob_store.store_bundle(bundle.clone()).unwrap(), 6);
+    assert!(bob_store.pending_receive_keys().is_empty());
+
+    // -----------------------------------------------------------------------
+    // 1. Dead-WAL cleanup in `recover_pending()`:
+    //    Simulate TWO pre-swap WAL checkpoints (counter 0 & counter 1).
+    //    Alice reclaims token 0 while token 1 stays live -> `recover_pending()`
+    //    MUST clear dead WAL 0 cleanly (retaining counter 0 in `consumed_counters`),
+    //    NOT error, AND continue recovering live WAL 1!
+    // -----------------------------------------------------------------------
+    let send_dead = alice.send(&fed_id, 20_000, "spent-by-other").await.unwrap();
+    *swap_fault.lock().unwrap() = Some(SwapFault::DropBeforeUpstream);
+    assert!(bob_store.receive(&send_dead.token).await.is_err());
+    let keys_after_dead = bob_store.pending_receive_keys();
+    assert_eq!(keys_after_dead.len(), 1);
+    let dead_key = keys_after_dead[0].clone();
+    assert_eq!(bob_store.available_secret_count(&fed_id, Some(0)), 5);
+
+    let send_live = alice.send(&fed_id, 15_000, "still-live").await.unwrap();
+    *swap_fault.lock().unwrap() = Some(SwapFault::DropBeforeUpstream);
+    assert!(bob_store.receive(&send_live.token).await.is_err());
+    assert_eq!(bob_store.pending_receive_keys().len(), 2);
+    assert_eq!(bob_store.available_secret_count(&fed_id, Some(0)), 4);
+
+    // Another party (Alice) reclaims/spends `send_dead` before Bob retries!
+    alice.reclaim_sent_token(&send_dead.sent_id).await.unwrap();
+
+    let rec1 = bob_store.recover_pending().await.unwrap();
+    assert!(
+        rec1.errors.is_empty(),
+        "expected dead WAL cleanup + live recovery with zero errors, got: {:?}",
+        rec1.errors
+    );
+    assert_eq!(rec1.abandoned_keys, vec![dead_key.clone()]);
+    assert_eq!(rec1.recovered_receipts.len(), 1);
+    assert_eq!(rec1.recovered_receipts[0].counter, 1);
+    assert_eq!(rec1.recovered_receipts[0].note.amount, 14_999);
+    assert!(bob_store.pending_receive_keys().is_empty());
+    // Counter 0 MUST stay permanently consumed and NEVER be re-added!
+    assert_eq!(bob_store.available_secret_count(&fed_id, Some(0)), 4);
+    assert_eq!(bob_store.store_bundle(bundle.clone()).unwrap(), 0);
+    assert_eq!(bob_store.available_secret_count(&fed_id, Some(0)), 4);
+
+    let (live_imported, live_ins) = bob
+        .import_prepared_receive(&rec1.recovered_receipts[0])
+        .await
+        .unwrap();
+    assert!(live_ins);
+    assert_eq!(live_imported.amount, 14_999);
+    bob_store
+        .acknowledge_imported(&[rec1.recovered_receipts[0].id.clone()])
+        .unwrap();
+
+    // -----------------------------------------------------------------------
+    // 2. Committed output + evicted server idempotency cache (`409`) recovery
+    //    via padded `/v1/restore` + 1,024-leaf subtree sync (even after tree
+    //    `leaf_count` advances past `leaf_index + 1`!), AND `abandon_pending`
+    //    refusing to abandon a committed WAL when `force = false`!
+    // -----------------------------------------------------------------------
+    let send_committed = alice
+        .send(&fed_id, 25_000, "committed-evicted")
+        .await
+        .unwrap();
+    *swap_fault.lock().unwrap() = Some(SwapFault::DropAfterCommit);
+    assert!(bob_store.receive(&send_committed.token).await.is_err());
+    let committed_keys = bob_store.pending_receive_keys();
+    assert_eq!(committed_keys.len(), 1);
+    let committed_key = committed_keys[0].clone();
+
+    // Advance the federation's Merkle tree with another swap so `leaf_count > leaf_index + 1`.
+    let _advance = alice.send(&fed_id, 6_000, "advance-root").await.unwrap();
+
+    // `abandon_pending(..., force = false)` MUST refuse because our output committed on-chain!
+    assert!(matches!(
+        bob_store.abandon_pending(&committed_key, false).await,
+        Err(WalletError::InvalidArgument(_))
+    ));
+    assert_eq!(
+        bob_store.pending_receive_keys(),
+        vec![committed_key.clone()]
+    );
+
+    // Simulate server idempotency cache eviction (`409 / 4002` on retry) -> `recover_pending()`
+    // MUST discover our output note via `/v1/restore`, verify its Merkle path via subtree sync,
+    // complete the receipt cleanly, and allow verified import into `bob`!
+    *swap_fault.lock().unwrap() = Some(SwapFault::EvictedCache409);
+    let rec2 = bob_store.recover_pending().await.unwrap();
+    assert!(
+        rec2.errors.is_empty(),
+        "expected /v1/restore recovery on evicted 409, got errors: {:?}",
+        rec2.errors
+    );
+    assert!(rec2.abandoned_keys.is_empty());
+    assert_eq!(rec2.recovered_receipts.len(), 1);
+    let restored_receipt = rec2.recovered_receipts[0].clone();
+    assert_eq!(restored_receipt.counter, 2);
+    assert_eq!(restored_receipt.note.amount, 24_999);
+    assert!(bob_store.pending_receive_keys().is_empty());
+    assert!(
+        restored_receipt
+            .attested_root
+            .as_ref()
+            .expect("attested_root present")
+            .leaf_count
+            > restored_receipt.note.leaf_index + 1
+    );
+
+    let (evicted_imported, evicted_ins) = bob
+        .import_prepared_receive(&restored_receipt)
+        .await
+        .unwrap();
+    assert!(evicted_ins);
+    assert_eq!(evicted_imported.amount, 24_999);
+    bob_store
+        .acknowledge_imported(&[restored_receipt.id])
+        .unwrap();
+
+    // -----------------------------------------------------------------------
+    // 3. Explicit `abandon_pending(key, force)` guards:
+    //    3a. Unspent entry refused when `force = false`, removed when `force = true`
+    //    3b. In-flight `Pending` (melt-locked) entry refused when `force = false`
+    //        and preserved by `recover_pending()`
+    //    3c. Spent-by-other entry accepted when `force = false`
+    // -----------------------------------------------------------------------
+    // 3a. Unspent entry (counter 3):
+    let send_unspent = alice.send(&fed_id, 18_000, "unspent-wal").await.unwrap();
+    *swap_fault.lock().unwrap() = Some(SwapFault::DropBeforeUpstream);
+    assert!(bob_store.receive(&send_unspent.token).await.is_err());
+    let unspent_key = bob_store.pending_receive_keys().pop().unwrap();
+
+    assert!(matches!(
+        bob_store.abandon_pending(&unspent_key, false).await,
+        Err(WalletError::InvalidArgument(_))
+    ));
+    assert_eq!(bob_store.pending_receive_keys(), vec![unspent_key.clone()]);
+
+    assert!(bob_store.abandon_pending(&unspent_key, true).await.unwrap());
+    assert!(bob_store.pending_receive_keys().is_empty());
+    assert!(!bob_store.abandon_pending(&unspent_key, true).await.unwrap());
+    assert_eq!(bob_store.store_bundle(bundle.clone()).unwrap(), 0);
+
+    // 3b. In-flight `Pending` entry (counter 4):
+    //     Export Charlie's funded bearer note as a `scashA...` token, checkpoint Bob's WAL
+    //     before upstream, then have Charlie melt that note so its nullifier becomes `PENDING`!
+    let charlie_note = charlie.data().notes[0].clone();
+    let charlie_tok = TokenV1 {
+        version: TOKEN_VERSION_V1,
+        suite_id: SUITE_PQ_STARK_BLAKE3,
+        fed_id,
+        gateway_url: fed.base_url.clone(),
+        memo: "will-be-pending".into(),
+        notes: vec![CompactNote {
+            tree_id: charlie_note.tree_id,
+            leaf_index: charlie_note.leaf_index,
+            amount: charlie_note.amount,
+            secret: charlie_note.secret,
+            lock_desc: None,
+        }],
+    }
+    .encode_string()
+    .unwrap();
+    *swap_fault.lock().unwrap() = Some(SwapFault::DropBeforeUpstream);
+    assert!(bob_store.receive(&charlie_tok).await.is_err());
+    let pending_key = bob_store.pending_receive_keys().pop().unwrap();
+
+    let l1_dest = format_address_bech32m(Network::Devnet, ADDR_VERSION_SQISIGN_L1, &[0x88; 32]);
+    let melt_sub = charlie
+        .melt(&fed_id, &l1_dest, 20_000, MeltSpeed::Batched, false)
+        .await
+        .unwrap();
+    assert_eq!(melt_sub.response.state, MeltState::Pending);
+
+    // `abandon_pending(..., false)` MUST refuse while input nullifier is `PENDING`!
+    assert!(matches!(
+        bob_store.abandon_pending(&pending_key, false).await,
+        Err(WalletError::InvalidArgument(_))
+    ));
+    assert_eq!(bob_store.pending_receive_keys(), vec![pending_key.clone()]);
+
+    // `recover_pending()` MUST also preserve a `PENDING` WAL entry (never drop it as dead)!
+    let rec_pending = bob_store.recover_pending().await.unwrap();
+    assert!(rec_pending.recovered_receipts.is_empty());
+    assert!(rec_pending.abandoned_keys.is_empty());
+    assert_eq!(rec_pending.errors.len(), 1);
+    assert_eq!(bob_store.pending_receive_keys(), vec![pending_key.clone()]);
+
+    // Force-abandoning the `PENDING` entry succeeds and keeps counter 4 consumed!
+    assert!(bob_store.abandon_pending(&pending_key, true).await.unwrap());
+    assert!(bob_store.pending_receive_keys().is_empty());
+
+    // 3c. Spent-by-other entry (counter 5) succeeds with `abandon_pending(..., force = false)`!
+    let send_other = alice
+        .send(&fed_id, 12_000, "spent-for-abandon")
+        .await
+        .unwrap();
+    *swap_fault.lock().unwrap() = Some(SwapFault::DropBeforeUpstream);
+    assert!(bob_store.receive(&send_other.token).await.is_err());
+    let spent_other_key = bob_store.pending_receive_keys().pop().unwrap();
+
+    alice.reclaim_sent_token(&send_other.sent_id).await.unwrap();
+    assert!(bob_store
+        .abandon_pending(&spent_other_key, false)
+        .await
+        .unwrap());
+    assert!(bob_store.pending_receive_keys().is_empty());
+    assert!(!bob_store
+        .abandon_pending(&spent_other_key, false)
+        .await
+        .unwrap());
+
+    // Final persistence invariant check: ALL 6 counters [0, 1, 2, 3, 4, 5] stay permanently in
+    // `consumed_counters`, `available_secrets` and `pending_receives` are empty, and re-storing
+    // the original bundle adds 0 secrets!
+    assert_eq!(bob_store.available_secret_count(&fed_id, Some(0)), 0);
+    assert_eq!(bob_store.store_bundle(bundle).unwrap(), 0);
+    let persisted: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(bob_prep_dir.path().join(PREPARED_RECEIVE_STATE_FILE)).unwrap(),
+    )
+    .unwrap();
+    let rkey = format!("{fed_hex}:0");
+    assert_eq!(
+        persisted["data"]["consumed_counters"][&rkey],
+        serde_json::json!([0, 1, 2, 3, 4, 5])
+    );
+    assert!(persisted["data"]["pending_receives"]
+        .as_object()
+        .unwrap()
+        .is_empty());
+    assert!(persisted["data"]["available_secrets"]
+        .as_array()
+        .unwrap()
+        .is_empty());
 }

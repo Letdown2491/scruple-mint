@@ -76,9 +76,34 @@ class ScruplePreparedReceiver private constructor(
     /**
      * Resume any interrupted pre-swap WAL entries persisted on disk, retrying bit-for-bit
      * idempotently without consuming additional prepared receive secrets.
+     *
+     * On `409` / `410` rejections, checks padded `/v1/restore` first to recover our prepared
+     * output note if it committed (e.g., after server idempotency cache eviction), and otherwise
+     * removes confirmed-dead WAL entries whose inputs are quorum-confirmed `SPENT` or `PRUNED`
+     * while retaining their counters permanently as consumed.
      */
     suspend fun recoverPending(): PreparedRecoverySummary = mapFfiErrors {
         ffi.recoverPending().toDomain()
+    }
+
+    /**
+     * Return the sorted WAL keys (`"{fedIdHex}:{inTreeId}:{nf0Hex}"`) of all in-flight pre-swap
+     * receives currently persisted on disk.
+     */
+    suspend fun pendingReceiveKeys(): List<String> = mapFfiErrors {
+        ffi.pendingReceiveKeys()
+    }
+
+    /**
+     * Explicitly abandon a persisted pre-swap WAL entry by [pendingKey], retaining its
+     * `(fedId, outTreeId, counter)` permanently as consumed (never reused).
+     *
+     * When [force] is `false` (default), refuses if our output note already committed on-chain
+     * (`/v1/restore`) or if inputs are `PENDING`, indeterminate, or still `UNSPENT`
+     * (`/v1/checkstate`). Returns `true` if removed, or `false` if not found.
+     */
+    suspend fun abandonPending(pendingKey: String, force: Boolean = false): Boolean = mapFfiErrors {
+        ffi.abandonPending(pendingKey, force)
     }
 
     /** Return all unacknowledged [PreparedReceiveReceipt]s waiting for verified import on unlock. */
